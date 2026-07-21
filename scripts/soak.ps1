@@ -71,7 +71,7 @@ function Get-SafeHealthSample {
         $body = $response.Content | ConvertFrom-Json -ErrorAction Stop
         $metrics = $null
         if ($null -ne $body.spotify -and $null -ne $body.spotify.metrics) {
-            $metrics = [ordered]@{
+            $metrics = [pscustomobject][ordered]@{
                 apiAttempts       = $body.spotify.metrics.apiAttempts
                 cacheHits         = $body.spotify.metrics.cacheHits
                 coalescedReads    = $body.spotify.metrics.coalescedReads
