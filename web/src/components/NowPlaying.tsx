@@ -22,6 +22,7 @@ interface NowPlayingProps {
   playback: PlaybackView | null;
   deviceIssue: DeviceIssue;
   busyAction: PlayerAction | null;
+  controlsDisabled: boolean;
   onAction: (action: PlayerAction) => void;
   onVolume: (volume: number) => void;
 }
@@ -57,6 +58,7 @@ export function NowPlaying({
   playback,
   deviceIssue,
   busyAction,
+  controlsDisabled,
   onAction,
   onVolume,
 }: NowPlayingProps) {
@@ -69,7 +71,11 @@ export function NowPlaying({
   const rawVolume = playback?.device?.volumePercent;
   const volume = rawVolume ?? 0;
   const volumeSupported = rawVolume !== null && rawVolume !== undefined && !playback?.device?.isRestricted;
-  const controlsDisabled = !authorized || !item || deviceIssue !== null || Boolean(busyAction);
+  const transportDisabled = controlsDisabled
+    || !authorized
+    || !item
+    || deviceIssue !== null
+    || Boolean(busyAction);
   const deviceMessage = deviceIssue ? DEVICE_MESSAGES[deviceIssue] : null;
 
   return (
@@ -154,7 +160,7 @@ export function NowPlaying({
                 type="button"
                 aria-label="上一首"
                 title="上一首"
-                disabled={controlsDisabled}
+                disabled={transportDisabled}
                 onClick={() => onAction("previous")}
               >
                 {busyAction === "previous"
@@ -166,7 +172,7 @@ export function NowPlaying({
                 type="button"
                 aria-label={isPlaying ? "暂停" : "播放"}
                 title={isPlaying ? "暂停" : "播放"}
-                disabled={controlsDisabled}
+                disabled={transportDisabled}
                 onClick={() => onAction(isPlaying ? "pause" : "play")}
               >
                 {busyAction === "play" || busyAction === "pause"
@@ -180,7 +186,7 @@ export function NowPlaying({
                 type="button"
                 aria-label="下一首"
                 title="下一首"
-                disabled={controlsDisabled}
+                disabled={transportDisabled}
                 onClick={() => onAction("next")}
               >
                 {busyAction === "next"
@@ -200,7 +206,13 @@ export function NowPlaying({
                   max={100}
                   step={1}
                   value={volume}
-                  disabled={!authorized || !playback?.device || !volumeSupported || deviceIssue !== null}
+                  disabled={
+                    controlsDisabled
+                    || !authorized
+                    || !playback?.device
+                    || !volumeSupported
+                    || deviceIssue !== null
+                  }
                   aria-label={`音量 ${volume}%`}
                   onChange={(event) => onVolume(Number(event.target.value))}
                 />

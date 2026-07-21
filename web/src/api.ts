@@ -1,6 +1,7 @@
 import type {
   ApiErrorResponse,
   DevicesResponse,
+  JukeboxSnapshot,
   PlayerAction,
   PlayerResponse,
   QueueView,
@@ -61,6 +62,10 @@ async function readJson<T>(response: Response): Promise<T | null> {
 }
 
 export const jukeboxApi = {
+  getSnapshot(signal?: AbortSignal) {
+    return request<JukeboxSnapshot>("/api/snapshot", { signal });
+  },
+
   getPlayer(signal?: AbortSignal) {
     return request<PlayerResponse>("/api/player", { signal });
   },

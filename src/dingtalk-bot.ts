@@ -5,11 +5,13 @@ import {
   type DWClientDownStream,
 } from "dingtalk-stream";
 
+import { redactProcessIdentifier } from "./id-redaction.js";
 import type { CommandContext } from "./jukebox-service.js";
 
 const DEFAULT_MESSAGE_ID_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS = 10_000;
 const DEFAULT_REPLY_TIMEOUT_MS = 15_000;
+const DEFAULT_CONNECTION_STATE_POLL_MS = 1_000;
 const DEFAULT_FAILURE_REPLY = "这次操作失败了，请稍后再试。";
 
 export type DingTalkCommandContext = CommandContext & {
@@ -22,6 +24,43 @@ export type DingTalkMessageHandler = (
   context: DingTalkCommandContext,
 ) => string | Promise<string>;
 
+export type DingTalkConnectionStatus =
+  | "stopped"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
+
+export interface DingTalkConnectionState {
+  connected: boolean;
+  reconnecting: boolean;
+  queuedMessages: number;
+  status: DingTalkConnectionStatus;
+}
+
+export type DingTalkEventCode =
+  | "DINGTALK_CONNECTION_STARTING"
+  | "DINGTALK_CONNECTION_CONNECTED"
+  | "DINGTALK_CONNECTION_INTERRUPTED"
+  | "DINGTALK_CONNECTION_RECONNECTING"
+  | "DINGTALK_CONNECTION_RECOVERED"
+  | "DINGTALK_CONNECTION_START_FAILED"
+  | "DINGTALK_CONNECTION_STOP_WARNING"
+  | "DINGTALK_CONNECTION_STOPPED"
+  | "DINGTALK_MESSAGE_DROPPED_STOPPED"
+  | "DINGTALK_MESSAGE_PROCESS_UNEXPECTED_FAILURE"
+  | "DINGTALK_ACK_MISSING_MESSAGE_ID"
+  | "DINGTALK_ACK_FAILED"
+  | "DINGTALK_MESSAGE_INVALID"
+  | "DINGTALK_MESSAGE_DUPLICATE"
+  | "DINGTALK_MESSAGE_MISSING_SENDER"
+  | "DINGTALK_WEBHOOK_REJECTED"
+  | "DINGTALK_MESSAGE_PROCESSING"
+  | "DINGTALK_COMMAND_FAILED"
+  | "DINGTALK_COMMAND_EMPTY_REPLY"
+  | "DINGTALK_REPLY_SENT"
+  | "DINGTALK_REPLY_FAILED";
+
 export interface DingTalkLogMetadata {
   readonly [key: string]: unknown;
 }
@@ -31,6 +70,30 @@ export interface DingTalkBotLogger {
   warn(message: string, metadata?: DingTalkLogMetadata): void;
   error(message: string, metadata?: DingTalkLogMetadata): void;
 }
+
+export interface DingTalkStreamClient {
+  readonly connected: boolean;
+  readonly reconnecting: boolean;
+  connect(): Promise<void>;
+  disconnect(): void;
+  registerCallbackListener(
+    topic: string,
+    callback: (event: DWClientDownStream) => void,
+  ): unknown;
+  socketCallBackResponse?(messageId: string, result: unknown): void;
+  send(messageId: string, result: unknown): void;
+}
+
+export interface DingTalkStreamClientFactoryOptions {
+  clientId: string;
+  clientSecret: string;
+  keepAlive: true;
+  debug: boolean;
+}
+
+export type DingTalkStreamClientFactory = (
+  options: DingTalkStreamClientFactoryOptions,
+) => DingTalkStreamClient;
 
 export interface DingTalkBotOptions {
   clientId: string;
@@ -42,8 +105,15 @@ export interface DingTalkBotOptions {
   maxRememberedMessageIds?: number;
   replyTimeoutMs?: number;
   failureReply?: string;
+  connectionStatePollMs?: number;
   /** Primarily useful for deterministic tests. */
   fetch?: typeof globalThis.fetch;
+  /** Inject an already-created client in tests or an embedding application. */
+  client?: DingTalkStreamClient;
+  /** Override construction while preserving the production client lifecycle. */
+  clientFactory?: DingTalkStreamClientFactory;
+  /** Primarily useful for deterministic timestamps and expiry tests. */
+  now?: () => number;
 }
 
 interface RobotTextMessage {
@@ -60,46 +130,63 @@ interface RobotTextMessage {
 
 interface WebhookResult {
   errcode?: unknown;
-  errmsg?: unknown;
 }
 
 const defaultLogger: DingTalkBotLogger = {
   info(message, metadata) {
-    console.info(`[DingTalk] ${message}`, ...(metadata ? [metadata] : []));
+    writeDefaultLog("info", message, metadata);
   },
   warn(message, metadata) {
-    console.warn(`[DingTalk] ${message}`, ...(metadata ? [metadata] : []));
+    writeDefaultLog("warn", message, metadata);
   },
   error(message, metadata) {
-    console.error(`[DingTalk] ${message}`, ...(metadata ? [metadata] : []));
+    writeDefaultLog("error", message, metadata);
   },
 };
 
+const defaultClientFactory: DingTalkStreamClientFactory = (options) => new DWClient(options);
+
 /**
- * Owns the DingTalk Stream connection and serializes all jukebox commands.
- * The Stream callback itself only ACKs and enqueues work; it never waits for
+ * Owns one DingTalk Stream client and serializes all jukebox commands. The SDK
+ * is solely responsible for reconnecting; this wrapper only observes its
+ * public `connected` and `reconnecting` state.
+ *
+ * The Stream callback itself only ACKs and enqueues work. It never waits for
  * Spotify or an outbound webhook request.
  */
 export class DingTalkBot {
-  private readonly client: DWClient;
+  private readonly client: DingTalkStreamClient;
   private readonly handler: DingTalkMessageHandler;
   private readonly logger: DingTalkBotLogger;
   private readonly fetch: typeof globalThis.fetch;
+  private readonly now: () => number;
   private readonly messageIdTtlMs: number;
   private readonly maxRememberedMessageIds: number;
   private readonly replyTimeoutMs: number;
   private readonly failureReply: string;
+  private readonly connectionStatePollMs: number;
+  private readonly baseSensitiveLogValues: readonly string[];
   private readonly seenMessageIds = new Map<string, number>();
 
   private processingTail: Promise<void> = Promise.resolve();
   private connectPromise: Promise<void> | undefined;
+  private connectionStateTimer: ReturnType<typeof setInterval> | undefined;
   private acceptingMessages = false;
   private pendingMessages = 0;
+  private lastConnectionStatus: DingTalkConnectionStatus = "stopped";
+  private hasConnected = false;
+  private outageStartedAt: number | undefined;
+  private interruptionCount = 0;
 
   constructor(options: DingTalkBotOptions) {
+    if (options.client && options.clientFactory) {
+      throw new Error("client and clientFactory cannot both be provided");
+    }
+
     this.handler = options.handler;
     this.logger = options.logger ?? defaultLogger;
     this.fetch = options.fetch ?? globalThis.fetch;
+    this.now = options.now ?? Date.now;
     this.messageIdTtlMs = positiveInteger(
       options.messageIdTtlMs,
       DEFAULT_MESSAGE_ID_TTL_MS,
@@ -115,9 +202,18 @@ export class DingTalkBot {
       DEFAULT_REPLY_TIMEOUT_MS,
       "replyTimeoutMs",
     );
+    this.connectionStatePollMs = positiveInteger(
+      options.connectionStatePollMs,
+      DEFAULT_CONNECTION_STATE_POLL_MS,
+      "connectionStatePollMs",
+    );
     this.failureReply = options.failureReply ?? DEFAULT_FAILURE_REPLY;
+    this.baseSensitiveLogValues = [options.clientId, options.clientSecret].filter(
+      (value) => value.length > 0,
+    );
 
-    this.client = new DWClient({
+    const factory = options.clientFactory ?? defaultClientFactory;
+    this.client = options.client ?? factory({
       clientId: options.clientId,
       clientSecret: options.clientSecret,
       keepAlive: true,
@@ -130,8 +226,32 @@ export class DingTalkBot {
     return this.acceptingMessages;
   }
 
+  /** Reads the SDK's live transport state; it is not inferred from start(). */
+  get connected(): boolean {
+    return Boolean(this.client.connected);
+  }
+
+  /** Reads whether the SDK currently owns a reconnect attempt/backoff. */
+  get reconnecting(): boolean {
+    return Boolean(this.client.reconnecting);
+  }
+
   get queuedMessageCount(): number {
     return this.pendingMessages;
+  }
+
+  get connectionStatus(): DingTalkConnectionStatus {
+    return this.observeConnectionState();
+  }
+
+  get connectionState(): DingTalkConnectionState {
+    const status = this.observeConnectionState();
+    return {
+      connected: this.connected,
+      reconnecting: this.reconnecting,
+      queuedMessages: this.pendingMessages,
+      status,
+    };
   }
 
   async start(): Promise<void> {
@@ -141,23 +261,40 @@ export class DingTalkBot {
     }
 
     this.acceptingMessages = true;
-    this.safeLog("info", "正在启动 Stream 连接");
+    this.hasConnected = false;
+    this.outageStartedAt = undefined;
+    this.interruptionCount = 0;
+    this.lastConnectionStatus = "connecting";
+    this.safeLog(
+      "info",
+      "DINGTALK_CONNECTION_STARTING",
+      "正在启动 Stream 连接",
+    );
 
-    const connecting = this.client
-      .connect()
+    const connecting = Promise.resolve()
+      .then(() => this.client.connect())
       .then(() => {
         if (!this.acceptingMessages) {
           this.client.disconnect();
           return;
         }
-        this.safeLog("info", "Stream 连接已启动", {
-          connected: this.client.connected,
-          topic: TOPIC_ROBOT,
-        });
+        this.observeConnectionState();
       })
       .catch((error: unknown) => {
         this.acceptingMessages = false;
-        this.safeLog("error", "Stream 连接启动失败", errorMetadata(error));
+        this.stopConnectionStateMonitor();
+        this.lastConnectionStatus = "stopped";
+        try {
+          this.client.disconnect();
+        } catch {
+          // Preserve the original connection failure.
+        }
+        this.safeLog(
+          "error",
+          "DINGTALK_CONNECTION_START_FAILED",
+          "Stream 连接启动失败",
+          errorMetadata(error),
+        );
         throw error;
       })
       .finally(() => {
@@ -165,6 +302,7 @@ export class DingTalkBot {
       });
 
     this.connectPromise = connecting;
+    this.startConnectionStateMonitor();
     await connecting;
   }
 
@@ -172,12 +310,18 @@ export class DingTalkBot {
   async stop(): Promise<void> {
     const wasActive = this.acceptingMessages || this.connectPromise !== undefined;
     this.acceptingMessages = false;
+    this.stopConnectionStateMonitor();
 
     if (wasActive) {
       try {
         this.client.disconnect();
       } catch (error) {
-        this.safeLog("warn", "关闭 Stream 连接时出错", errorMetadata(error));
+        this.safeLog(
+          "warn",
+          "DINGTALK_CONNECTION_STOP_WARNING",
+          "关闭 Stream 连接时出错",
+          errorMetadata(error),
+        );
       }
     }
 
@@ -185,8 +329,12 @@ export class DingTalkBot {
     if (connecting) await connecting.catch(() => undefined);
     await this.processingTail;
     this.seenMessageIds.clear();
+    this.lastConnectionStatus = "stopped";
+    this.outageStartedAt = undefined;
 
-    if (wasActive) this.safeLog("info", "Stream 连接已停止");
+    if (wasActive) {
+      this.safeLog("info", "DINGTALK_CONNECTION_STOPPED", "Stream 连接已停止");
+    }
   }
 
   private readonly onRobotMessage = (event: DWClientDownStream): void => {
@@ -194,10 +342,15 @@ export class DingTalkBot {
     // invoking user code, or performing any network I/O.
     this.acknowledge(event);
 
+    const streamMessageId = nonEmptyString(event.headers?.messageId);
     if (!this.acceptingMessages) {
-      this.safeLog("warn", "忽略停止期间收到的消息", {
-        streamMessageId: event.headers?.messageId,
-      });
+      this.safeLog(
+        "warn",
+        "DINGTALK_MESSAGE_DROPPED_STOPPED",
+        "忽略停止期间收到的消息",
+        { streamMessageId },
+        compactSensitiveValues(streamMessageId),
+      );
       return;
     }
 
@@ -206,10 +359,16 @@ export class DingTalkBot {
       try {
         await this.processRobotMessage(event);
       } catch (error) {
-        this.safeLog("error", "处理机器人消息时发生未预期错误", {
-          streamMessageId: event.headers?.messageId,
-          ...errorMetadata(error),
-        });
+        this.safeLog(
+          "error",
+          "DINGTALK_MESSAGE_PROCESS_UNEXPECTED_FAILURE",
+          "处理机器人消息时发生未预期错误",
+          {
+            streamMessageId,
+            ...errorMetadata(error),
+          },
+          compactSensitiveValues(streamMessageId),
+        );
       } finally {
         this.pendingMessages -= 1;
       }
@@ -223,7 +382,11 @@ export class DingTalkBot {
   private acknowledge(event: DWClientDownStream): void {
     const messageId = nonEmptyString(event.headers?.messageId);
     if (!messageId) {
-      this.safeLog("error", "无法 ACK：Stream 消息缺少 messageId");
+      this.safeLog(
+        "error",
+        "DINGTALK_ACK_MISSING_MESSAGE_ID",
+        "无法 ACK：Stream 消息缺少 messageId",
+      );
       return;
     }
 
@@ -233,45 +396,73 @@ export class DingTalkBot {
     };
 
     try {
-      // socketCallBackResponse was added after the first 2.1.x releases. The
-      // send fallback preserves compatibility with the older official sample.
-      const compatibleClient = this.client as unknown as {
-        socketCallBackResponse?: (id: string, result: unknown) => void;
-        send(id: string, result: unknown): void;
-      };
-      if (typeof compatibleClient.socketCallBackResponse === "function") {
-        compatibleClient.socketCallBackResponse(messageId, acknowledgement);
+      if (typeof this.client.socketCallBackResponse === "function") {
+        this.client.socketCallBackResponse(messageId, acknowledgement);
       } else {
-        compatibleClient.send(messageId, acknowledgement);
+        this.client.send(messageId, acknowledgement);
       }
     } catch (error) {
-      this.safeLog("error", "Stream 消息 ACK 失败", {
-        streamMessageId: messageId,
-        ...errorMetadata(error),
-      });
+      this.safeLog(
+        "error",
+        "DINGTALK_ACK_FAILED",
+        "Stream 消息 ACK 失败",
+        {
+          streamMessageId: messageId,
+          ...errorMetadata(error),
+        },
+        [messageId],
+      );
     }
   }
 
   private async processRobotMessage(event: DWClientDownStream): Promise<void> {
+    const streamMessageId = nonEmptyString(event.headers?.messageId);
     let message: RobotTextMessage;
     try {
       message = parseRobotTextMessage(event.data);
     } catch (error) {
-      this.safeLog("warn", "忽略格式不合法的机器人消息", {
-        streamMessageId: event.headers?.messageId,
-        ...errorMetadata(error),
-      });
+      this.safeLog(
+        "warn",
+        "DINGTALK_MESSAGE_INVALID",
+        "忽略格式不合法的机器人消息",
+        {
+          streamMessageId,
+          ...errorMetadata(error),
+        },
+        compactSensitiveValues(streamMessageId),
+      );
       return;
     }
 
+    const messageSensitiveValues = compactSensitiveValues(
+      streamMessageId,
+      message.msgId,
+      message.conversationId,
+      message.senderStaffId,
+      message.senderId,
+      message.sessionWebhook,
+    );
+
     if (!this.claimMessageId(message.msgId)) {
-      this.safeLog("info", "忽略重复的机器人消息", { msgId: message.msgId });
+      this.safeLog(
+        "info",
+        "DINGTALK_MESSAGE_DUPLICATE",
+        "忽略重复的机器人消息",
+        { msgId: message.msgId },
+        messageSensitiveValues,
+      );
       return;
     }
 
     const userId = message.senderStaffId ?? message.senderId;
     if (!userId) {
-      this.safeLog("warn", "忽略缺少发送者 ID 的机器人消息", { msgId: message.msgId });
+      this.safeLog(
+        "warn",
+        "DINGTALK_MESSAGE_MISSING_SENDER",
+        "忽略缺少发送者 ID 的机器人消息",
+        { msgId: message.msgId },
+        messageSensitiveValues,
+      );
       return;
     }
 
@@ -279,10 +470,16 @@ export class DingTalkBot {
     try {
       webhook = validateDingTalkSessionWebhook(message.sessionWebhook);
     } catch (error) {
-      this.safeLog("error", "拒绝不安全的 sessionWebhook", {
-        msgId: message.msgId,
-        ...errorMetadata(error),
-      });
+      this.safeLog(
+        "error",
+        "DINGTALK_WEBHOOK_REJECTED",
+        "拒绝不安全的 sessionWebhook",
+        {
+          msgId: message.msgId,
+          ...errorMetadata(error),
+        },
+        messageSensitiveValues,
+      );
       return;
     }
 
@@ -292,44 +489,74 @@ export class DingTalkBot {
       conversationId: message.conversationId,
     };
 
-    this.safeLog("info", "开始处理机器人消息", {
-      msgId: message.msgId,
-      conversationId: message.conversationId,
-      userId,
-      queued: this.pendingMessages,
-    });
+    this.safeLog(
+      "info",
+      "DINGTALK_MESSAGE_PROCESSING",
+      "开始处理机器人消息",
+      {
+        msgId: message.msgId,
+        conversationId: message.conversationId,
+        userId,
+        queued: this.pendingMessages,
+      },
+      messageSensitiveValues,
+    );
 
     let reply: string;
     try {
       reply = await this.handler(message.text.content, context);
     } catch (error) {
-      this.safeLog("error", "点歌命令处理失败", {
-        msgId: message.msgId,
-        conversationId: message.conversationId,
-        userId,
-        ...errorMetadata(error),
-      });
+      this.safeLog(
+        "error",
+        "DINGTALK_COMMAND_FAILED",
+        "点歌命令处理失败",
+        {
+          msgId: message.msgId,
+          conversationId: message.conversationId,
+          userId,
+          ...errorMetadata(error),
+        },
+        messageSensitiveValues,
+      );
       reply = this.failureReply;
     }
 
     if (typeof reply !== "string" || reply.trim().length === 0) {
-      this.safeLog("warn", "命令处理器未返回可发送的文本", { msgId: message.msgId });
+      this.safeLog(
+        "warn",
+        "DINGTALK_COMMAND_EMPTY_REPLY",
+        "命令处理器未返回可发送的文本",
+        { msgId: message.msgId },
+        messageSensitiveValues,
+      );
       return;
     }
 
     try {
       await this.sendReply(webhook, reply, message.senderStaffId);
-      this.safeLog("info", "机器人回复已发送", { msgId: message.msgId });
+      this.safeLog(
+        "info",
+        "DINGTALK_REPLY_SENT",
+        "机器人回复已发送",
+        { msgId: message.msgId },
+        messageSensitiveValues,
+      );
     } catch (error) {
-      this.safeLog("error", "发送 sessionWebhook 回复失败", {
-        msgId: message.msgId,
-        ...errorMetadata(error),
-      });
+      this.safeLog(
+        "error",
+        "DINGTALK_REPLY_FAILED",
+        "发送 sessionWebhook 回复失败",
+        {
+          msgId: message.msgId,
+          ...errorMetadata(error),
+        },
+        messageSensitiveValues,
+      );
     }
   }
 
   private claimMessageId(messageId: string): boolean {
-    const now = Date.now();
+    const now = this.now();
     for (const [knownMessageId, expiresAt] of this.seenMessageIds) {
       if (expiresAt <= now) this.seenMessageIds.delete(knownMessageId);
     }
@@ -380,18 +607,116 @@ export class DingTalkBot {
     }
 
     if (typeof result.errcode === "number" && result.errcode !== 0) {
-      const message = typeof result.errmsg === "string" ? `: ${result.errmsg}` : "";
-      throw new Error(`DingTalk webhook returned errcode ${result.errcode}${message}`);
+      // Do not include the remote response body/errmsg in logs.
+      throw new Error(`DingTalk webhook returned errcode ${result.errcode}`);
     }
+  }
+
+  private startConnectionStateMonitor(): void {
+    this.stopConnectionStateMonitor();
+    const timer = setInterval(() => {
+      this.observeConnectionState();
+    }, this.connectionStatePollMs);
+    timer.unref?.();
+    this.connectionStateTimer = timer;
+  }
+
+  private stopConnectionStateMonitor(): void {
+    if (this.connectionStateTimer === undefined) return;
+    clearInterval(this.connectionStateTimer);
+    this.connectionStateTimer = undefined;
+  }
+
+  private deriveConnectionStatus(): DingTalkConnectionStatus {
+    if (!this.acceptingMessages) return "stopped";
+    if (this.reconnecting) return "reconnecting";
+    if (this.connected) return "connected";
+    if (this.connectPromise !== undefined) return "connecting";
+    return "disconnected";
+  }
+
+  private observeConnectionState(): DingTalkConnectionStatus {
+    const current = this.deriveConnectionStatus();
+    const previous = this.lastConnectionStatus;
+    if (current === previous) return current;
+    this.lastConnectionStatus = current;
+
+    if (current === "connected") {
+      if (!this.hasConnected) {
+        this.hasConnected = true;
+        this.safeLog(
+          "info",
+          "DINGTALK_CONNECTION_CONNECTED",
+          "Stream 连接已建立",
+          { connected: true },
+        );
+      } else if (this.outageStartedAt !== undefined) {
+        const outageDurationMs = Math.max(0, this.now() - this.outageStartedAt);
+        this.outageStartedAt = undefined;
+        this.safeLog(
+          "info",
+          "DINGTALK_CONNECTION_RECOVERED",
+          "Stream 连接已恢复",
+          {
+            connected: true,
+            outageDurationMs,
+            interruptionCount: this.interruptionCount,
+          },
+        );
+      }
+      return current;
+    }
+
+    if (current === "disconnected" || current === "reconnecting") {
+      if (this.hasConnected && this.outageStartedAt === undefined) {
+        this.outageStartedAt = this.now();
+        this.interruptionCount += 1;
+        this.safeLog(
+          "warn",
+          "DINGTALK_CONNECTION_INTERRUPTED",
+          "Stream 连接已中断",
+          {
+            connected: false,
+            interruptionCount: this.interruptionCount,
+          },
+        );
+      }
+
+      if (current === "reconnecting") {
+        this.safeLog(
+          "warn",
+          "DINGTALK_CONNECTION_RECONNECTING",
+          "Stream SDK 正在重连",
+          {
+            connected: this.connected,
+            reconnecting: true,
+            interruptionCount: this.interruptionCount,
+          },
+        );
+      }
+    }
+
+    return current;
   }
 
   private safeLog(
     level: keyof DingTalkBotLogger,
+    eventCode: DingTalkEventCode,
     message: string,
     metadata?: DingTalkLogMetadata,
+    sensitiveValues: readonly string[] = [],
   ): void {
     try {
-      this.logger[level](message, metadata);
+      const timestamp = new Date(this.now()).toISOString();
+      const sanitized = sanitizeLogMetadata(
+        {
+          ...metadata,
+          timestamp,
+          eventCode,
+        },
+        [...this.baseSensitiveLogValues, ...sensitiveValues],
+      );
+      this.logger[level](message, sanitized);
     } catch {
       // Logging must never prevent ACKs or poison the serial queue.
     }
@@ -490,4 +815,102 @@ function errorMetadata(error: unknown): DingTalkLogMetadata {
     };
   }
   return { errorMessage: String(error) };
+}
+
+function compactSensitiveValues(...values: Array<string | undefined>): string[] {
+  return values.filter((value): value is string => typeof value === "string" && value.length > 0);
+}
+
+const IDENTIFIER_KEYS = new Set([
+  "connectionid",
+  "conversationid",
+  "groupid",
+  "messageid",
+  "msgid",
+  "senderid",
+  "senderstaffid",
+  "streammessageid",
+  "userid",
+]);
+const SECRET_KEY_PATTERN = /authorization|body|clientsecret|response|secret|token|webhook/i;
+
+function sanitizeLogMetadata(
+  metadata: DingTalkLogMetadata,
+  sensitiveValues: readonly string[],
+): DingTalkLogMetadata {
+  const seen = new WeakSet<object>();
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    result[key] = sanitizeLogValue(key, value, sensitiveValues, seen);
+  }
+  return result;
+}
+
+function sanitizeLogValue(
+  key: string,
+  value: unknown,
+  sensitiveValues: readonly string[],
+  seen: WeakSet<object>,
+): unknown {
+  const normalizedKey = key.replaceAll("_", "").toLowerCase();
+  if (IDENTIFIER_KEYS.has(normalizedKey) && typeof value === "string") {
+    return redactProcessIdentifier(value);
+  }
+  if (SECRET_KEY_PATTERN.test(normalizedKey)) return "[redacted]";
+
+  if (typeof value === "string") return sanitizeLogText(value, sensitiveValues);
+  if (
+    value === null
+    || typeof value === "number"
+    || typeof value === "boolean"
+    || typeof value === "undefined"
+  ) {
+    return value;
+  }
+  if (typeof value === "bigint") return value.toString();
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeLogValue("item", item, sensitiveValues, seen));
+  }
+  if (typeof value === "object") {
+    if (seen.has(value)) return "[circular]";
+    seen.add(value);
+    const nested: Record<string, unknown> = {};
+    for (const [nestedKey, nestedValue] of Object.entries(value)) {
+      nested[nestedKey] = sanitizeLogValue(nestedKey, nestedValue, sensitiveValues, seen);
+    }
+    return nested;
+  }
+  return String(value);
+}
+
+function sanitizeLogText(value: string, sensitiveValues: readonly string[]): string {
+  let sanitized = value;
+  const uniqueValues = [...new Set(sensitiveValues)].sort((left, right) => right.length - left.length);
+  for (const sensitiveValue of uniqueValues) {
+    if (!sensitiveValue) continue;
+    sanitized = sanitized.split(sensitiveValue).join(redactProcessIdentifier(sensitiveValue));
+  }
+  return sanitized
+    .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [redacted]")
+    .replace(/https?:\/\/[^\s\"'<>]+/gi, "[url-redacted]")
+    .replace(
+      /\b(access[_-]?token|client[_-]?secret|session[_-]?webhook|token)\s*[:=]\s*[^\s,;]+/gi,
+      "$1=[redacted]",
+    );
+}
+
+function writeDefaultLog(
+  level: keyof DingTalkBotLogger,
+  message: string,
+  metadata?: DingTalkLogMetadata,
+): void {
+  const serialized = JSON.stringify({
+    component: "dingtalk",
+    level,
+    message,
+    ...metadata,
+  });
+  if (level === "info") console.info(serialized);
+  else if (level === "warn") console.warn(serialized);
+  else console.error(serialized);
 }

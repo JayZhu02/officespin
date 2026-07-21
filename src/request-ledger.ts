@@ -25,6 +25,25 @@ interface LedgerFile {
   requests: RequestRecord[];
 }
 
+export interface RecentRequest {
+  trackUri: string;
+  trackName: string;
+  artists: string;
+  requestedAt: number;
+}
+
+export interface UserRequestSummary {
+  used: number;
+  remaining: number;
+  resetAt: number | null;
+  recentRequests: RecentRequest[];
+}
+
+export interface QueueRequestAttribution {
+  requestedByName: string;
+  requestedAt: number;
+}
+
 export class RequestLedger {
   private readonly filePath: string;
   private requests: RequestRecord[] = [];
@@ -79,6 +98,69 @@ export class RequestLedger {
     );
   }
 
+  /**
+   * Returns a point-in-time view without changing the v1 ledger on disk.
+   * resetAt is the next time one of the requests in the active quota window expires.
+   */
+  getUserSummary(userId: string, now = Date.now()): UserRequestSummary {
+    const windowMs = this.policy.requestWindowMinutes * 60_000;
+    const retainedRequests = this.requests.filter(
+      (record) => record.requestedAt > this.retentionCutoff(now),
+    );
+    const activeRequests = retainedRequests
+      .filter((record) => record.userId === userId && record.requestedAt > now - windowMs)
+      .sort((left, right) => left.requestedAt - right.requestedAt);
+    const recentRequests = retainedRequests
+      .filter((record) => record.userId === userId)
+      .sort((left, right) => right.requestedAt - left.requestedAt)
+      .slice(0, 3)
+      .map(toRecentRequest);
+
+    return {
+      used: activeRequests.length,
+      remaining: Math.max(this.policy.maxRequestsPerUser - activeRequests.length, 0),
+      resetAt: activeRequests[0]
+        ? activeRequests[0].requestedAt + windowMs
+        : null,
+      recentRequests,
+    };
+  }
+
+  /**
+   * Conservatively attributes queued URIs to requesters. A match is returned only
+   * when both the queue and the retained ledger contain that URI exactly once.
+   */
+  matchQueueRequests(
+    queueItems: readonly { uri?: string }[],
+    now = Date.now(),
+  ): Array<QueueRequestAttribution | null> {
+    const cutoff = now - Math.max(
+      this.policy.requestWindowMinutes,
+      this.policy.duplicateWindowMinutes,
+    ) * 60_000;
+    const retained = this.requests.filter((record) => record.requestedAt > cutoff);
+    const queueCounts = countByUri(queueItems);
+    const recordsByUri = new Map<string, RequestRecord[]>();
+
+    for (const record of retained) {
+      const records = recordsByUri.get(record.trackUri) ?? [];
+      records.push(record);
+      recordsByUri.set(record.trackUri, records);
+    }
+
+    return queueItems.map((item) => {
+      const uri = item.uri;
+      if (!uri || queueCounts.get(uri) !== 1) return null;
+      const records = recordsByUri.get(uri);
+      const record = records?.length === 1 ? records[0] : undefined;
+      if (!record?.userName.trim()) return null;
+      return {
+        requestedByName: record.userName,
+        requestedAt: record.requestedAt,
+      };
+    });
+  }
+
   async record(userId: string, userName: string, track: SpotifyTrack, now = Date.now()): Promise<void> {
     this.requests.push({
       userId,
@@ -93,13 +175,17 @@ export class RequestLedger {
   }
 
   private prune(now: number): void {
+    const cutoff = this.retentionCutoff(now);
+    this.requests = this.requests.filter((record) => record.requestedAt > cutoff);
+  }
+
+  private retentionCutoff(now: number): number {
     const longestWindowMinutes = Math.max(
       this.policy.requestWindowMinutes,
       this.policy.duplicateWindowMinutes,
       24 * 60,
     );
-    const cutoff = now - longestWindowMinutes * 60_000;
-    this.requests = this.requests.filter((record) => record.requestedAt > cutoff);
+    return now - longestWindowMinutes * 60_000;
   }
 
   private async save(): Promise<void> {
@@ -110,6 +196,24 @@ export class RequestLedger {
     await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
     await rename(temporaryPath, this.filePath);
   }
+}
+
+function toRecentRequest(record: RequestRecord): RecentRequest {
+  return {
+    trackUri: record.trackUri,
+    trackName: record.trackName,
+    artists: record.artists,
+    requestedAt: record.requestedAt,
+  };
+}
+
+function countByUri(items: readonly { uri?: string }[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (!item.uri) continue;
+    counts.set(item.uri, (counts.get(item.uri) ?? 0) + 1);
+  }
+  return counts;
 }
 
 function isLedgerFile(value: unknown): value is LedgerFile {

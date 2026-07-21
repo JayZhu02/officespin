@@ -1,9 +1,14 @@
 import type { AppConfig } from "./config.js";
 import { type BotCommand, helpText } from "./commands.js";
 import { UserVisibleError } from "./errors.js";
-import { RequestLedger } from "./request-ledger.js";
+import { RequestLedger, type RecentRequest } from "./request-ledger.js";
 import { SearchSessionStore } from "./search-session-store.js";
 import { SpotifyClient } from "./spotify-client.js";
+import {
+  isSpotifyTrackReference,
+  rankTracks,
+  shouldAutoSelectTrack,
+} from "./track-ranking.js";
 import type {
   SpotifyPlayableItem,
   SpotifyPlaybackState,
@@ -44,6 +49,8 @@ export class JukeboxService {
         return this.currentSong();
       case "queue":
         return this.queue();
+      case "mine":
+        return this.mine(context);
       case "devices":
         return this.devices();
       case "skip":
@@ -70,21 +77,34 @@ export class JukeboxService {
 
   private async requestSong(query: string, context: CommandContext): Promise<string> {
     this.ledger.assertUserCanRequest(context.userId);
-    const track = await this.spotify.resolveTrack(query, this.config.policy.allowExplicit);
-    return this.queueTrack(track, context);
+    if (isSpotifyTrackReference(query)) {
+      const track = await this.spotify.resolveTrack(query, this.config.policy.allowExplicit);
+      return this.queueTrack(track, context);
+    }
+
+    const tracks = await this.findRankedTracks(query);
+    const first = tracks[0];
+    if (first && shouldAutoSelectTrack(query, tracks)) return this.queueTrack(first, context);
+
+    const candidates = tracks.slice(0, 5);
+    this.searches.save(context, query, candidates);
+    return formatSearchResults(query, candidates, this.config.policy.searchResultMinutes, true);
   }
 
   private async search(query: string, context: CommandContext): Promise<string> {
-    const tracks = await this.spotify.searchTracks(query, this.config.policy.allowExplicit, 5);
+    const tracks = (await this.findRankedTracks(query)).slice(0, 5);
     this.searches.save(context, query, tracks);
+    return formatSearchResults(query, tracks, this.config.policy.searchResultMinutes, false);
+  }
 
-    const lines = [`🔎 “${query}” 搜索结果：`];
-    tracks.forEach((track, index) => {
-      const artists = track.artists.map((artist) => artist.name).join("、") || "未知歌手";
-      lines.push(`${index + 1}. ${track.name} — ${artists} — ${track.album?.name ?? "未知专辑"}`);
-    });
-    lines.push("", `请在 ${this.config.policy.searchResultMinutes} 分钟内回复序号，例如“1”或“选择 1”。`);
-    return lines.join("\n");
+  private async findRankedTracks(query: string): Promise<SpotifyTrack[]> {
+    const tracks = await this.spotify.searchTracks(query, this.config.policy.allowExplicit, 10);
+    const ranked = rankTracks(query, tracks);
+    if (ranked.length > 0) return ranked;
+    throw new UserVisibleError(
+      `没有搜到“${query}”，可以换成“歌名 歌手”或“歌名 专辑名”再试。`,
+      "TRACK_NOT_FOUND",
+    );
   }
 
   private async selectSearchResult(index: number, context: CommandContext): Promise<string> {
@@ -117,8 +137,8 @@ export class JukeboxService {
         this.spotify.getQueue(),
       ]);
       return formatQueueEstimate(track, playback, queue);
-    } catch (error) {
-      console.warn("无法获取 Spotify 排队信息", error);
+    } catch {
+      // SpotifyClient owns structured failure logging; avoid duplicating errors here.
       return "ℹ️ 排队信息暂不可用。";
     }
   }
@@ -156,6 +176,56 @@ export class JukeboxService {
     return lines.join("\n");
   }
 
+  private async mine(context: CommandContext): Promise<string> {
+    const now = Date.now();
+    const summary = this.ledger.getUserSummary(context.userId, now);
+    const lines = [
+      "🎧 我的点歌",
+      `额度：已用 ${summary.used}/${this.config.policy.maxRequestsPerUser} 首，剩余 ${summary.remaining} 首。`,
+    ];
+
+    if (summary.resetAt !== null) {
+      lines.push(`下次恢复：${formatRelativeWait(summary.resetAt - now)}。`);
+    }
+
+    lines.push("", "最近点过：");
+    if (summary.recentRequests.length === 0) {
+      lines.push("（暂无记录）", "", "排队中：暂无可匹配的点歌。");
+      return lines.join("\n");
+    }
+    summary.recentRequests.forEach((record, index) => {
+      lines.push(`${index + 1}. ${recentRequestLabel(record)}`);
+    });
+
+    const [playbackResult, queueResult] = await Promise.allSettled([
+      this.spotify.getPlaybackState(),
+      this.spotify.getQueue(),
+    ]);
+    lines.push("", "排队中：");
+    if (queueResult.status === "rejected") {
+      lines.push("排队信息暂不可用。");
+      return lines.join("\n");
+    }
+
+    const queue = queueResult.value;
+    const playback = playbackResult.status === "fulfilled" ? playbackResult.value : undefined;
+    const attributions = this.ledger.matchQueueRequests(queue.queue, now);
+    const ownRequests = new Set(
+      summary.recentRequests.map((record) => requestIdentity(record.trackUri, record.requestedAt)),
+    );
+    let matched = 0;
+
+    queue.queue.forEach((item, index) => {
+      const attribution = attributions[index];
+      if (!attribution || !ownRequests.has(requestIdentity(item.uri, attribution.requestedAt))) return;
+      matched += 1;
+      const wait = estimateQueueWaitMilliseconds(index, playback, queue);
+      lines.push(`第 ${index + 1} 首 · ${trackLabel(item)} · ${formatRelativeWait(wait)}后`);
+    });
+    if (matched === 0) lines.push("暂无可可靠匹配的点歌。");
+    return lines.join("\n");
+  }
+
   private async devices(): Promise<string> {
     const devices = await this.spotify.getDevices();
     if (devices.length === 0) return "没有发现 Spotify 设备。请打开公司电脑上的 Spotify，并先手动播放一次。";
@@ -189,7 +259,19 @@ function formatQueueEstimate(
   });
 
   if (targetIndex < 0) return "ℹ️ 排队信息暂不可用。";
+  const waitingMilliseconds = estimateQueueWaitMilliseconds(targetIndex, playback, queue);
 
+  const waitingTime = waitingMilliseconds < 60_000
+    ? "不到 1 分钟"
+    : `约 ${Math.ceil(waitingMilliseconds / 60_000)} 分钟`;
+  return `⏳ 预计第 ${targetIndex + 1} 首轮到，${waitingTime}后播放。`;
+}
+
+function estimateQueueWaitMilliseconds(
+  targetIndex: number,
+  playback: SpotifyPlaybackState | undefined,
+  queue: SpotifyQueue,
+): number {
   const currentDuration = finiteDuration(playback?.item?.duration_ms);
   const currentProgress = Number.isFinite(playback?.progress_ms)
     ? (playback?.progress_ms ?? 0)
@@ -201,11 +283,40 @@ function formatQueueEstimate(
   for (let index = 0; index < targetIndex; index += 1) {
     waitingMilliseconds += finiteDuration(queue.queue[index]?.duration_ms);
   }
+  return waitingMilliseconds;
+}
 
-  const waitingTime = waitingMilliseconds < 60_000
-    ? "不到 1 分钟"
-    : `约 ${Math.ceil(waitingMilliseconds / 60_000)} 分钟`;
-  return `⏳ 预计第 ${targetIndex + 1} 首轮到，${waitingTime}后播放。`;
+function formatSearchResults(
+  query: string,
+  tracks: readonly SpotifyTrack[],
+  expiresInMinutes: number,
+  needsChoice: boolean,
+): string {
+  const heading = needsChoice
+    ? `🔎 “${query}”有多个可能结果，请选择：`
+    : `🔎 “${query}” 搜索结果：`;
+  const lines = [heading];
+  tracks.forEach((track, index) => {
+    const artists = track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+    lines.push(
+      `${index + 1}. ${track.name} — ${artists} — ${track.album?.name ?? "未知专辑"} · ${formatDuration(track.duration_ms)}`,
+    );
+  });
+  lines.push("", `请在 ${expiresInMinutes} 分钟内回复序号，例如“1”或“选择 1”。`);
+  return lines.join("\n");
+}
+
+function recentRequestLabel(record: RecentRequest): string {
+  return `${record.trackName} — ${record.artists || "未知歌手"}`;
+}
+
+function requestIdentity(trackUri: string, requestedAt: number): string {
+  return `${trackUri}\u0000${requestedAt}`;
+}
+
+function formatRelativeWait(milliseconds: number): string {
+  if (milliseconds < 60_000) return "不到 1 分钟";
+  return `约 ${Math.ceil(milliseconds / 60_000)} 分钟`;
 }
 
 function sameSpotifyItem(left: SpotifyPlayableItem, right: SpotifyTrack): boolean {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { AppConfig } from "../src/config.js";
+import { UserVisibleError } from "../src/errors.js";
 import { JukeboxService, formatDuration } from "../src/jukebox-service.js";
 import type { RequestLedger } from "../src/request-ledger.js";
 import type { SpotifyClient } from "../src/spotify-client.js";
@@ -106,8 +107,8 @@ test("reports the queue position and estimated wait after adding a track", async
   const requested = searchTrack("requested", "Requested", "Artist", "Album");
 
   const spotify = {
-    async resolveTrack() {
-      return requested;
+    async searchTracks() {
+      return [requested];
     },
     async addToQueue() {
       return device;
@@ -136,8 +137,8 @@ test("uses the last matching queue item when the requested track is repeated", a
   ahead.duration_ms = 90_000;
 
   const spotify = {
-    async resolveTrack() {
-      return requested;
+    async searchTracks() {
+      return [requested];
     },
     async addToQueue() {
       return device;
@@ -168,8 +169,8 @@ test("estimates from queued tracks when playback state is unavailable", async ()
   const requested = searchTrack("requested", "Requested", "Artist", "Album");
 
   const spotify = {
-    async resolveTrack() {
-      return requested;
+    async searchTracks() {
+      return [requested];
     },
     async addToQueue() {
       return device;
@@ -194,8 +195,8 @@ test("estimates from queued tracks when playback state is unavailable", async ()
 test("falls back when the queue is empty after adding a track", async () => {
   const requested = searchTrack("requested", "Requested", "Artist", "Album");
   const spotify = {
-    async resolveTrack() {
-      return requested;
+    async searchTracks() {
+      return [requested];
     },
     async addToQueue() {
       return device;
@@ -221,8 +222,8 @@ test("keeps the request successful when queue information lookup fails", async (
   const requested = searchTrack("requested", "Requested", "Artist", "Album");
   const records: SpotifyTrack[] = [];
   const spotify = {
-    async resolveTrack() {
-      return requested;
+    async searchTracks() {
+      return [requested];
     },
     async addToQueue() {
       return device;
@@ -292,9 +293,10 @@ test("shows numbered search results and queues the selected track", async () => 
 
   const resultsReply = await service.execute({ kind: "search", query: "晴天" }, context);
 
-  assert.deepEqual(searchCalls, [["晴天", false, 5]]);
+  assert.deepEqual(searchCalls, [["晴天", false, 10]]);
   assert.match(resultsReply, /1\.\s+晴天\s+—\s+周杰伦\s+—\s+叶惠美/);
   assert.match(resultsReply, /2\.\s+晴天（现场版）\s+—\s+五月天\s+—\s+现场人生/);
+  assert.match(resultsReply, /· 3:30/);
   assert.equal(queued.length, 0);
 
   const selectedReply = await service.execute({ kind: "select", index: 2 }, context);
@@ -306,4 +308,172 @@ test("shows numbered search results and queues the selected track", async () => 
   assert.match(selectedReply, /已加入播放队列/);
   assert.match(selectedReply, /晴天（现场版）/);
   assert.match(selectedReply, /办公室音箱/);
+});
+
+test("resolves a Spotify link directly without running a keyword search", async () => {
+  const requested = searchTrack(
+    "4uLU6hMCjMI75M1A2tKUQC",
+    "Never Gonna Give You Up",
+    "Rick Astley",
+    "Whenever You Need Somebody",
+  );
+  let resolveCalls = 0;
+  let searchCalls = 0;
+  const spotify = {
+    async resolveTrack() {
+      resolveCalls += 1;
+      return requested;
+    },
+    async searchTracks() {
+      searchCalls += 1;
+      return [requested];
+    },
+    async addToQueue() {
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [requested] };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+
+  const reply = await service.execute(
+    {
+      kind: "request",
+      query: "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=test",
+    },
+    { userId: "user-1", userName: "Alice" },
+  );
+
+  assert.equal(resolveCalls, 1);
+  assert.equal(searchCalls, 0);
+  assert.match(reply, /已加入播放队列/);
+});
+
+test("searches ten tracks once and directly queues a unique title-and-artist match", async () => {
+  const requested = searchTrack("primary", "晴天", "周杰伦", "叶惠美");
+  const other = searchTrack("other", "晴天（现场版）", "五月天", "现场人生");
+  const searchCalls: Array<[string, boolean, number]> = [];
+  const queued: SpotifyTrack[] = [];
+  const spotify = {
+    async searchTracks(query: string, allowExplicit: boolean, limit: number) {
+      searchCalls.push([query, allowExplicit, limit]);
+      return [other, requested];
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [requested] };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+
+  const reply = await service.execute(
+    { kind: "request", query: "晴天 周杰伦" },
+    { userId: "user-1", userName: "Alice", conversationId: "group-1" },
+  );
+
+  assert.deepEqual(searchCalls, [["晴天 周杰伦", false, 10]]);
+  assert.deepEqual(queued.map(({ id }) => id), ["primary"]);
+  assert.match(reply, /已加入播放队列/);
+});
+
+test("keeps ambiguous keyword candidates isolated to the requesting user", async () => {
+  const first = searchTrack("first", "Hello", "Adele", "25");
+  const second = searchTrack("second", "Hello", "Lionel Richie", "Can't Slow Down");
+  const queued: SpotifyTrack[] = [];
+  let searchCalls = 0;
+  const spotify = {
+    async searchTracks(_query: string, _allowExplicit: boolean, limit: number) {
+      searchCalls += 1;
+      assert.equal(limit, 10);
+      return [first, second];
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [first] };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const owner = { userId: "user-1", userName: "Alice", conversationId: "group-1" };
+
+  const reply = await service.execute({ kind: "request", query: "Hello" }, owner);
+
+  assert.equal(searchCalls, 1);
+  assert.equal(queued.length, 0);
+  assert.match(reply, /有多个可能结果/);
+  assert.match(reply, /Hello — Adele — 25 · 3:30/);
+  await assert.rejects(
+    service.execute(
+      { kind: "select", index: 1 },
+      { userId: "user-2", userName: "Bob", conversationId: "group-1" },
+    ),
+    (error: unknown) =>
+      error instanceof UserVisibleError && error.code === "SEARCH_SESSION_NOT_FOUND",
+  );
+
+  await service.execute({ kind: "select", index: 1 }, owner);
+  assert.deepEqual(queued.map(({ id }) => id), ["first"]);
+});
+
+test("reports quota, recent songs, and a conservatively matched queue ETA", async () => {
+  const current = searchTrack("current", "Current", "Artist", "Album");
+  current.duration_ms = 300_000;
+  const ahead = searchTrack("ahead", "Ahead", "Artist", "Album");
+  ahead.duration_ms = 120_000;
+  const requested = searchTrack("requested", "Requested", "Artist", "Album");
+  const requestedAt = Date.now() - 10_000;
+  const spotify = {
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 120_000, item: current };
+    },
+    async getQueue() {
+      return { currently_playing: current, queue: [ahead, requested] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    getUserSummary() {
+      return {
+        used: 2,
+        remaining: 1,
+        resetAt: Date.now() + 20 * 60_000,
+        recentRequests: [
+          {
+            trackUri: requested.uri,
+            trackName: requested.name,
+            artists: "Artist",
+            requestedAt,
+          },
+        ],
+      };
+    },
+    matchQueueRequests() {
+      return [null, { requestedByName: "Alice", requestedAt }];
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+
+  const reply = await service.execute(
+    { kind: "mine" },
+    { userId: "user-1", userName: "Alice" },
+  );
+
+  assert.match(reply, /已用 2\/3 首，剩余 1 首/);
+  assert.match(reply, /Requested — Artist/);
+  assert.match(reply, /第 2 首 · Requested — Artist · 约 5 分钟后/);
+  assert.doesNotMatch(reply, /user-1/);
 });

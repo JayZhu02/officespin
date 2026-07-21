@@ -4,6 +4,7 @@ export type BotCommand =
   | { kind: "select"; index: number }
   | { kind: "current" }
   | { kind: "queue" }
+  | { kind: "mine" }
   | { kind: "devices" }
   | { kind: "skip" }
   | { kind: "pause" }
@@ -33,6 +34,7 @@ export function parseCommand(raw: string): BotCommand {
 
   if (/^(?:当前|正在播放|现在放的|now)$/i.test(text)) return { kind: "current" };
   if (/^(?:队列|歌单|下一首是什么|queue)$/i.test(text)) return { kind: "queue" };
+  if (/^(?:我的点歌|我的|额度)$/i.test(text)) return { kind: "mine" };
   if (/^(?:设备|播放器|devices?)$/i.test(text)) return { kind: "devices" };
   if (/^(?:切歌|下一首|跳过|skip)$/i.test(text)) return { kind: "skip" };
   if (/^(?:暂停|pause)$/i.test(text)) return { kind: "pause" };
@@ -54,7 +56,7 @@ export function helpText(isAdmin: boolean): string {
     "• 搜索+歌名/歌手/专辑，然后回复序号",
     "• 点歌 歌名 歌手",
     "• 点歌 Spotify曲目链接",
-    "• 当前 / 队列 / 设备 / 帮助",
+    "• 当前 / 队列 / 我的点歌 / 设备 / 帮助",
   ];
   lines.push("• 切歌");
   if (isAdmin) lines.push("• 管理员：暂停 / 继续 / 音量 35");

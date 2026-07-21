@@ -5,8 +5,17 @@ import axios, { type AxiosRequestConfig, type AxiosResponse } from "axios";
 
 import type { AppConfig } from "../src/config.js";
 import { UserVisibleError } from "../src/errors.js";
-import { parseSpotifyTrackId, SpotifyClient } from "../src/spotify-client.js";
-import type { SpotifyDevice, SpotifyTrack } from "../src/spotify-types.js";
+import {
+  parseSpotifyTrackId,
+  SpotifyClient,
+  type SpotifyClientOptions,
+} from "../src/spotify-client.js";
+import type {
+  SpotifyDevice,
+  SpotifyPlaybackState,
+  SpotifyQueue,
+  SpotifyTrack,
+} from "../src/spotify-types.js";
 import type { SpotifyTokenStore, StoredSpotifyToken } from "../src/token-store.js";
 
 const TRACK_ID = "4uLU6hMCjMI75M1A2tKUQC";
@@ -67,6 +76,18 @@ const TRACK: SpotifyTrack = {
   duration_ms: 180_000,
   explicit: false,
   artists: [{ id: "artist-id", name: "Test Artist" }],
+};
+
+const PLAYBACK: SpotifyPlaybackState = {
+  is_playing: true,
+  progress_ms: 12_000,
+  item: TRACK,
+  device: DEVICES[0],
+};
+
+const QUEUE: SpotifyQueue = {
+  currently_playing: TRACK,
+  queue: [TRACK],
 };
 
 test("transfers playback and routes every player control to the web-selected device", async (t) => {
@@ -253,8 +274,287 @@ test("does not retry player mutations after a network failure", async (t) => {
   assert.equal(queueRequests, 1);
 });
 
+test("does not expose Spotify response bodies in errors or structured logs", async (t) => {
+  const events: Record<string, unknown>[] = [];
+  installSpotifyApiMock(t, () => axiosResponse({
+    error: { message: "sensitive response payload" },
+  }, 500));
+  const client = await createAuthorizedClient({}, {
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+
+  await assert.rejects(client.searchTracks("query", true), (error: unknown) => (
+    error instanceof UserVisibleError
+    && error.code === "SPOTIFY_API_ERROR"
+    && !error.message.includes("sensitive response payload")
+  ));
+  assert.equal(JSON.stringify(events).includes("sensitive response payload"), false);
+});
+
+test("caches playback, queue, and devices with independent TTLs and merges concurrent reads", async (t) => {
+  let now = 0;
+  const requests = { playback: 0, queue: 0, devices: 0 };
+  installSpotifyApiMock(t, (config) => {
+    if (config.url?.endsWith("/me/player/devices")) {
+      requests.devices += 1;
+      return axiosResponse({ devices: DEVICES });
+    }
+    if (config.url?.endsWith("/me/player/queue")) {
+      requests.queue += 1;
+      return axiosResponse(QUEUE);
+    }
+    if (config.url?.endsWith("/me/player")) {
+      requests.playback += 1;
+      return axiosResponse(PLAYBACK);
+    }
+    throw new Error(`unexpected Spotify request: ${config.url ?? "missing URL"}`);
+  });
+
+  const client = await createAuthorizedClient({}, { now: () => now });
+  await Promise.all([
+    client.getPlaybackState(),
+    client.getPlaybackState(),
+    client.getQueue(),
+    client.getQueue(),
+    client.getDevices(),
+    client.getDevices(),
+  ]);
+  assert.deepEqual(requests, { playback: 1, queue: 1, devices: 1 });
+  assert.equal(client.getSyncState().status, "fresh");
+
+  now = 4_999;
+  await Promise.all([client.getPlaybackState(), client.getQueue(), client.getDevices()]);
+  assert.deepEqual(requests, { playback: 1, queue: 1, devices: 1 });
+
+  now = 5_000;
+  await client.getPlaybackState();
+  assert.deepEqual(requests, { playback: 2, queue: 1, devices: 1 });
+
+  now = 15_000;
+  await client.getQueue();
+  assert.deepEqual(requests, { playback: 2, queue: 2, devices: 1 });
+
+  now = 60_000;
+  await client.getDevices();
+  assert.deepEqual(requests, { playback: 2, queue: 2, devices: 2 });
+  assert.deepEqual(client.getSyncState().staleResources, ["playback", "queue"]);
+});
+
+test("returns stale cached reads after a transport outage and exposes offline sync state", async (t) => {
+  let now = 0;
+  let fail = false;
+  let requests = 0;
+  const retryDelays: number[] = [];
+  installSpotifyApiMock(t, (config) => {
+    assert.ok(config.url?.endsWith("/me/player"));
+    requests += 1;
+    if (fail) throw Object.assign(new Error("socket reset with secret payload"), { code: "ECONNRESET" });
+    return axiosResponse(PLAYBACK);
+  });
+
+  const events: Record<string, unknown>[] = [];
+  const client = await createAuthorizedClient({}, {
+    now: () => now,
+    random: () => 0.5,
+    sleep: async (milliseconds) => { retryDelays.push(milliseconds); },
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+
+  now = 5_001;
+  fail = true;
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+  assert.equal(requests, 3);
+  assert.deepEqual(retryDelays, [500]);
+  assert.deepEqual(client.getSyncState(), {
+    status: "offline",
+    lastSuccessfulAt: new Date(0).toISOString(),
+    nextRetryAt: null,
+    consecutiveFailures: 2,
+    staleResources: ["playback", "queue", "devices"],
+  });
+  assert.equal(events[0]?.eventCode, "SPOTIFY_NETWORK_FAILURE");
+  assert.equal(JSON.stringify(events).includes("secret payload"), false);
+});
+
+test("bounds upstream probes and structured logs during a ten-minute outage", async (t) => {
+  let now = 0;
+  let outage = false;
+  let requests = 0;
+  const events: Record<string, unknown>[] = [];
+  installSpotifyApiMock(t, () => {
+    requests += 1;
+    if (outage) throw Object.assign(new Error("proxy unavailable"), { code: "ECONNREFUSED" });
+    return axiosResponse(PLAYBACK);
+  });
+
+  const client = await createAuthorizedClient({}, {
+    now: () => now,
+    random: () => 0,
+    sleep: async () => undefined,
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+
+  outage = true;
+  for (now = 5_000; now <= 600_000; now += 5_000) {
+    assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+  }
+
+  assert.ok(requests <= 8, `expected at most 8 upstream calls, received ${requests}`);
+  assert.ok(events.length <= 15, `expected at most 15 log events, received ${events.length}`);
+  assert.equal(client.getSyncState().status, "offline");
+});
+
+test("opens one global half-open probe and advances circuit backoff through recovery", async (t) => {
+  let now = 0;
+  let requests = 0;
+  let mode: "fail" | "pending-fail" | "success" = "fail";
+  let rejectProbe: ((reason: Error) => void) | undefined;
+  const events: Record<string, unknown>[] = [];
+  installSpotifyApiMock(t, () => {
+    requests += 1;
+    if (mode === "success") {
+      return axiosResponse({ tracks: { items: [TRACK] } });
+    }
+    if (mode === "pending-fail") {
+      return new Promise<AxiosResponse>((_resolve, reject) => { rejectProbe = reject; });
+    }
+    throw Object.assign(new Error("socket reset"), { code: "ECONNRESET" });
+  });
+
+  const client = await createAuthorizedClient({}, {
+    now: () => now,
+    random: () => 0,
+    sleep: async () => undefined,
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+
+  await assert.rejects(client.searchTracks("first", true), hasCode("SPOTIFY_NETWORK"));
+  await assert.rejects(client.searchTracks("second", true), hasCode("SPOTIFY_NETWORK"));
+  assert.equal(requests, 3);
+  assert.equal(client.getSyncState().nextRetryAt, new Date(30_000).toISOString());
+
+  await assert.rejects(client.searchTracks("blocked", true), hasCode("SPOTIFY_NETWORK"));
+  assert.equal(requests, 3);
+
+  now = 30_000;
+  mode = "pending-fail";
+  const probe = client.searchTracks("probe", true);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const competing = client.searchTracks("competing", true);
+  await assert.rejects(competing, hasCode("SPOTIFY_NETWORK"));
+  assert.equal(requests, 4);
+  assert.ok(rejectProbe);
+  rejectProbe(new Error("probe failed"));
+  await assert.rejects(probe, hasCode("SPOTIFY_NETWORK"));
+  assert.equal(client.getSyncState().nextRetryAt, new Date(90_000).toISOString());
+
+  mode = "fail";
+  now = 90_000;
+  await assert.rejects(client.searchTracks("probe two", true), hasCode("SPOTIFY_NETWORK"));
+  assert.equal(client.getSyncState().nextRetryAt, new Date(210_000).toISOString());
+
+  now = 210_000;
+  await assert.rejects(client.searchTracks("probe three", true), hasCode("SPOTIFY_NETWORK"));
+  assert.equal(client.getSyncState().nextRetryAt, new Date(510_000).toISOString());
+
+  now = 510_000;
+  mode = "success";
+  assert.deepEqual(await client.searchTracks("recovered", true), [TRACK]);
+  assert.equal(client.getSyncState().consecutiveFailures, 0);
+  assert.equal(client.getSyncState().nextRetryAt, null);
+  assert.ok(events.some((event) => event.eventCode === "SPOTIFY_NETWORK_FAILURE_SUMMARY"));
+  assert.equal(events.at(-1)?.eventCode, "SPOTIFY_NETWORK_RECOVERED");
+});
+
+test("honors Retry-After globally and serves stale cache without more upstream calls", async (t) => {
+  let now = 0;
+  let requests = 0;
+  let rateLimited = false;
+  installSpotifyApiMock(t, (config) => {
+    assert.ok(config.url?.endsWith("/me/player"));
+    requests += 1;
+    return rateLimited
+      ? axiosResponse({ error: { message: "too many requests" } }, 429, { "retry-after": "42" })
+      : axiosResponse(PLAYBACK);
+  });
+
+  const client = await createAuthorizedClient({}, {
+    now: () => now,
+    sleep: async () => undefined,
+    logger: { error: () => undefined, info: () => undefined },
+  });
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+
+  now = 5_001;
+  rateLimited = true;
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+  assert.equal(requests, 2);
+  assert.deepEqual(client.getSyncState(), {
+    status: "rate_limited",
+    lastSuccessfulAt: new Date(0).toISOString(),
+    nextRetryAt: new Date(47_001).toISOString(),
+    consecutiveFailures: 0,
+    staleResources: ["playback", "queue", "devices"],
+  });
+
+  await assert.rejects(client.getQueue(), hasCode("SPOTIFY_RATE_LIMITED"));
+  now = 47_000;
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+  assert.equal(requests, 2);
+
+  now = 47_001;
+  rateLimited = false;
+  assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
+  assert.equal(requests, 3);
+  assert.notEqual(client.getSyncState().status, "rate_limited");
+});
+
+test("invalidates only the resources affected by successful mutations", async (t) => {
+  const reads = { playback: 0, queue: 0, devices: 0 };
+  installSpotifyApiMock(t, (config) => {
+    if (config.method === "GET" && config.url?.endsWith("/me/player/devices")) {
+      reads.devices += 1;
+      return axiosResponse({ devices: DEVICES });
+    }
+    if (config.method === "GET" && config.url?.endsWith("/me/player/queue")) {
+      reads.queue += 1;
+      return axiosResponse(QUEUE);
+    }
+    if (config.method === "GET" && config.url?.endsWith("/me/player")) {
+      reads.playback += 1;
+      return axiosResponse(PLAYBACK);
+    }
+    return axiosResponse(undefined, 204);
+  });
+
+  const client = await createAuthorizedClient();
+  await Promise.all([client.getPlaybackState(), client.getQueue(), client.getDevices()]);
+  await client.addToQueue(TRACK);
+  await Promise.all([client.getPlaybackState(), client.getQueue(), client.getDevices()]);
+  assert.deepEqual(reads, { playback: 1, queue: 2, devices: 1 });
+
+  await client.selectDevice("phone-id");
+  await Promise.all([client.getPlaybackState(), client.getQueue(), client.getDevices()]);
+  assert.deepEqual(reads, { playback: 2, queue: 2, devices: 2 });
+});
+
 async function createAuthorizedClient(
   overrides: Partial<AppConfig["spotify"]> = {},
+  options: SpotifyClientOptions = {},
 ): Promise<SpotifyClient> {
   const config: AppConfig["spotify"] = {
     clientId: "client-id",
@@ -273,7 +573,7 @@ async function createAuthorizedClient(
     load: async () => storedToken,
     save: async () => undefined,
   } as unknown as SpotifyTokenStore;
-  const client = new SpotifyClient(config, tokenStore);
+  const client = new SpotifyClient(config, tokenStore, options);
   await client.initialize();
   return client;
 }
@@ -288,12 +588,20 @@ function installSpotifyApiMock(
   t.mock.method(target, "request", handler);
 }
 
-function axiosResponse<T>(data: T, status = 200): AxiosResponse<T> {
+function axiosResponse<T>(
+  data: T,
+  status = 200,
+  headers: Record<string, string> = {},
+): AxiosResponse<T> {
   return {
     data,
     status,
     statusText: status === 204 ? "No Content" : "OK",
-    headers: {},
+    headers,
     config: {},
   } as AxiosResponse<T>;
+}
+
+function hasCode(code: string): (error: unknown) => boolean {
+  return (error: unknown) => error instanceof UserVisibleError && error.code === code;
 }

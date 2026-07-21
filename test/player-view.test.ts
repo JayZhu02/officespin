@@ -132,6 +132,29 @@ test("limits queue items to 30 and assigns one-based positions", () => {
   assert.equal(queue.items[29]?.id, "track-30");
 });
 
+test("adds conservative request attribution and cumulative wait estimates", () => {
+  const queue = toQueueView(
+    {
+      currently_playing: episode(),
+      queue: [track(1), track(2)],
+    },
+    {
+      currentRemainingMs: 90_000,
+      attributions: [
+        { requestedByName: "Alice", requestedAt: Date.UTC(2026, 6, 21, 6) },
+        null,
+      ],
+    },
+  );
+
+  assert.equal(queue.items[0]?.requestedByName, "Alice");
+  assert.equal(queue.items[0]?.requestedAt, "2026-07-21T06:00:00.000Z");
+  assert.equal(queue.items[0]?.estimatedWaitMs, 90_000);
+  assert.equal(queue.items[1]?.requestedByName, null);
+  assert.equal(queue.items[1]?.requestedAt, null);
+  assert.equal(queue.items[1]?.estimatedWaitMs, 300_123);
+});
+
 test("maps devices and lets an explicit selection override the active device", () => {
   const selectedDevice: SpotifyDevice = {
     id: "device-selected",

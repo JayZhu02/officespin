@@ -1,11 +1,23 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { jukeboxApi } from "./api";
-import { activeDevice, nextTrack, playback, speakerDevice } from "./test/fixtures";
-import { consumeSpotifyConnectionResult, useJukebox, VOLUME_DEBOUNCE_MS } from "./useJukebox";
+import {
+  activeDevice,
+  jukeboxSnapshot,
+  playback,
+} from "./test/fixtures";
+import {
+  consumeSpotifyConnectionResult,
+  CONTROL_STALE_MS,
+  IDLE_POLL_MS,
+  PLAYING_POLL_MS,
+  useJukebox,
+  VOLUME_DEBOUNCE_MS,
+} from "./useJukebox";
 
 vi.mock("./api", () => ({
   jukeboxApi: {
+    getSnapshot: vi.fn(),
     getPlayer: vi.fn(),
     getQueue: vi.fn(),
     getDevices: vi.fn(),
@@ -27,18 +39,17 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+async function flushPromises() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
 beforeEach(() => {
+  vi.clearAllMocks();
   window.history.replaceState(null, "", "/");
-  api.getPlayer.mockResolvedValue({
-    authorized: true,
-    playback,
-    selectedDeviceId: activeDevice.id,
-  });
-  api.getQueue.mockResolvedValue({ currentlyPlaying: playback.item, items: [nextTrack] });
-  api.getDevices.mockResolvedValue({
-    items: [activeDevice, speakerDevice],
-    selectedDeviceId: activeDevice.id,
-  });
+  api.getSnapshot.mockResolvedValue(jukeboxSnapshot());
   api.runAction.mockResolvedValue(undefined);
   api.setVolume.mockResolvedValue(undefined);
   api.selectDevice.mockResolvedValue(undefined);
@@ -46,6 +57,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("OAuth result", () => {
@@ -126,26 +138,169 @@ describe("useJukebox controls", () => {
     expect(result.current.toast?.message).toContain("会议室音箱");
   });
 
-  it("keeps the last device selection when playback temporarily has no active device", async () => {
+  it("keeps the last device selection when a stale snapshot has no active device", async () => {
     const { result } = renderHook(() => useJukebox());
     await waitFor(() => expect(result.current.selectedDeviceId).toBe(activeDevice.id));
 
-    api.getPlayer.mockResolvedValueOnce({
-      authorized: true,
-      playback: {
-        isPlaying: false,
-        progressMs: 0,
-        item: null,
-        device: null,
-      },
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      playback: { isPlaying: false, progressMs: 0, item: null, device: null },
+      devices: [],
       selectedDeviceId: null,
-    });
-    api.getDevices.mockRejectedValueOnce(new Error("设备列表暂时不可用"));
+      sync: {
+        status: "stale",
+        lastSuccessfulAt: new Date().toISOString(),
+        nextRetryAt: null,
+        consecutiveFailures: 1,
+        staleResources: ["playback", "devices"],
+      },
+    }));
 
     await act(async () => {
       await result.current.refreshAll();
     });
 
     expect(result.current.selectedDeviceId).toBe(activeDevice.id);
+    expect(result.current.devices).toHaveLength(2);
+  });
+
+  it("clears a missing device selection after a fresh snapshot", async () => {
+    const { result } = renderHook(() => useJukebox());
+    await waitFor(() => expect(result.current.selectedDeviceId).toBe(activeDevice.id));
+
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      playback: { isPlaying: false, progressMs: 0, item: null, device: null },
+      devices: [],
+      selectedDeviceId: null,
+      sync: {
+        status: "fresh",
+        lastSuccessfulAt: new Date().toISOString(),
+        nextRetryAt: null,
+        consecutiveFailures: 0,
+        staleResources: [],
+      },
+    }));
+
+    await act(async () => {
+      await result.current.refreshAll();
+    });
+
+    expect(result.current.selectedDeviceId).toBeNull();
+    expect(result.current.devices).toEqual([]);
+  });
+});
+
+describe("useJukebox adaptive snapshot polling", () => {
+  const startTime = new Date("2026-07-21T06:00:00.000Z");
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(startTime);
+    api.getSnapshot.mockResolvedValue(jukeboxSnapshot({
+      sync: {
+        status: "fresh",
+        lastSuccessfulAt: startTime.toISOString(),
+        nextRetryAt: null,
+        consecutiveFailures: 0,
+        staleResources: [],
+      },
+    }));
+  });
+
+  it("polls playing snapshots after 5 seconds and idle snapshots after 15 seconds", async () => {
+    const { result } = renderHook(() => useJukebox());
+    await flushPromises();
+    expect(result.current.playback?.isPlaying).toBe(true);
+    expect(api.getSnapshot).toHaveBeenCalledTimes(1);
+
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      playback: { ...playback, isPlaying: false },
+      sync: {
+        status: "fresh",
+        lastSuccessfulAt: new Date(startTime.getTime() + PLAYING_POLL_MS).toISOString(),
+        nextRetryAt: null,
+        consecutiveFailures: 0,
+        staleResources: [],
+      },
+    }));
+    await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    expect(result.current.playback?.isPlaying).toBe(false);
+
+    await act(async () => vi.advanceTimersByTimeAsync(IDLE_POLL_MS - 1));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses nextRetryAt and allows only the scheduled retry", async () => {
+    renderHook(() => useJukebox());
+    await flushPromises();
+
+    const retryAt = startTime.getTime() + PLAYING_POLL_MS + 30_000;
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      sync: {
+        status: "rate_limited",
+        lastSuccessfulAt: startTime.toISOString(),
+        nextRetryAt: new Date(retryAt).toISOString(),
+        consecutiveFailures: 1,
+        staleResources: ["playback", "queue", "devices"],
+      },
+    }));
+    await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+
+    await act(async () => vi.advanceTimersByTimeAsync(29_999));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("retains the last snapshot and disables controls after 15 seconds without success", async () => {
+    const { result } = renderHook(() => useJukebox());
+    await flushPromises();
+    const rememberedTrack = result.current.playback?.item?.name;
+    api.getSnapshot.mockRejectedValue(new Error("代理不可用"));
+
+    await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
+    expect(result.current.sync?.status).toBe("offline");
+    expect(result.current.playback?.item?.name).toBe(rememberedTrack);
+    expect(result.current.controlsDisabled).toBe(false);
+
+    await act(async () => vi.advanceTimersByTimeAsync(CONTROL_STALE_MS - PLAYING_POLL_MS + 1_001));
+    expect(result.current.playback?.item?.name).toBe(rememberedTrack);
+    expect(result.current.controlsDisabled).toBe(true);
+    expect(result.current.secondsUntilRetry).not.toBeNull();
+  });
+
+  it("stops polling while hidden and refreshes immediately when visible again", async () => {
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+    renderHook(() => useJukebox());
+    await flushPromises();
+    expect(api.getSnapshot).toHaveBeenCalledTimes(1);
+
+    visibility = "hidden";
+    document.dispatchEvent(new Event("visibilitychange"));
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(1);
+
+    visibility = "visible";
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+      await Promise.resolve();
+    });
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes immediately when the browser reports that the network recovered", async () => {
+    renderHook(() => useJukebox());
+    await flushPromises();
+    expect(api.getSnapshot).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await Promise.resolve();
+    });
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
   });
 });

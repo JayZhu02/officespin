@@ -67,6 +67,16 @@ class FakeSpotify {
     return this.selectedDeviceId;
   }
 
+  getSyncState() {
+    return {
+      status: "fresh" as const,
+      lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
+      nextRetryAt: null,
+      consecutiveFailures: 0,
+      staleResources: [],
+    };
+  }
+
   async resume(): Promise<void> {
     this.actions.push("play");
   }
@@ -96,6 +106,12 @@ class FakeSpotify {
 
 async function withServer(
   run: (baseUrl: string, spotify: FakeSpotify) => Promise<void>,
+  getDingTalkState?: () => {
+    connected: boolean;
+    reconnecting: boolean;
+    queuedMessages: number;
+    status: "stopped" | "connecting" | "connected" | "reconnecting" | "disconnected";
+  },
 ): Promise<void> {
   const webRoot = await mkdtemp(path.join(os.tmpdir(), "jukebox-web-"));
   await mkdir(path.join(webRoot, "assets"));
@@ -107,6 +123,7 @@ async function withServer(
     host: "127.0.0.1",
     port: 0,
     webRoot,
+    getDingTalkState,
   });
 
   try {
@@ -141,6 +158,87 @@ test("reports the configured Spotify device as the effective selected device", a
     assert.equal(body.items.find((device) => device.id === desktop.id)?.isSelected, true);
     assert.equal(body.items.find((device) => device.id === phone.id)?.isSelected, false);
   });
+});
+
+test("returns one player, queue, device, and sync snapshot", async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/snapshot`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      authorized: boolean;
+      playback: { isPlaying: boolean } | null;
+      queue: { items: unknown[] };
+      devices: Array<{ id: string | null; isSelected: boolean }>;
+      selectedDeviceId: string | null;
+      sync: { status: string; lastSuccessfulAt: string | null };
+    };
+
+    assert.equal(body.authorized, true);
+    assert.equal(body.playback?.isPlaying, true);
+    assert.deepEqual(body.queue.items, []);
+    assert.equal(body.selectedDeviceId, desktop.id);
+    assert.equal(body.devices.find((device) => device.id === desktop.id)?.isSelected, true);
+    assert.deepEqual(body.sync, {
+      status: "fresh",
+      lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
+      nextRetryAt: null,
+      consecutiveFailures: 0,
+      staleResources: [],
+    });
+  });
+});
+
+test("keeps health HTTP 200 while reporting component detail", async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/health`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      ok: boolean;
+      status: string;
+      spotify: { authorized: boolean; status: string };
+      dingtalk: unknown;
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.status, "ok");
+    assert.deepEqual(body.spotify, {
+      authorized: true,
+      status: "fresh",
+      lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
+      nextRetryAt: null,
+      consecutiveFailures: 0,
+    });
+    assert.equal(body.dingtalk, null);
+  });
+});
+
+test("reports degraded health without changing liveness status when DingTalk is reconnecting", async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/health`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      ok: boolean;
+      status: string;
+      dingtalk: {
+        connected: boolean;
+        reconnecting: boolean;
+        queuedMessages: number;
+        status: string;
+      };
+    };
+    assert.equal(body.ok, true);
+    assert.equal(body.status, "degraded");
+    assert.deepEqual(body.dingtalk, {
+      connected: false,
+      reconnecting: true,
+      queuedMessages: 4,
+      status: "reconnecting",
+    });
+  }, () => ({
+    connected: false,
+    reconnecting: true,
+    queuedMessages: 4,
+    status: "reconnecting",
+  }));
 });
 
 test("accepts same-origin player actions and requires an Origin header", async () => {

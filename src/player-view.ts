@@ -12,6 +12,16 @@ import type {
   QueueView,
 } from "./control-api.js";
 
+export interface QueueItemAttribution {
+  requestedByName: string;
+  requestedAt: number;
+}
+
+export interface QueueViewOptions {
+  attributions?: readonly (QueueItemAttribution | null)[];
+  currentRemainingMs?: number | null;
+}
+
 export type {
   DeviceView,
   PlaybackView,
@@ -70,13 +80,23 @@ export function toPlaybackView(
   };
 }
 
-export function toQueueView(queue?: SpotifyQueue | null): QueueView {
+export function toQueueView(queue?: SpotifyQueue | null, options: QueueViewOptions = {}): QueueView {
+  let estimatedWaitMs = nullableNonNegativeInteger(options.currentRemainingMs);
   return {
     currentlyPlaying: queue?.currently_playing ? toPlayerItemView(queue.currently_playing) : null,
-    items: (queue?.queue ?? []).slice(0, 30).map((item, index) => ({
-      ...toPlayerItemView(item),
-      position: index + 1,
-    })),
+    items: (queue?.queue ?? []).slice(0, 30).map((item, index) => {
+      const view = toPlayerItemView(item);
+      const attribution = options.attributions?.[index] ?? null;
+      const itemWaitMs = estimatedWaitMs;
+      if (estimatedWaitMs !== null) estimatedWaitMs += view.durationMs;
+      return {
+        ...view,
+        position: index + 1,
+        requestedByName: attribution?.requestedByName.trim() || null,
+        requestedAt: toIsoTimestamp(attribution?.requestedAt),
+        estimatedWaitMs: itemWaitMs,
+      };
+    }),
   };
 }
 
@@ -125,6 +145,16 @@ function nonNegativeInteger(value: number): number {
 function nullablePercent(value: number | null): number | null {
   if (value === null || !Number.isFinite(value)) return null;
   return Math.max(0, Math.min(100, Math.trunc(value)));
+}
+
+function nullableNonNegativeInteger(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.trunc(value));
+}
+
+function toIsoTimestamp(value: number | undefined): string | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return new Date(value).toISOString();
 }
 
 function positiveNumber(value: number | null | undefined): number | undefined {

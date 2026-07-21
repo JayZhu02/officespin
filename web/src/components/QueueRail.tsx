@@ -46,12 +46,19 @@ export function QueueRail({ authorized, items, loading, refreshing, onRefresh }:
         <ol className="queue-list">
           {items.map((item, index) => {
             const secondary = [itemArtist(item), itemAlbum(item)].filter(Boolean).join(" · ");
+            const requestDetails = [
+              item.requestedByName ? `由 ${item.requestedByName} 点` : null,
+              item.estimatedWaitMs === null
+                ? null
+                : `约 ${Math.max(1, Math.ceil(item.estimatedWaitMs / 60_000))} 分钟后`,
+            ].filter(Boolean).join(" · ");
             return (
               <li className="queue-item" key={`${item.uri}-${item.position}`}>
                 <span className="queue-index">{item.position.toString().padStart(2, "0")}</span>
                 <div className="queue-copy">
                   <strong>{item.name}</strong>
                   <span>{secondary}</span>
+                  {requestDetails ? <span className="queue-request-meta">{requestDetails}</span> : null}
                 </div>
                 {index === 0 ? (
                   <span className="queue-playing-bars" aria-label="下一首"><i /><i /><i /></span>

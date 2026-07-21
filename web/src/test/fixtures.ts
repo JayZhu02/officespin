@@ -1,5 +1,6 @@
 import type {
   DeviceView,
+  JukeboxSnapshot,
   PlaybackView,
   PlayerItemView,
   QueueItemView,
@@ -26,6 +27,9 @@ export const nextTrack: QueueItemView = {
   album: "十一月的萧邦",
   durationMs: 226_000,
   position: 1,
+  requestedByName: "小林",
+  requestedAt: "2026-07-21T06:00:00.000Z",
+  estimatedWaitMs: 75_000,
 };
 
 export const activeDevice: DeviceView = {
@@ -54,3 +58,23 @@ export const playback: PlaybackView = {
   item: track,
   device: activeDevice,
 };
+
+export function jukeboxSnapshot(
+  overrides: Partial<JukeboxSnapshot> = {},
+): JukeboxSnapshot {
+  return {
+    authorized: true,
+    playback,
+    queue: { currentlyPlaying: playback.item, items: [nextTrack] },
+    devices: [activeDevice, speakerDevice],
+    selectedDeviceId: activeDevice.id,
+    sync: {
+      status: "fresh",
+      lastSuccessfulAt: new Date().toISOString(),
+      nextRetryAt: null,
+      consecutiveFailures: 0,
+      staleResources: [],
+    },
+    ...overrides,
+  };
+}

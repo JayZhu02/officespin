@@ -2,6 +2,14 @@ import axios, { type AxiosProxyConfig, type AxiosResponse } from "axios";
 
 import type { AppConfig } from "./config.js";
 import { UserVisibleError } from "./errors.js";
+import {
+  SpotifyReadResilience,
+  SpotifyRequestBlockedError,
+  type SpotifyReadResource,
+  type SpotifyRequestPermit,
+  type SpotifyStructuredLogger,
+  type SyncState,
+} from "./spotify-read-resilience.js";
 import type {
   SpotifyDevice,
   SpotifyPlaybackState,
@@ -13,7 +21,8 @@ import { SpotifyTokenStore, type StoredSpotifyToken } from "./token-store.js";
 const SPOTIFY_API = "https://api.spotify.com/v1";
 const SPOTIFY_ACCOUNTS = "https://accounts.spotify.com";
 const READ_REQUEST_ATTEMPTS = 2;
-const READ_REQUEST_RETRY_DELAY_MS = 300;
+const READ_REQUEST_RETRY_MIN_DELAY_MS = 300;
+const READ_REQUEST_RETRY_MAX_DELAY_MS = 700;
 const OAUTH_SCOPES = [
   "user-modify-playback-state",
   "user-read-playback-state",
@@ -38,17 +47,38 @@ interface DevicesResponse {
   devices: SpotifyDevice[];
 }
 
+export type { SpotifyReadResource, SyncState } from "./spotify-read-resilience.js";
+
+export interface SpotifyClientOptions {
+  now?: () => number;
+  random?: () => number;
+  sleep?: (milliseconds: number) => Promise<void>;
+  logger?: SpotifyStructuredLogger;
+}
+
 export class SpotifyClient {
   private token?: StoredSpotifyToken;
   private refreshPromise?: Promise<string>;
   private selectedDeviceId?: string;
   private readonly proxy: AxiosProxyConfig | false;
+  private readonly resilience: SpotifyReadResilience;
+  private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly sleep: (milliseconds: number) => Promise<void>;
 
   constructor(
     private readonly config: AppConfig["spotify"],
     private readonly tokenStore: SpotifyTokenStore,
+    options: SpotifyClientOptions = {},
   ) {
     this.proxy = toAxiosProxyConfig(config.proxyUrl);
+    this.now = options.now ?? Date.now;
+    this.random = options.random ?? Math.random;
+    this.sleep = options.sleep ?? delay;
+    this.resilience = new SpotifyReadResilience({
+      now: this.now,
+      logger: options.logger,
+    });
   }
 
   async initialize(): Promise<void> {
@@ -84,8 +114,9 @@ export class SpotifyClient {
       throw new UserVisibleError("Spotify 没有返回 refresh token，请重新发起授权。", "SPOTIFY_NO_REFRESH_TOKEN");
     }
 
-    this.token = toStoredToken(response, response.refresh_token);
+    this.token = toStoredToken(response, response.refresh_token, this.now());
     await this.tokenStore.save(this.token);
+    this.invalidateReadCache();
   }
 
   async resolveTrack(input: string, allowExplicit: boolean): Promise<SpotifyTrack> {
@@ -137,25 +168,36 @@ export class SpotifyClient {
     const params = new URLSearchParams({ uri: track.uri });
     if (device.id) params.set("device_id", device.id);
     await this.api<void>(`/me/player/queue?${params.toString()}`, { method: "POST" });
+    this.invalidateReadCache("queue");
     return device;
   }
 
   async getPlaybackState(): Promise<SpotifyPlaybackState | undefined> {
-    return this.api<SpotifyPlaybackState>("/me/player");
+    return this.resilience.read("playback", () => this.api<SpotifyPlaybackState>("/me/player"));
   }
 
   async getQueue(): Promise<SpotifyQueue> {
-    return (
+    return this.resilience.read("queue", async () => (
       (await this.api<SpotifyQueue>("/me/player/queue")) ?? {
         currently_playing: null,
         queue: [],
       }
-    );
+    ));
   }
 
   async getDevices(): Promise<SpotifyDevice[]> {
-    const response = await this.api<DevicesResponse>("/me/player/devices");
-    return response?.devices ?? [];
+    return this.resilience.read("devices", async () => {
+      const response = await this.api<DevicesResponse>("/me/player/devices");
+      return response?.devices ?? [];
+    });
+  }
+
+  getSyncState(): SyncState {
+    return this.resilience.getSyncState();
+  }
+
+  invalidateReadCache(...resources: SpotifyReadResource[]): void {
+    this.resilience.invalidate(...resources);
   }
 
   getSelectedDeviceId(): string | undefined {
@@ -188,27 +230,32 @@ export class SpotifyClient {
       body: JSON.stringify({ device_ids: [normalizedDeviceId], play }),
     });
     this.selectedDeviceId = normalizedDeviceId;
+    this.invalidateReadCache("playback", "devices");
     return selected;
   }
 
   async skipToNext(): Promise<void> {
     const device = await this.resolveTargetDevice();
     await this.api<void>(withDevice("/me/player/next", device), { method: "POST" });
+    this.invalidateReadCache("playback", "queue");
   }
 
   async skipToPrevious(): Promise<void> {
     const device = await this.resolveTargetDevice();
     await this.api<void>(withDevice("/me/player/previous", device), { method: "POST" });
+    this.invalidateReadCache("playback", "queue");
   }
 
   async pause(): Promise<void> {
     const device = await this.resolveTargetDevice();
     await this.api<void>(withDevice("/me/player/pause", device), { method: "PUT" });
+    this.invalidateReadCache("playback");
   }
 
   async resume(): Promise<void> {
     const device = await this.resolveTargetDevice();
     await this.api<void>(withDevice("/me/player/play", device), { method: "PUT" });
+    this.invalidateReadCache("playback");
   }
 
   async setVolume(volumePercent: number): Promise<void> {
@@ -216,6 +263,7 @@ export class SpotifyClient {
     const params = new URLSearchParams({ volume_percent: String(volumePercent) });
     if (device.id) params.set("device_id", device.id);
     await this.api<void>(`/me/player/volume?${params.toString()}`, { method: "PUT" });
+    this.invalidateReadCache("playback", "devices");
   }
 
   private assertPlayable(track: SpotifyTrack, allowExplicit: boolean): void {
@@ -277,16 +325,27 @@ export class SpotifyClient {
   }
 
   private async api<T>(path: string, init: RequestInit = {}, retryAfterRefresh = true): Promise<T | undefined> {
-    const accessToken = await this.getAccessToken();
-    const headers = new Headers(init.headers);
-    headers.set("Authorization", `Bearer ${accessToken}`);
-    if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-
     const method = (init.method ?? "GET").toUpperCase();
     const attempts = method === "GET" || method === "HEAD" ? READ_REQUEST_ATTEMPTS : 1;
+    const endpoint = path.split("?", 1)[0] ?? path;
     let response: AxiosResponse<T> | undefined;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      let permit: SpotifyRequestPermit;
       try {
+        permit = this.resilience.beforeRequest();
+      } catch (error) {
+        if (error instanceof SpotifyRequestBlockedError) {
+          throw availabilityError(error, Boolean(this.proxy));
+        }
+        throw error;
+      }
+
+      try {
+        const accessToken = await this.getAccessToken();
+        const headers = new Headers(init.headers);
+        headers.set("Authorization", `Bearer ${accessToken}`);
+        if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+
         response = await axios.request<T>({
           url: `${SPOTIFY_API}${path}`,
           method,
@@ -296,22 +355,20 @@ export class SpotifyClient {
           timeout: 15_000,
           validateStatus: () => true,
         });
+        this.resilience.recordTransportResponse(permit);
         break;
       } catch (error) {
-        console.error("Spotify API 网络请求失败", {
+        if (error instanceof UserVisibleError && error.code !== "SPOTIFY_AUTH_NETWORK") throw error;
+        this.resilience.recordTransportFailure(permit, {
           method,
-          endpoint: path.split("?", 1)[0],
-          attempt,
-          attempts,
-          ...networkErrorDetails(error),
+          endpoint: error instanceof UserVisibleError ? "/oauth/token" : endpoint,
+          errorCode: networkErrorCode(error),
         });
         if (attempt >= attempts) {
-          const message = this.proxy
-            ? "无法通过本机代理连接 Spotify。请确认代理程序正在运行，并稍后重试。"
-            : "无法连接 Spotify，请检查这台电脑的网络。";
-          throw new UserVisibleError(message, "SPOTIFY_NETWORK", { cause: error });
+          if (error instanceof UserVisibleError) throw error;
+          throw spotifyNetworkError(Boolean(this.proxy));
         }
-        await delay(READ_REQUEST_RETRY_DELAY_MS);
+        await this.sleep(randomRetryDelay(this.random));
       }
     }
 
@@ -320,9 +377,15 @@ export class SpotifyClient {
       await this.getAccessToken(true);
       return this.api<T>(path, init, false);
     }
+    if (response.status === 429) {
+      const retryAfter = headerValue(response.headers["retry-after"]);
+      this.resilience.recordRateLimit(parseRetryAfterMilliseconds(retryAfter, this.now()));
+      throwSpotifyApiError(response.status, response.data, retryAfter);
+    }
     if (response.status < 200 || response.status >= 300) {
       throwSpotifyApiError(response.status, response.data, headerValue(response.headers["retry-after"]));
     }
+    this.resilience.recordRequestSuccess();
     if (response.status === 204) return undefined;
     return response.data;
   }
@@ -335,7 +398,7 @@ export class SpotifyClient {
       );
     }
 
-    if (!forceRefresh && this.token.expiresAt - Date.now() > 60_000) return this.token.accessToken;
+    if (!forceRefresh && this.token.expiresAt - this.now() > 60_000) return this.token.accessToken;
     if (this.refreshPromise) return this.refreshPromise;
 
     const promise = this.refreshAccessToken();
@@ -357,7 +420,7 @@ export class SpotifyClient {
       }),
     );
     const refreshToken = response.refresh_token ?? this.token.refreshToken;
-    this.token = toStoredToken(response, refreshToken);
+    this.token = toStoredToken(response, refreshToken, this.now());
     await this.tokenStore.save(this.token);
     return this.token.accessToken;
   }
@@ -374,12 +437,16 @@ export class SpotifyClient {
         timeout: 15_000,
         validateStatus: () => true,
       });
-    } catch (error) {
-      throw new UserVisibleError("无法连接 Spotify 授权服务，请检查网络。", "SPOTIFY_AUTH_NETWORK", { cause: error });
+    } catch {
+      throw new UserVisibleError("无法连接 Spotify 授权服务，请检查网络。", "SPOTIFY_AUTH_NETWORK");
     }
 
     if (response.status < 200 || response.status >= 300) {
-      console.error("Spotify OAuth 失败", response.status, response.data);
+      console.error(JSON.stringify({
+        timestamp: new Date(this.now()).toISOString(),
+        eventCode: "SPOTIFY_OAUTH_FAILURE",
+        status: response.status,
+      }));
       throw new UserVisibleError(
         "Spotify 授权已失效或应用凭证不正确，请管理员重新打开本地授权页。",
         "SPOTIFY_AUTH_FAILED",
@@ -415,26 +482,23 @@ function withDevice(path: string, device: SpotifyDevice): string {
   return `${path}?${new URLSearchParams({ device_id: device.id }).toString()}`;
 }
 
-function toStoredToken(response: TokenResponse, refreshToken: string): StoredSpotifyToken {
+function toStoredToken(response: TokenResponse, refreshToken: string, now: number): StoredSpotifyToken {
   return {
     accessToken: response.access_token,
     refreshToken,
-    expiresAt: Date.now() + response.expires_in * 1_000,
+    expiresAt: now + response.expires_in * 1_000,
     scope: response.scope ?? OAUTH_SCOPES.join(" "),
     tokenType: response.token_type,
   };
 }
 
-function throwSpotifyApiError(status: number, detail: unknown, retryAfter?: string): never {
-  const apiMessage = extractApiMessage(detail);
-  console.error("Spotify API 失败", status, detail);
-
+function throwSpotifyApiError(status: number, _detail: unknown, retryAfter?: string): never {
   if (status === 401) {
     throw new UserVisibleError("Spotify 授权已失效，请管理员重新连接账号。", "SPOTIFY_UNAUTHORIZED");
   }
   if (status === 403) {
     throw new UserVisibleError(
-      `Spotify 拒绝了播放器操作。请确认 Premium 状态、应用授权和账号地区。${apiMessage ? `（${apiMessage}）` : ""}`,
+      "Spotify 拒绝了播放器操作。请确认 Premium 状态、应用授权和账号地区。",
       "SPOTIFY_FORBIDDEN",
     );
   }
@@ -448,7 +512,7 @@ function throwSpotifyApiError(status: number, detail: unknown, retryAfter?: stri
     );
   }
   throw new UserVisibleError(
-    `Spotify 操作失败（HTTP ${status}${apiMessage ? `：${apiMessage}` : ""}）。`,
+    `Spotify 操作失败（HTTP ${status}）。`,
     "SPOTIFY_API_ERROR",
   );
 }
@@ -476,27 +540,56 @@ function headerValue(value: unknown): string | undefined {
   return undefined;
 }
 
-function extractApiMessage(value: unknown): string | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const record = value as Record<string, unknown>;
-  if (typeof record.error === "string") return record.error;
-  if (record.error && typeof record.error === "object") {
-    const nested = record.error as Record<string, unknown>;
-    if (typeof nested.message === "string") return nested.message;
-    if (typeof nested.reason === "string") return nested.reason;
+function availabilityError(error: SpotifyRequestBlockedError, usesProxy: boolean): UserVisibleError {
+  if (error.reason === "rate_limited") {
+    return new UserVisibleError(
+      `Spotify 请求受到限流保护，请在 ${new Date(error.retryAt).toISOString()} 后再试。`,
+      "SPOTIFY_RATE_LIMITED",
+    );
   }
-  return typeof record.error_description === "string" ? record.error_description : undefined;
+  return spotifyNetworkError(usesProxy);
 }
 
-function networkErrorDetails(error: unknown): { code?: string; message: string; causeCode?: string } {
-  if (!(error instanceof Error)) return { message: String(error) };
-  const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
-  const cause = error.cause;
-  const causeCode =
-    cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string"
-      ? cause.code
-      : undefined;
-  return { code, message: error.message, causeCode };
+function spotifyNetworkError(usesProxy: boolean): UserVisibleError {
+  const message = usesProxy
+    ? "无法通过本机代理连接 Spotify。请确认代理程序正在运行，并稍后重试。"
+    : "无法连接 Spotify，请检查这台电脑的网络。";
+  return new UserVisibleError(message, "SPOTIFY_NETWORK");
+}
+
+function networkErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  if ("code" in error && typeof error.code === "string") return safeErrorCode(error.code);
+  const cause = "cause" in error ? error.cause : undefined;
+  if (cause && typeof cause === "object" && "code" in cause && typeof cause.code === "string") {
+    return safeErrorCode(cause.code);
+  }
+  return undefined;
+}
+
+function safeErrorCode(value: string): string | undefined {
+  return /^[A-Z0-9_-]{1,40}$/i.test(value) ? value : undefined;
+}
+
+function randomRetryDelay(random: () => number): number {
+  const sample = random();
+  const normalized = Number.isFinite(sample) ? Math.max(0, Math.min(0.999_999, sample)) : 0;
+  return READ_REQUEST_RETRY_MIN_DELAY_MS + Math.floor(
+    normalized * (READ_REQUEST_RETRY_MAX_DELAY_MS - READ_REQUEST_RETRY_MIN_DELAY_MS + 1),
+  );
+}
+
+function parseRetryAfterMilliseconds(value: string | undefined, now: number): number {
+  if (value) {
+    const seconds = Number(value.trim());
+    if (Number.isFinite(seconds) && seconds >= 0) return Math.ceil(seconds * 1_000);
+
+    const at = Date.parse(value);
+    if (Number.isFinite(at)) return Math.max(0, at - now);
+  }
+  // Spotify normally sends Retry-After. A conservative fallback avoids a storm
+  // if an intermediary strips the header.
+  return 60_000;
 }
 
 function delay(milliseconds: number): Promise<void> {

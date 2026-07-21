@@ -15,7 +15,6 @@ async function main(): Promise<void> {
   await Promise.all([spotify.initialize(), ledger.initialize()]);
 
   const jukebox = new JukeboxService(spotify, ledger, config);
-  const authServer = new AuthServer(config, spotify);
   const bot = new DingTalkBot({
     clientId: config.dingtalk.clientId,
     clientSecret: config.dingtalk.clientSecret,
@@ -26,6 +25,10 @@ async function main(): Promise<void> {
         return userMessage(error);
       }
     },
+  });
+  const authServer = new AuthServer(config, spotify, {
+    requestLedger: ledger,
+    getDingTalkState: () => bot.connectionState,
   });
 
   await authServer.start();

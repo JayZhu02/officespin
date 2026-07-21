@@ -1,10 +1,21 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, jukeboxApi } from "./api";
-import { nextTrack, playback } from "./test/fixtures";
+import { jukeboxSnapshot, nextTrack, playback } from "./test/fixtures";
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe("jukeboxApi", () => {
+  it("reads the consolidated jukebox snapshot", async () => {
+    const response = jukeboxSnapshot();
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(response)));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(jukeboxApi.getSnapshot()).resolves.toEqual(response);
+    expect(fetchMock).toHaveBeenCalledWith("/api/snapshot", expect.objectContaining({
+      credentials: "same-origin",
+    }));
+  });
+
   it("consumes the stable player DTO without translating field names", async () => {
     const response = {
       authorized: true,

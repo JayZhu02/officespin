@@ -16,6 +16,7 @@ interface HeaderProps {
   busyDeviceId: string | null;
   devicesLoading: boolean;
   syncError: string | null;
+  controlsDisabled: boolean;
   onSelectDevice: (deviceId: string) => void;
 }
 
@@ -39,6 +40,7 @@ export function Header({
   busyDeviceId,
   devicesLoading,
   syncError,
+  controlsDisabled,
   onSelectDevice,
 }: HeaderProps) {
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId);
@@ -104,7 +106,13 @@ export function Header({
               aria-label="选择 Spotify 播放设备"
               aria-describedby="device-picker-status"
               value={selectedDeviceId ?? ""}
-              disabled={!authorized || devicesLoading || !hasSelectableDevice || Boolean(busyDeviceId)}
+              disabled={
+                !authorized
+                || controlsDisabled
+                || devicesLoading
+                || !hasSelectableDevice
+                || Boolean(busyDeviceId)
+              }
               onChange={(event) => onSelectDevice(event.target.value)}
             >
               <option value="" disabled>

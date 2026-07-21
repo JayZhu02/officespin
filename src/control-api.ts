@@ -42,6 +42,9 @@ export interface PlayerResponse {
 
 export interface QueueItemView extends PlayerItemView {
   position: number;
+  requestedByName: string | null;
+  requestedAt: string | null;
+  estimatedWaitMs: number | null;
 }
 
 export interface QueueView {
@@ -52,6 +55,27 @@ export interface QueueView {
 export interface DevicesResponse {
   items: DeviceView[];
   selectedDeviceId: string | null;
+}
+
+export type SyncStatus = "fresh" | "stale" | "rate_limited" | "offline";
+
+export type StaleResource = "playback" | "queue" | "devices";
+
+export interface SyncState {
+  status: SyncStatus;
+  lastSuccessfulAt: string | null;
+  nextRetryAt: string | null;
+  consecutiveFailures: number;
+  staleResources: StaleResource[];
+}
+
+export interface JukeboxSnapshot {
+  authorized: boolean;
+  playback: PlaybackView | null;
+  queue: QueueView;
+  devices: DeviceView[];
+  selectedDeviceId: string | null;
+  sync: SyncState;
 }
 
 export type PlayerAction = "play" | "pause" | "next" | "previous";

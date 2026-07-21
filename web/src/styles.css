@@ -323,6 +323,19 @@ input:disabled {
   overflow-wrap: anywhere;
 }
 
+.sync-banner > span > i {
+  margin: 0 7px;
+  color: var(--dim);
+  font-style: normal;
+}
+
+.sync-banner > span > small {
+  display: block;
+  margin-top: 2px;
+  color: var(--dim);
+  font-size: 10px;
+}
+
 .sync-banner strong {
   margin-right: 10px;
   color: var(--text-soft);
@@ -890,6 +903,11 @@ input:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.queue-copy .queue-request-meta {
+  color: rgba(99, 219, 141, 0.72);
+  font-size: 10px;
 }
 
 .queue-copy strong {

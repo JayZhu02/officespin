@@ -14,6 +14,7 @@ describe("player states", () => {
         playback={null}
         deviceIssue={null}
         busyAction={null}
+        controlsDisabled={false}
         onAction={vi.fn()}
         onVolume={vi.fn()}
       />,
@@ -41,6 +42,7 @@ describe("player states", () => {
         playback={playback}
         deviceIssue="offline"
         busyAction={null}
+        controlsDisabled={false}
         onAction={vi.fn()}
         onVolume={vi.fn()}
       />,
@@ -55,6 +57,7 @@ describe("player states", () => {
     );
     expect(screen.getByText("夜曲")).toBeInTheDocument();
     expect(screen.getByText("3:46")).toBeInTheDocument();
+    expect(screen.getByText("由 小林 点 · 约 2 分钟后")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "正在刷新播放队列" })).toBeDisabled();
   });
 });
@@ -71,6 +74,7 @@ describe("device picker", () => {
         busyDeviceId={null}
         devicesLoading={false}
         syncError={null}
+        controlsDisabled={false}
         onSelectDevice={onSelectDevice}
       />,
     );
@@ -92,6 +96,7 @@ describe("device picker", () => {
         busyDeviceId={null}
         devicesLoading={false}
         syncError={null}
+        controlsDisabled={false}
         onSelectDevice={vi.fn()}
       />,
     );

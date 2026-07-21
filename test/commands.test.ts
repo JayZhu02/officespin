@@ -17,6 +17,9 @@ test("parses Chinese song requests and playback commands", () => {
   assert.deepEqual(parseCommand("切歌"), { kind: "skip" });
   assert.deepEqual(parseCommand("暂停"), { kind: "pause" });
   assert.deepEqual(parseCommand("继续"), { kind: "resume" });
+  assert.deepEqual(parseCommand("我的点歌"), { kind: "mine" });
+  assert.deepEqual(parseCommand("我的"), { kind: "mine" });
+  assert.deepEqual(parseCommand("额度"), { kind: "mine" });
 });
 
 test("strips a leading @ mention, slash, whitespace, and zero-width characters", () => {
