@@ -485,7 +485,9 @@ export class DingTalkBot {
 
     const context: DingTalkCommandContext = {
       userId,
-      userName: message.senderNick ?? userId,
+      // Quotas still use userId, but an absent nickname must never turn that
+      // private identifier into a display name persisted by the ledger.
+      userName: message.senderNick ?? "",
       conversationId: message.conversationId,
     };
 

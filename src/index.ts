@@ -1,23 +1,59 @@
 import { AuthServer } from "./auth-server.js";
 import { parseCommand } from "./commands.js";
 import { loadConfig } from "./config.js";
-import { DingTalkBot } from "./dingtalk-bot.js";
+import { DingTalkBot, type DingTalkBotLogger, type DingTalkLogMetadata } from "./dingtalk-bot.js";
 import { userMessage } from "./errors.js";
 import { JukeboxService } from "./jukebox-service.js";
 import { RequestLedger } from "./request-ledger.js";
 import { SpotifyClient } from "./spotify-client.js";
+import { JsonlStructuredLogger, type StructuredLogLevel } from "./structured-logger.js";
 import { SpotifyTokenStore } from "./token-store.js";
 
+let fatalLogger: JsonlStructuredLogger | undefined;
+
 async function main(): Promise<void> {
+  const startedAt = new Date().toISOString();
   const config = loadConfig();
-  const spotify = new SpotifyClient(config.spotify, new SpotifyTokenStore(config.dataDir));
-  const ledger = new RequestLedger(config.dataDir, config.policy);
+  const runtime = config.runtime ?? {
+    releaseId: "dev",
+    logDir: ".runtime/logs",
+    logMaxFileBytes: 10 * 1024 * 1024,
+    logRetentionDays: 14,
+    logMaxTotalBytes: 200 * 1024 * 1024,
+  };
+  const loggerFor = (component: string): JsonlStructuredLogger => new JsonlStructuredLogger({
+    component,
+    releaseId: runtime.releaseId,
+    logDir: runtime.logDir,
+    maxFileBytes: runtime.logMaxFileBytes,
+    retentionDays: runtime.logRetentionDays,
+    maxTotalBytes: runtime.logMaxTotalBytes,
+  });
+  const appLogger = loggerFor("app");
+  const spotifyLogger = loggerFor("spotify");
+  const ledgerLogger = loggerFor("ledger");
+  const dingTalkStructuredLogger = loggerFor("dingtalk");
+  fatalLogger = appLogger;
+  installSafeConsoleBridge(appLogger);
+
+  const spotify = new SpotifyClient(
+    config.spotify,
+    new SpotifyTokenStore(config.dataDir),
+    { logger: spotifyLogger },
+  );
+  const ledger = new RequestLedger(config.dataDir, config.policy, {
+    logger: {
+      error: (event) => ledgerLogger.error({ ...event }),
+      info: (event) => ledgerLogger.info({ ...event }),
+    },
+  });
   await Promise.all([spotify.initialize(), ledger.initialize()]);
 
   const jukebox = new JukeboxService(spotify, ledger, config);
   const bot = new DingTalkBot({
     clientId: config.dingtalk.clientId,
     clientSecret: config.dingtalk.clientSecret,
+    logger: dingTalkLogger(dingTalkStructuredLogger),
     handler: async (rawText, context) => {
       try {
         return await jukebox.execute(parseCommand(rawText), context);
@@ -29,12 +65,21 @@ async function main(): Promise<void> {
   const authServer = new AuthServer(config, spotify, {
     requestLedger: ledger,
     getDingTalkState: () => bot.connectionState,
+    runtime: {
+      releaseId: runtime.releaseId,
+      startedAt,
+      pid: process.pid,
+    },
   });
 
   await authServer.start();
   const controlAddress = authServer.getAddress();
-  console.log(`本地控制页：${controlAddress?.url ?? `http://${config.server.host}:${config.server.port}`}/`);
-  console.log(spotify.isAuthorized() ? "Spotify 已连接。" : "Spotify 尚未连接，请先打开控制页完成授权。");
+  appLogger.info({
+    eventCode: "APP_STARTED",
+    host: controlAddress?.host ?? config.server.host,
+    port: controlAddress?.port ?? config.server.port,
+    spotifyAuthorized: spotify.isAuthorized(),
+  });
 
   try {
     await bot.start();
@@ -47,13 +92,19 @@ async function main(): Promise<void> {
   const shutdown = (signal: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`收到 ${signal}，正在安全停止服务…`);
+    appLogger.info({ eventCode: "APP_STOPPING", signal });
 
     void Promise.allSettled([bot.stop(), authServer.stop()]).then((results) => {
       const failures = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
       if (failures.length > 0) {
-        failures.forEach((failure) => console.error("停止服务失败", failure.reason));
+        appLogger.error({
+          eventCode: "APP_STOP_FAILED",
+          failureCount: failures.length,
+          errorCodes: failures.map((failure) => safeErrorCode(failure.reason)),
+        });
         process.exitCode = 1;
+      } else {
+        appLogger.info({ eventCode: "APP_STOPPED" });
       }
     });
   };
@@ -63,6 +114,45 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  console.error("服务启动失败", error);
+  if (fatalLogger) {
+    fatalLogger.error({ eventCode: "APP_START_FAILED", errorCode: safeErrorCode(error) });
+  } else {
+    process.stderr.write("Jukebox service failed to start.\n");
+  }
   process.exitCode = 1;
 });
+
+function dingTalkLogger(logger: JsonlStructuredLogger): DingTalkBotLogger {
+  const write = (
+    level: "info" | "warn" | "error",
+    message: string,
+    metadata: DingTalkLogMetadata = {},
+  ): void => {
+    const eventCode = typeof metadata.eventCode === "string"
+      ? metadata.eventCode
+      : "DINGTALK_UNSPECIFIED";
+    logger[level]({ ...metadata, eventCode, message });
+  };
+  return {
+    info: (message, metadata) => write("info", message, metadata),
+    warn: (message, metadata) => write("warn", message, metadata),
+    error: (message, metadata) => write("error", message, metadata),
+  };
+}
+
+function installSafeConsoleBridge(logger: JsonlStructuredLogger): void {
+  const bridge = (level: StructuredLogLevel) => (...values: unknown[]): void => {
+    logger.thirdParty(level, values, "UNSTRUCTURED_CONSOLE_OUTPUT");
+  };
+  console.log = bridge("info");
+  console.info = bridge("info");
+  console.warn = bridge("warn");
+  console.error = bridge("error");
+}
+
+function safeErrorCode(error: unknown): string {
+  if (error instanceof Error && "code" in error && typeof error.code === "string") {
+    return error.code;
+  }
+  return error instanceof Error && error.name ? error.name : "UNKNOWN";
+}

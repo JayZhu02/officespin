@@ -118,16 +118,20 @@ export class JukeboxService {
   private async queueTrack(track: SpotifyTrack, context: CommandContext): Promise<string> {
     this.ledger.assertTrackNotDuplicate(track);
     const device = await this.spotify.addToQueue(track);
-    await this.ledger.record(context.userId, context.userName, track);
+    const recordResult = await this.ledger.record(context.userId, context.userName, track);
     const queueEstimate = await this.getQueueEstimate(track);
 
-    return [
+    const lines = [
       "✅ 已加入播放队列",
       `🎵 ${trackLabel(track)}`,
       `💿 ${track.album?.name ?? "未知专辑"} · ${formatDuration(track.duration_ms)}`,
       `🔈 ${device.name}`,
       queueEstimate,
-    ].join("\n");
+    ];
+    if (recordResult?.persisted === false) {
+      lines.push("⚠️ 已入队，但本地点歌记录暂未保存，请勿重复提交。管理员请检查 data 目录。");
+    }
+    return lines.join("\n");
   }
 
   private async getQueueEstimate(track: SpotifyTrack): Promise<string> {
@@ -209,20 +213,14 @@ export class JukeboxService {
 
     const queue = queueResult.value;
     const playback = playbackResult.status === "fulfilled" ? playbackResult.value : undefined;
-    const attributions = this.ledger.matchQueueRequests(queue.queue, now);
-    const ownRequests = new Set(
-      summary.recentRequests.map((record) => requestIdentity(record.trackUri, record.requestedAt)),
-    );
-    let matched = 0;
-
-    queue.queue.forEach((item, index) => {
-      const attribution = attributions[index];
-      if (!attribution || !ownRequests.has(requestIdentity(item.uri, attribution.requestedAt))) return;
-      matched += 1;
-      const wait = estimateQueueWaitMilliseconds(index, playback, queue);
-      lines.push(`第 ${index + 1} 首 · ${trackLabel(item)} · ${formatRelativeWait(wait)}后`);
+    const matches = this.ledger.findUserQueueRequests(context.userId, queue.queue, now);
+    matches.forEach((match) => {
+      const item = queue.queue[match.position - 1];
+      if (!item) return;
+      const wait = estimateQueueWaitMilliseconds(match.position - 1, playback, queue);
+      lines.push(`第 ${match.position} 首 · ${trackLabel(item)} · ${formatRelativeWait(wait)}后`);
     });
-    if (matched === 0) lines.push("暂无可可靠匹配的点歌。");
+    if (matches.length === 0) lines.push("暂无可可靠匹配的点歌。");
     return lines.join("\n");
   }
 
@@ -308,10 +306,6 @@ function formatSearchResults(
 
 function recentRequestLabel(record: RecentRequest): string {
   return `${record.trackName} — ${record.artists || "未知歌手"}`;
-}
-
-function requestIdentity(trackUri: string, requestedAt: number): string {
-  return `${trackUri}\u0000${requestedAt}`;
 }
 
 function formatRelativeWait(milliseconds: number): string {

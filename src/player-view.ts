@@ -20,6 +20,8 @@ export interface QueueItemAttribution {
 export interface QueueViewOptions {
   attributions?: readonly (QueueItemAttribution | null)[];
   currentRemainingMs?: number | null;
+  /** Timestamp used as the base for cumulative queue estimates. */
+  estimatedAt?: string | null;
 }
 
 export type {
@@ -82,21 +84,29 @@ export function toPlaybackView(
 
 export function toQueueView(queue?: SpotifyQueue | null, options: QueueViewOptions = {}): QueueView {
   let estimatedWaitMs = nullableNonNegativeInteger(options.currentRemainingMs);
+  let totalEstimatedWaitMs = estimatedWaitMs;
+  const items = (queue?.queue ?? []).slice(0, 30).map((item, index) => {
+    const view = toPlayerItemView(item);
+    const attribution = options.attributions?.[index] ?? null;
+    const itemWaitMs = estimatedWaitMs;
+    if (estimatedWaitMs !== null) estimatedWaitMs += view.durationMs;
+    if (totalEstimatedWaitMs !== null) totalEstimatedWaitMs += view.durationMs;
+    return {
+      ...view,
+      position: index + 1,
+      requestedByName: attribution?.requestedByName.trim() || null,
+      requestedAt: toIsoTimestamp(attribution?.requestedAt),
+      estimatedWaitMs: itemWaitMs,
+    };
+  });
+
   return {
     currentlyPlaying: queue?.currently_playing ? toPlayerItemView(queue.currently_playing) : null,
-    items: (queue?.queue ?? []).slice(0, 30).map((item, index) => {
-      const view = toPlayerItemView(item);
-      const attribution = options.attributions?.[index] ?? null;
-      const itemWaitMs = estimatedWaitMs;
-      if (estimatedWaitMs !== null) estimatedWaitMs += view.durationMs;
-      return {
-        ...view,
-        position: index + 1,
-        requestedByName: attribution?.requestedByName.trim() || null,
-        requestedAt: toIsoTimestamp(attribution?.requestedAt),
-        estimatedWaitMs: itemWaitMs,
-      };
-    }),
+    items,
+    estimatedAt: items.length > 0 && totalEstimatedWaitMs !== null
+      ? nullableIsoTimestamp(options.estimatedAt)
+      : null,
+    totalEstimatedWaitMs: items.length > 0 ? totalEstimatedWaitMs : null,
   };
 }
 
@@ -154,6 +164,11 @@ function nullableNonNegativeInteger(value: number | null | undefined): number | 
 
 function toIsoTimestamp(value: number | undefined): string | null {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return new Date(value).toISOString();
+}
+
+function nullableIsoTimestamp(value: string | null | undefined): string | null {
+  if (!value || !Number.isFinite(Date.parse(value))) return null;
   return new Date(value).toISOString();
 }
 

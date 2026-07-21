@@ -6,11 +6,16 @@ import { fileURLToPath } from "node:url";
 
 import type { AppConfig } from "./config.js";
 import type {
+  BotConnectionView,
   DevicesResponse,
   JukeboxSnapshot,
   PlayerAction,
   PlayerResponse,
   QueueView,
+  RuntimeInfoView,
+  SpotifyRuntimeMetricsView,
+  StaleResource,
+  StorageHealthView,
   SyncState,
 } from "./control-api.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
@@ -40,7 +45,7 @@ export type ControlSpotifyClient = Pick<
   | "skipToPrevious"
   | "setVolume"
   | "selectDevice"
-> & Partial<Pick<SpotifyClient, "getSyncState">>;
+> & Partial<Pick<SpotifyClient, "getRuntimeMetrics" | "getSyncState">>;
 
 export interface AuthServerOptions {
   /** Override the build output directory, primarily for integration tests. */
@@ -49,9 +54,14 @@ export interface AuthServerOptions {
   port?: number;
   host?: string;
   /** Optional local request history used for conservative queue attribution. */
-  requestLedger?: Pick<RequestLedger, "matchQueueRequests">;
+  requestLedger?: Pick<RequestLedger, "matchQueueRequests">
+    & Partial<Pick<RequestLedger, "getStorageHealth">>;
   /** Read lazily so health reflects the live SDK-owned reconnect state. */
   getDingTalkState?: () => DingTalkConnectionState;
+  /** Stable process metadata for health and local release diagnostics. */
+  runtime?: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
+  /** Primarily useful for deterministic health and snapshot tests. */
+  now?: () => number;
 }
 
 export interface AuthServerAddress {
@@ -78,8 +88,10 @@ export class AuthServer {
   private readonly host: string;
   private readonly port: number;
   private readonly trustedHostnames: ReadonlySet<string>;
-  private readonly requestLedger?: Pick<RequestLedger, "matchQueueRequests">;
+  private readonly requestLedger?: AuthServerOptions["requestLedger"];
   private readonly getDingTalkState?: () => DingTalkConnectionState;
+  private readonly runtime: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
+  private readonly now: () => number;
   private readonly oauthStates = new Map<string, number>();
   private server?: Server;
   private startPromise?: Promise<void>;
@@ -97,6 +109,12 @@ export class AuthServer {
     this.port = options.port ?? config.server.port;
     this.requestLedger = options.requestLedger;
     this.getDingTalkState = options.getDingTalkState;
+    this.now = options.now ?? Date.now;
+    this.runtime = options.runtime ?? {
+      releaseId: config.runtime?.releaseId ?? "dev",
+      startedAt: new Date(this.now()).toISOString(),
+      pid: process.pid,
+    };
     this.trustedHostnames = new Set([
       this.host,
       normalizeListenHost(redirectUri.hostname),
@@ -248,9 +266,11 @@ export class AuthServer {
       const spotifyAuthorized = this.spotify.isAuthorized();
       const spotifySync = syncStateFor(this.spotify);
       const dingtalk = dingTalkStateFor(this.getDingTalkState);
+      const storage = storageHealthFor(this.requestLedger);
       const degraded = !spotifyAuthorized
-        || spotifySync.status !== "fresh"
-        || Boolean(dingtalk && !dingtalk.connected);
+        || syncIsDependencyDegraded(spotifySync)
+        || Boolean(dingtalk && !dingtalk.connected)
+        || storage.status === "degraded";
       sendJson(response, 200, {
         ok: true,
         status: degraded ? "degraded" : "ok",
@@ -259,11 +279,22 @@ export class AuthServer {
           authorized: spotifyAuthorized,
           status: spotifySync.status,
           lastSuccessfulAt: spotifySync.lastSuccessfulAt,
+          staleResources: spotifySync.staleResources,
+          nextCheckAt: spotifySync.nextCheckAt,
           nextRetryAt: spotifySync.nextRetryAt,
           consecutiveFailures: spotifySync.consecutiveFailures,
+          metrics: runtimeMetricsFor(this.spotify),
         },
         dingtalk,
-        timestamp: new Date().toISOString(),
+        storage,
+        runtime: {
+          ...this.runtime,
+          uptimeSeconds: Math.max(
+            0,
+            Math.floor((this.now() - Date.parse(this.runtime.startedAt)) / 1_000),
+          ),
+        },
+        timestamp: new Date(this.now()).toISOString(),
       });
       return;
     }
@@ -297,35 +328,52 @@ export class AuthServer {
     if (url.pathname === "/api/snapshot") {
       requireApiMethod(request, response, ["GET"]);
       if (!this.spotify.isAuthorized()) {
+        const generatedAt = new Date(this.now()).toISOString();
         const result: JukeboxSnapshot = {
+          schemaVersion: 1,
+          generatedAt,
           authorized: false,
           playback: null,
           queue: toQueueView(),
           devices: [],
           selectedDeviceId: null,
           sync: syncStateFor(this.spotify),
+          bot: dingTalkStateFor(this.getDingTalkState),
         };
         sendJson(response, 200, result);
         return;
       }
 
-      const [playback, queue, devices] = await Promise.all([
+      const [playbackResult, queueResult, devicesResult] = await Promise.allSettled([
         this.spotify.getPlaybackState(),
         this.spotify.getQueue(),
         this.spotify.getDevices(),
       ]);
+      const generatedAt = new Date(this.now()).toISOString();
+      const playback = settledValue(playbackResult);
+      const queue = settledValue(queueResult);
+      const devices = settledValue(devicesResult) ?? [];
       const selectedDeviceId = effectiveDeviceId(
         devices,
         this.spotify.getSelectedDeviceId(),
         this.config.spotify.deviceName,
       );
+      const failedResources: StaleResource[] = [];
+      if (playbackResult.status === "rejected") failedResources.push("playback");
+      if (queueResult.status === "rejected") failedResources.push("queue");
+      if (devicesResult.status === "rejected") failedResources.push("devices");
       const result: JukeboxSnapshot = {
+        schemaVersion: 1,
+        generatedAt,
         authorized: true,
-        playback: toPlaybackView(playback, selectedDeviceId),
-        queue: this.toQueueView(queue, playback),
+        playback: playbackResult.status === "fulfilled"
+          ? toPlaybackView(playback, selectedDeviceId)
+          : null,
+        queue: queue ? this.toQueueView(queue, playback, generatedAt) : toQueueView(),
         devices: toDeviceViews(devices, selectedDeviceId),
         selectedDeviceId,
-        sync: syncStateFor(this.spotify),
+        sync: syncStateWithReadFailures(syncStateFor(this.spotify), failedResources),
+        bot: dingTalkStateFor(this.getDingTalkState),
       };
       sendJson(response, 200, result);
       return;
@@ -458,12 +506,18 @@ export class AuthServer {
     sendJson(response, 404, { error: "NOT_FOUND", message: "没有找到这个播放器接口。" });
   }
 
-  private toQueueView(queue: SpotifyQueue, playback?: SpotifyPlaybackState): QueueView {
-    const visibleItems = queue.queue.slice(0, 30);
-    const attributions = this.requestLedger?.matchQueueRequests(visibleItems);
+  private toQueueView(
+    queue: SpotifyQueue,
+    playback?: SpotifyPlaybackState,
+    estimatedAt?: string,
+  ): QueueView {
+    // Attribute against the complete upstream queue first. Slicing first can
+    // incorrectly turn a duplicate URI after item 30 into a unique match.
+    const attributions = this.requestLedger?.matchQueueRequests(queue.queue);
     return toQueueView(queue, {
       attributions,
       currentRemainingMs: playbackRemainingMs(playback),
+      estimatedAt,
     });
   }
 
@@ -766,11 +820,36 @@ function normalizeListenHost(host: string): string {
 }
 
 function syncStateFor(spotify: ControlSpotifyClient): SyncState {
-  if (spotify.getSyncState) return spotify.getSyncState();
+  if (spotify.getSyncState) {
+    const raw = spotify.getSyncState() as ReturnType<NonNullable<ControlSpotifyClient["getSyncState"]>>
+      & Partial<SyncState>;
+    const lastSuccessfulAt = raw.lastSuccessfulAt ?? null;
+    const resourceLastSuccessfulAt = raw.resourceLastSuccessfulAt ?? {
+      playback: lastSuccessfulAt,
+      queue: lastSuccessfulAt,
+      devices: lastSuccessfulAt,
+    };
+    return {
+      status: raw.status,
+      lastSuccessfulAt,
+      resourceLastSuccessfulAt,
+      nextCheckAt: raw.nextCheckAt ?? null,
+      nextRetryAt: raw.nextRetryAt,
+      consecutiveFailures: raw.consecutiveFailures,
+      staleResources: raw.staleResources,
+    };
+  }
   const authorized = spotify.isAuthorized();
+  const lastSuccessfulAt = authorized ? new Date().toISOString() : null;
   return {
     status: authorized ? "fresh" : "stale",
-    lastSuccessfulAt: authorized ? new Date().toISOString() : null,
+    lastSuccessfulAt,
+    resourceLastSuccessfulAt: {
+      playback: lastSuccessfulAt,
+      queue: lastSuccessfulAt,
+      devices: lastSuccessfulAt,
+    },
+    nextCheckAt: null,
     nextRetryAt: null,
     consecutiveFailures: 0,
     staleResources: authorized ? [] : ["playback", "queue", "devices"],
@@ -779,18 +858,91 @@ function syncStateFor(spotify: ControlSpotifyClient): SyncState {
 
 function dingTalkStateFor(
   provider: (() => DingTalkConnectionState) | undefined,
-): DingTalkConnectionState | null {
+): BotConnectionView | null {
   if (!provider) return null;
   try {
-    return provider();
+    const state = provider();
+    const droppedMessages = "droppedMessages" in state
+      && typeof state.droppedMessages === "number"
+      && Number.isFinite(state.droppedMessages)
+      ? Math.max(0, Math.trunc(state.droppedMessages))
+      : 0;
+    return { ...state, droppedMessages };
   } catch {
     return {
       connected: false,
       reconnecting: false,
       queuedMessages: 0,
+      droppedMessages: 0,
       status: "disconnected",
     };
   }
+}
+
+function runtimeMetricsFor(spotify: ControlSpotifyClient): SpotifyRuntimeMetricsView {
+  try {
+    const metrics = spotify.getRuntimeMetrics?.();
+    if (metrics) return metrics;
+  } catch {
+    // Health must remain a liveness response even if metrics collection fails.
+  }
+  return {
+    apiAttempts: 0,
+    cacheHits: 0,
+    coalescedReads: 0,
+    staleResponses: 0,
+    circuitRejections: 0,
+    connectivityChecks: 0,
+    recoveryProbes: 0,
+  };
+}
+
+function syncStateWithReadFailures(
+  sync: SyncState,
+  failedResources: readonly StaleResource[],
+): SyncState {
+  if (failedResources.length === 0) return sync;
+  const staleResources = [...new Set([...sync.staleResources, ...failedResources])];
+  return {
+    ...sync,
+    status: sync.status === "fresh" ? "stale" : sync.status,
+    staleResources,
+  };
+}
+
+function syncIsDependencyDegraded(sync: SyncState): boolean {
+  if (sync.status === "offline" || sync.status === "rate_limited") return true;
+  if (sync.status === "fresh") return false;
+  return sync.staleResources.some(
+    (resource) => sync.resourceLastSuccessfulAt[resource] === null,
+  );
+}
+
+function storageHealthFor(
+  ledger: AuthServerOptions["requestLedger"],
+): StorageHealthView {
+  if (!ledger?.getStorageHealth) {
+    return {
+      status: "ok",
+      lastSuccessfulAt: null,
+      lastFailureAt: null,
+      consecutiveFailures: 0,
+    };
+  }
+  try {
+    return ledger.getStorageHealth();
+  } catch {
+    return {
+      status: "degraded",
+      lastSuccessfulAt: null,
+      lastFailureAt: null,
+      consecutiveFailures: 1,
+    };
+  }
+}
+
+function settledValue<T>(result: PromiseSettledResult<T>): T | undefined {
+  return result.status === "fulfilled" ? result.value : undefined;
 }
 
 function playbackRemainingMs(playback?: SpotifyPlaybackState): number | null {

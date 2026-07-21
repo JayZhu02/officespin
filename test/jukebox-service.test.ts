@@ -247,6 +247,44 @@ test("keeps the request successful when queue information lookup fails", async (
   assert.match(reply, /排队信息暂不可用/);
 });
 
+test("reports success with a warning when the queued request cannot be persisted", async () => {
+  const requested = searchTrack("requested", "Requested", "Artist", "Album");
+  let addCalls = 0;
+  const spotify = {
+    async searchTracks() {
+      return [requested];
+    },
+    async addToQueue() {
+      addCalls += 1;
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [requested] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    assertUserCanRequest() {},
+    assertTrackNotDuplicate() {},
+    async record() {
+      return { persisted: false };
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+
+  const reply = await service.execute(
+    { kind: "request", query: "Requested" },
+    { userId: "user-1", userName: "Alice" },
+  );
+
+  assert.equal(addCalls, 1);
+  assert.match(reply, /已加入播放队列/);
+  assert.match(reply, /本地点歌记录暂未保存/);
+  assert.match(reply, /请勿重复提交/);
+});
+
 test("shows numbered search results and queues the selected track", async () => {
   const first = searchTrack("track-1", "晴天", "周杰伦", "叶惠美");
   const second = searchTrack("track-2", "晴天（现场版）", "五月天", "现场人生");
@@ -461,8 +499,8 @@ test("reports quota, recent songs, and a conservatively matched queue ETA", asyn
         ],
       };
     },
-    matchQueueRequests() {
-      return [null, { requestedByName: "Alice", requestedAt }];
+    findUserQueueRequests() {
+      return [{ position: 2, trackUri: requested.uri, requestedAt }];
     },
   } as unknown as RequestLedger;
   const service = new JukeboxService(spotify, ledger, config);

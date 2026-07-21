@@ -237,7 +237,12 @@ test("health and unauthorized read endpoints return renderable empty state", asy
 
     const queueResponse = await fetch(`${url}/api/queue`);
     assert.equal(queueResponse.status, 200);
-    assert.deepEqual(await json(queueResponse), { currentlyPlaying: null, items: [] });
+    assert.deepEqual(await json(queueResponse), {
+      currentlyPlaying: null,
+      items: [],
+      estimatedAt: null,
+      totalEstimatedWaitMs: null,
+    });
 
     const devicesResponse = await fetch(`${url}/api/devices`);
     assert.equal(devicesResponse.status, 200);

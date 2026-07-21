@@ -4,6 +4,7 @@ import type {
   PlaybackView,
   PlayerItemView,
   QueueItemView,
+  SyncState,
 } from "../types";
 
 export const track: PlayerItemView = {
@@ -59,21 +60,55 @@ export const playback: PlaybackView = {
   device: activeDevice,
 };
 
+export function jukeboxSyncState(overrides: Partial<SyncState> = {}): SyncState {
+  const lastSuccessfulAt = new Date().toISOString();
+  return {
+    status: "fresh",
+    lastSuccessfulAt,
+    resourceLastSuccessfulAt: {
+      playback: lastSuccessfulAt,
+      queue: lastSuccessfulAt,
+      devices: lastSuccessfulAt,
+    },
+    nextCheckAt: null,
+    nextRetryAt: null,
+    consecutiveFailures: 0,
+    staleResources: [],
+    ...overrides,
+  };
+}
+
 export function jukeboxSnapshot(
   overrides: Partial<JukeboxSnapshot> = {},
 ): JukeboxSnapshot {
+  const generatedAt = new Date().toISOString();
   return {
+    schemaVersion: 1,
+    generatedAt,
     authorized: true,
     playback,
-    queue: { currentlyPlaying: playback.item, items: [nextTrack] },
+    queue: {
+      currentlyPlaying: playback.item,
+      items: [nextTrack],
+      estimatedAt: generatedAt,
+      totalEstimatedWaitMs: 301_000,
+    },
     devices: [activeDevice, speakerDevice],
     selectedDeviceId: activeDevice.id,
-    sync: {
-      status: "fresh",
-      lastSuccessfulAt: new Date().toISOString(),
-      nextRetryAt: null,
-      consecutiveFailures: 0,
-      staleResources: [],
+    sync: jukeboxSyncState({
+      lastSuccessfulAt: generatedAt,
+      resourceLastSuccessfulAt: {
+        playback: generatedAt,
+        queue: generatedAt,
+        devices: generatedAt,
+      },
+    }),
+    bot: {
+      connected: true,
+      reconnecting: false,
+      queuedMessages: 0,
+      droppedMessages: 0,
+      status: "connected",
     },
     ...overrides,
   };

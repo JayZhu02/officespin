@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import { UserVisibleError } from "../src/errors.js";
-import { RequestLedger } from "../src/request-ledger.js";
+import { RequestLedger, type RequestLedgerLogEvent } from "../src/request-ledger.js";
 import type { SpotifyTrack } from "../src/spotify-types.js";
 
 const policy = {
@@ -130,4 +130,175 @@ test("attributes queue entries only when both URI mappings are unique", async (t
   assert.equal("userId" in (matches[0] ?? {}), false);
 
   assert.deepEqual(ledger.matchQueueRequests([unique, unique], now), [null, null]);
+});
+
+test("never exposes a legacy record whose display name is the raw user ID", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const sensitiveUserId = "staff-sensitive-123";
+  const legacyTrack = track("track000000000000000031");
+  await writeFile(
+    path.join(directory, "request-ledger.json"),
+    `${JSON.stringify({
+      version: 1,
+      requests: [{
+        userId: sensitiveUserId,
+        userName: sensitiveUserId,
+        trackUri: legacyTrack.uri,
+        trackName: legacyTrack.name,
+        artists: "Artist",
+        requestedAt: now - 1_000,
+      }],
+    })}\n`,
+    "utf8",
+  );
+
+  const ledger = new RequestLedger(directory, policy);
+  await ledger.initialize();
+  assert.deepEqual(ledger.matchQueueRequests([legacyTrack], now), [null]);
+  assert.throws(
+    () => ledger.assertTrackNotDuplicate(legacyTrack, now),
+    (error: unknown) => {
+      assert.ok(error instanceof UserVisibleError);
+      assert.equal(error.code, "DUPLICATE_TRACK");
+      assert.doesNotMatch(error.message, new RegExp(sensitiveUserId));
+      return true;
+    },
+  );
+});
+
+test("persists an empty display name instead of a raw user ID", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const ledger = new RequestLedger(directory, policy);
+  const sensitiveUserId = "staff-sensitive-456";
+
+  assert.deepEqual(
+    await ledger.record(
+      sensitiveUserId,
+      sensitiveUserId,
+      track("track000000000000000032"),
+    ),
+    { persisted: true },
+  );
+
+  const persisted = JSON.parse(
+    await readFile(path.join(directory, "request-ledger.json"), "utf8"),
+  ) as { requests: Array<{ userName: string }> };
+  assert.equal(persisted.requests[0]?.userName, "");
+});
+
+test("matches all retained requests for a user independently of the recent-three summary", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const ledger = new RequestLedger(directory, policy);
+  const tracks = [
+    track("track000000000000000041"),
+    track("track000000000000000042"),
+    track("track000000000000000043"),
+    track("track000000000000000044"),
+  ];
+  for (const [index, requestedTrack] of tracks.entries()) {
+    await ledger.record("user-1", "Alice", requestedTrack, now - (4 - index) * 1_000);
+  }
+
+  assert.equal(ledger.getUserSummary("user-1", now).recentRequests.length, 3);
+  assert.deepEqual(
+    ledger.findUserQueueRequests("user-1", tracks, now).map(({ position }) => position),
+    [1, 2, 3, 4],
+  );
+});
+
+test("does not attribute a retained record after the effective request windows expire", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const oldTrack = track("track000000000000000045");
+  const ledger = new RequestLedger(directory, {
+    ...policy,
+    requestWindowMinutes: 30,
+    duplicateWindowMinutes: 60,
+  });
+
+  await ledger.record("user-1", "Alice", oldTrack, now - 61 * 60_000);
+
+  assert.deepEqual(ledger.matchQueueRequests([oldTrack], now), [null]);
+  assert.deepEqual(ledger.findUserQueueRequests("user-1", [oldTrack], now), []);
+  assert.equal(ledger.getUserSummary("user-1", now).recentRequests.length, 1);
+});
+
+test("keeps an in-memory record and emits a structured event when persistence fails", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const blockingFile = path.join(directory, "not-a-directory");
+  await writeFile(blockingFile, "blocked", "utf8");
+  const events: RequestLedgerLogEvent[] = [];
+  const ledger = new RequestLedger(blockingFile, policy, {
+    logger: {
+      error: (event) => events.push(event),
+      info: (event) => events.push(event),
+    },
+  });
+  const now = Date.now();
+  const requestedTrack = track("track000000000000000051");
+
+  const result = await ledger.record("private-user-id", "Alice", requestedTrack, now);
+
+  assert.deepEqual(result, { persisted: false });
+  assert.equal(ledger.getUserSummary("private-user-id", now).used, 1);
+  assert.deepEqual(ledger.getStorageHealth(), {
+    status: "degraded",
+    lastSuccessfulAt: null,
+    lastFailureAt: new Date(now).toISOString(),
+    consecutiveFailures: 1,
+  });
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0], {
+    timestamp: new Date(now).toISOString(),
+    eventCode: "LEDGER_PERSIST_FAILURE",
+    errorCode: "EEXIST",
+  });
+  assert.doesNotMatch(JSON.stringify(events), /private-user-id|Alice/);
+
+  await ledger.record(
+    "private-user-id",
+    "Alice",
+    track("track000000000000000052"),
+    now + 1_000,
+  );
+  assert.equal(events.length, 1);
+  await ledger.record(
+    "private-user-id",
+    "Alice",
+    track("track000000000000000053"),
+    now + 60_001,
+  );
+  assert.deepEqual(events[1], {
+    timestamp: new Date(now + 60_001).toISOString(),
+    eventCode: "LEDGER_PERSIST_FAILURE_SUMMARY",
+    failuresSinceLastReport: 2,
+    totalFailures: 3,
+    outageDurationMs: 60_001,
+  });
+
+  await rm(blockingFile, { force: true });
+  assert.deepEqual(
+    await ledger.record("private-user-id", "Alice", track("track000000000000000054"), now + 60_002),
+    { persisted: true },
+  );
+  assert.deepEqual(ledger.getStorageHealth(), {
+    status: "ok",
+    lastSuccessfulAt: new Date(now + 60_002).toISOString(),
+    lastFailureAt: new Date(now + 60_001).toISOString(),
+    consecutiveFailures: 0,
+  });
+  assert.deepEqual(events[2], {
+    timestamp: new Date(now + 60_002).toISOString(),
+    eventCode: "LEDGER_PERSIST_RECOVERED",
+    totalFailures: 3,
+    outageDurationMs: 60_002,
+  });
+  assert.doesNotMatch(JSON.stringify(events), /private-user-id|Alice/);
 });

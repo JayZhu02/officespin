@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import type { AppConfig } from "./config.js";
+import type { StorageHealthView } from "./control-api.js";
 import { UserVisibleError } from "./errors.js";
 import type { SpotifyTrack } from "./spotify-types.js";
 
@@ -44,15 +45,61 @@ export interface QueueRequestAttribution {
   requestedAt: number;
 }
 
+export interface UserQueueRequestMatch {
+  position: number;
+  trackUri: string;
+  requestedAt: number;
+}
+
+export interface RequestRecordResult {
+  persisted: boolean;
+}
+
+export interface RequestLedgerLogEvent {
+  timestamp: string;
+  eventCode:
+    | "LEDGER_PERSIST_FAILURE"
+    | "LEDGER_PERSIST_FAILURE_SUMMARY"
+    | "LEDGER_PERSIST_RECOVERED";
+  errorCode?: string;
+  failuresSinceLastReport?: number;
+  totalFailures?: number;
+  outageDurationMs?: number;
+}
+
+export interface RequestLedgerLogger {
+  error(event: RequestLedgerLogEvent): void;
+  info?(event: RequestLedgerLogEvent): void;
+}
+
+export interface RequestLedgerOptions {
+  logger?: RequestLedgerLogger;
+}
+
 export class RequestLedger {
   private readonly filePath: string;
+  private readonly logger: RequestLedgerLogger;
   private requests: RequestRecord[] = [];
+  private storageHealth: StorageHealthView = {
+    status: "ok",
+    lastSuccessfulAt: null,
+    lastFailureAt: null,
+    consecutiveFailures: 0,
+  };
+  private persistenceFailureSeries?: {
+    startedAt: number;
+    lastLoggedAt: number;
+    total: number;
+    pending: number;
+  };
 
   constructor(
     dataDir: string,
     private readonly policy: RequestPolicy,
+    options: RequestLedgerOptions = {},
   ) {
     this.filePath = path.join(dataDir, "request-ledger.json");
+    this.logger = options.logger ?? defaultLedgerLogger;
   }
 
   async initialize(): Promise<void> {
@@ -62,10 +109,18 @@ export class RequestLedger {
       if (!isLedgerFile(value)) throw new Error("点歌记录结构不正确");
       this.requests = value.requests;
       this.prune(Date.now());
+      this.markStorageSuccess(Date.now());
     } catch (error) {
-      if (isNodeError(error) && error.code === "ENOENT") return;
+      if (isNodeError(error) && error.code === "ENOENT") {
+        this.markStorageSuccess(Date.now());
+        return;
+      }
       throw new Error(`无法读取点歌记录：${String(error)}`, { cause: error });
     }
+  }
+
+  getStorageHealth(): StorageHealthView {
+    return { ...this.storageHealth };
   }
 
   assertUserCanRequest(userId: string, now = Date.now()): void {
@@ -91,9 +146,12 @@ export class RequestLedger {
       (record) => record.trackUri === track.uri && record.requestedAt > cutoff,
     );
     if (!duplicate) return;
+    const requestedByName = displayNameFor(duplicate);
 
     throw new UserVisibleError(
-      `“${track.name}”最近已经由 ${duplicate.userName} 点过了，先换一首吧。`,
+      requestedByName
+        ? `“${track.name}”最近已经由 ${requestedByName} 点过了，先换一首吧。`
+        : `“${track.name}”最近已经点过了，先换一首吧。`,
       "DUPLICATE_TRACK",
     );
   }
@@ -134,6 +192,61 @@ export class RequestLedger {
     queueItems: readonly { uri?: string }[],
     now = Date.now(),
   ): Array<QueueRequestAttribution | null> {
+    return this.matchQueueRequestRecords(queueItems, now).map((record) => {
+      if (!record) return null;
+      const requestedByName = displayNameFor(record);
+      if (!requestedByName) return null;
+      return { requestedByName, requestedAt: record.requestedAt };
+    });
+  }
+
+  findUserQueueRequests(
+    userId: string,
+    queueItems: readonly { uri?: string }[],
+    now = Date.now(),
+  ): UserQueueRequestMatch[] {
+    const records = this.matchQueueRequestRecords(queueItems, now);
+    const matches: UserQueueRequestMatch[] = [];
+    records.forEach((record, index) => {
+      const uri = queueItems[index]?.uri;
+      if (!record || record.userId !== userId || !uri) return;
+      matches.push({ position: index + 1, trackUri: uri, requestedAt: record.requestedAt });
+    });
+    return matches;
+  }
+
+  async record(
+    userId: string,
+    userName: string,
+    track: SpotifyTrack,
+    now = Date.now(),
+  ): Promise<RequestRecordResult> {
+    const normalizedName = userName.trim();
+    this.requests.push({
+      userId,
+      userName: normalizedName && normalizedName !== userId ? normalizedName : "",
+      trackUri: track.uri,
+      trackName: track.name,
+      artists: track.artists.map((artist) => artist.name).join("、"),
+      requestedAt: now,
+    });
+    this.prune(now);
+    try {
+      await this.save();
+      this.logPersistenceRecovery(now);
+      this.markStorageSuccess(now);
+      return { persisted: true };
+    } catch (error) {
+      this.markStorageFailure(now);
+      this.logPersistenceFailure(error, now);
+      return { persisted: false };
+    }
+  }
+
+  private matchQueueRequestRecords(
+    queueItems: readonly { uri?: string }[],
+    now: number,
+  ): Array<RequestRecord | null> {
     const cutoff = now - Math.max(
       this.policy.requestWindowMinutes,
       this.policy.duplicateWindowMinutes,
@@ -153,25 +266,8 @@ export class RequestLedger {
       if (!uri || queueCounts.get(uri) !== 1) return null;
       const records = recordsByUri.get(uri);
       const record = records?.length === 1 ? records[0] : undefined;
-      if (!record?.userName.trim()) return null;
-      return {
-        requestedByName: record.userName,
-        requestedAt: record.requestedAt,
-      };
+      return record ?? null;
     });
-  }
-
-  async record(userId: string, userName: string, track: SpotifyTrack, now = Date.now()): Promise<void> {
-    this.requests.push({
-      userId,
-      userName,
-      trackUri: track.uri,
-      trackName: track.name,
-      artists: track.artists.map((artist) => artist.name).join("、"),
-      requestedAt: now,
-    });
-    this.prune(now);
-    await this.save();
   }
 
   private prune(now: number): void {
@@ -196,6 +292,95 @@ export class RequestLedger {
     await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
     await rename(temporaryPath, this.filePath);
   }
+
+  private logPersistenceFailure(error: unknown, now: number): void {
+    const series = this.persistenceFailureSeries;
+    if (series) {
+      series.total += 1;
+      series.pending += 1;
+      if (now - series.lastLoggedAt < 60_000) return;
+      try {
+        this.logger.error({
+          timestamp: new Date(now).toISOString(),
+          eventCode: "LEDGER_PERSIST_FAILURE_SUMMARY",
+          failuresSinceLastReport: series.pending,
+          totalFailures: series.total,
+          outageDurationMs: Math.max(0, now - series.startedAt),
+        });
+      } catch {
+        // Persistence reporting must not turn an already queued song into a failure.
+      }
+      series.pending = 0;
+      series.lastLoggedAt = now;
+      return;
+    }
+
+    this.persistenceFailureSeries = {
+      startedAt: now,
+      lastLoggedAt: now,
+      total: 1,
+      pending: 0,
+    };
+    try {
+      this.logger.error({
+        timestamp: new Date(now).toISOString(),
+        eventCode: "LEDGER_PERSIST_FAILURE",
+        errorCode: errorCodeFor(error),
+      });
+    } catch {
+      // Persistence reporting must not turn an already queued song into a failure.
+    }
+  }
+
+  private logPersistenceRecovery(now: number): void {
+    const series = this.persistenceFailureSeries;
+    if (!series) return;
+    try {
+      this.logger.info?.({
+        timestamp: new Date(now).toISOString(),
+        eventCode: "LEDGER_PERSIST_RECOVERED",
+        totalFailures: series.total,
+        outageDurationMs: Math.max(0, now - series.startedAt),
+      });
+    } catch {
+      // Storage recovery remains successful even when telemetry cannot be written.
+    }
+    this.persistenceFailureSeries = undefined;
+  }
+
+  private markStorageSuccess(now: number): void {
+    this.storageHealth = {
+      status: "ok",
+      lastSuccessfulAt: new Date(now).toISOString(),
+      lastFailureAt: this.storageHealth.lastFailureAt,
+      consecutiveFailures: 0,
+    };
+  }
+
+  private markStorageFailure(now: number): void {
+    this.storageHealth = {
+      ...this.storageHealth,
+      status: "degraded",
+      lastFailureAt: new Date(now).toISOString(),
+      consecutiveFailures: this.storageHealth.consecutiveFailures + 1,
+    };
+  }
+}
+
+const defaultLedgerLogger: RequestLedgerLogger = {
+  error(event) {
+    console.error(JSON.stringify(event));
+  },
+};
+
+function displayNameFor(record: RequestRecord): string | undefined {
+  const normalized = record.userName.trim();
+  return normalized && normalized !== record.userId ? normalized : undefined;
+}
+
+function errorCodeFor(error: unknown): string {
+  if (isNodeError(error) && typeof error.code === "string") return error.code;
+  return error instanceof Error && error.name ? error.name : "UNKNOWN";
 }
 
 function toRecentRequest(record: RequestRecord): RecentRequest {

@@ -4,12 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { AuthServer } from "../src/auth-server.js";
+import { AuthServer, type AuthServerOptions } from "../src/auth-server.js";
 import type { AppConfig } from "../src/config.js";
+import type { SyncState } from "../src/control-api.js";
 import type {
   SpotifyDevice,
   SpotifyPlaybackState,
   SpotifyQueue,
+  SpotifyTrack,
 } from "../src/spotify-types.js";
 
 const desktop: SpotifyDevice = {
@@ -32,9 +34,39 @@ const phone: SpotifyDevice = {
   volume_percent: 75,
 };
 
+function queuedTrack(index: number, uri = `spotify:track:${index}`): SpotifyTrack {
+  return {
+    id: `track-${index}`,
+    uri,
+    name: `Track ${index}`,
+    duration_ms: 180_000,
+    explicit: false,
+    artists: [{ id: "artist", name: "Artist" }],
+    album: { name: "Album", images: [] },
+    external_urls: { spotify: `https://open.spotify.com/track/${index}` },
+  };
+}
+
 class FakeSpotify {
   readonly actions: string[] = [];
   selectedDeviceId?: string;
+  failPlayback = false;
+  failQueue = false;
+  failDevices = false;
+  queue: SpotifyQueue = { currently_playing: null, queue: [] };
+  syncState: SyncState = {
+    status: "fresh",
+    lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
+    resourceLastSuccessfulAt: {
+      playback: "2026-07-21T06:00:00.000Z",
+      queue: "2026-07-21T06:00:00.000Z",
+      devices: "2026-07-21T06:00:00.000Z",
+    },
+    nextCheckAt: null,
+    nextRetryAt: null,
+    consecutiveFailures: 0,
+    staleResources: [],
+  };
 
   isAuthorized(): boolean {
     return true;
@@ -47,6 +79,7 @@ class FakeSpotify {
   async exchangeAuthorizationCode(): Promise<void> {}
 
   async getPlaybackState(): Promise<SpotifyPlaybackState> {
+    if (this.failPlayback) throw new Error("playback unavailable");
     return {
       is_playing: true,
       progress_ms: 30_000,
@@ -56,10 +89,12 @@ class FakeSpotify {
   }
 
   async getQueue(): Promise<SpotifyQueue> {
-    return { currently_playing: null, queue: [] };
+    if (this.failQueue) throw new Error("queue unavailable");
+    return this.queue;
   }
 
   async getDevices(): Promise<SpotifyDevice[]> {
+    if (this.failDevices) throw new Error("devices unavailable");
     return [desktop, phone];
   }
 
@@ -68,13 +103,7 @@ class FakeSpotify {
   }
 
   getSyncState() {
-    return {
-      status: "fresh" as const,
-      lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
-      nextRetryAt: null,
-      consecutiveFailures: 0,
-      staleResources: [],
-    };
+    return this.syncState;
   }
 
   async resume(): Promise<void> {
@@ -112,6 +141,7 @@ async function withServer(
     queuedMessages: number;
     status: "stopped" | "connecting" | "connected" | "reconnecting" | "disconnected";
   },
+  requestLedger?: AuthServerOptions["requestLedger"],
 ): Promise<void> {
   const webRoot = await mkdtemp(path.join(os.tmpdir(), "jukebox-web-"));
   await mkdir(path.join(webRoot, "assets"));
@@ -124,6 +154,7 @@ async function withServer(
     port: 0,
     webRoot,
     getDingTalkState,
+    requestLedger,
   });
 
   try {
@@ -165,14 +196,19 @@ test("returns one player, queue, device, and sync snapshot", async () => {
     const response = await fetch(`${baseUrl}/api/snapshot`);
     assert.equal(response.status, 200);
     const body = await response.json() as {
+      schemaVersion: number;
+      generatedAt: string;
       authorized: boolean;
       playback: { isPlaying: boolean } | null;
       queue: { items: unknown[] };
       devices: Array<{ id: string | null; isSelected: boolean }>;
       selectedDeviceId: string | null;
       sync: { status: string; lastSuccessfulAt: string | null };
+      bot: unknown;
     };
 
+    assert.equal(body.schemaVersion, 1);
+    assert.ok(Number.isFinite(Date.parse(body.generatedAt)));
     assert.equal(body.authorized, true);
     assert.equal(body.playback?.isPlaying, true);
     assert.deepEqual(body.queue.items, []);
@@ -181,10 +217,101 @@ test("returns one player, queue, device, and sync snapshot", async () => {
     assert.deepEqual(body.sync, {
       status: "fresh",
       lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
+      resourceLastSuccessfulAt: {
+        playback: "2026-07-21T06:00:00.000Z",
+        queue: "2026-07-21T06:00:00.000Z",
+        devices: "2026-07-21T06:00:00.000Z",
+      },
+      nextCheckAt: null,
       nextRetryAt: null,
       consecutiveFailures: 0,
       staleResources: [],
     });
+    assert.equal(body.bot, null);
+  });
+});
+
+test("returns partial snapshot data when one Spotify resource fails", async () => {
+  await withServer(async (baseUrl, spotify) => {
+    spotify.failQueue = true;
+
+    const response = await fetch(`${baseUrl}/api/snapshot`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      playback: { isPlaying: boolean } | null;
+      queue: { items: unknown[]; estimatedAt: string | null; totalEstimatedWaitMs: number | null };
+      devices: unknown[];
+      sync: { status: string; staleResources: string[] };
+    };
+
+    assert.equal(body.playback?.isPlaying, true);
+    assert.equal(body.devices.length, 2);
+    assert.deepEqual(body.queue, {
+      currentlyPlaying: null,
+      items: [],
+      estimatedAt: null,
+      totalEstimatedWaitMs: null,
+    });
+    assert.equal(body.sync.status, "stale");
+    assert.deepEqual(body.sync.staleResources, ["queue"]);
+  });
+});
+
+test("matches request attribution against the complete queue before projecting 30 items", async () => {
+  let matchedItemCount = 0;
+  const duplicateUri = "spotify:track:duplicate";
+  await withServer(async (baseUrl, spotify) => {
+    spotify.queue = {
+      currently_playing: null,
+      queue: [
+        queuedTrack(1, duplicateUri),
+        ...Array.from({ length: 29 }, (_, index) => queuedTrack(index + 2)),
+        queuedTrack(31, duplicateUri),
+      ],
+    };
+
+    const response = await fetch(`${baseUrl}/api/snapshot`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      queue: { items: Array<{ requestedByName: string | null }> };
+    };
+    assert.equal(matchedItemCount, 31);
+    assert.equal(body.queue.items.length, 30);
+    assert.equal(body.queue.items[0]?.requestedByName, null);
+    assert.equal(body.queue.items[1]?.requestedByName, "Requester");
+  }, undefined, {
+    matchQueueRequests(items) {
+      matchedItemCount = items.length;
+      const counts = new Map<string, number>();
+      for (const item of items) {
+        if (item.uri) counts.set(item.uri, (counts.get(item.uri) ?? 0) + 1);
+      }
+      return items.map((item) => item.uri && counts.get(item.uri) === 1
+        ? { requestedByName: "Requester", requestedAt: Date.UTC(2026, 6, 21, 6) }
+        : null);
+    },
+  });
+});
+
+test("treats stale cached Spotify data as healthy until a resource has never synced", async () => {
+  await withServer(async (baseUrl, spotify) => {
+    spotify.syncState = {
+      ...spotify.syncState,
+      status: "stale",
+      staleResources: ["playback"],
+    };
+    const cachedResponse = await fetch(`${baseUrl}/health`);
+    assert.equal((await cachedResponse.json() as { status: string }).status, "ok");
+
+    spotify.syncState = {
+      ...spotify.syncState,
+      resourceLastSuccessfulAt: {
+        ...spotify.syncState.resourceLastSuccessfulAt,
+        playback: null,
+      },
+    };
+    const emptyResponse = await fetch(`${baseUrl}/health`);
+    assert.equal((await emptyResponse.json() as { status: string }).status, "degraded");
   });
 });
 
@@ -195,8 +322,10 @@ test("keeps health HTTP 200 while reporting component detail", async () => {
     const body = await response.json() as {
       ok: boolean;
       status: string;
-      spotify: { authorized: boolean; status: string };
+      spotify: { authorized: boolean; status: string; metrics: Record<string, number> };
       dingtalk: unknown;
+      storage: { status: string; consecutiveFailures: number };
+      runtime: { releaseId: string; startedAt: string; uptimeSeconds: number; pid: number };
     };
     assert.equal(body.ok, true);
     assert.equal(body.status, "ok");
@@ -204,10 +333,57 @@ test("keeps health HTTP 200 while reporting component detail", async () => {
       authorized: true,
       status: "fresh",
       lastSuccessfulAt: "2026-07-21T06:00:00.000Z",
+      staleResources: [],
+      nextCheckAt: null,
       nextRetryAt: null,
       consecutiveFailures: 0,
+      metrics: {
+        apiAttempts: 0,
+        cacheHits: 0,
+        coalescedReads: 0,
+        staleResponses: 0,
+        circuitRejections: 0,
+        connectivityChecks: 0,
+        recoveryProbes: 0,
+      },
     });
     assert.equal(body.dingtalk, null);
+    assert.deepEqual(body.storage, {
+      status: "ok",
+      lastSuccessfulAt: null,
+      lastFailureAt: null,
+      consecutiveFailures: 0,
+    });
+    assert.equal(body.runtime.releaseId, "dev");
+    assert.ok(Number.isFinite(Date.parse(body.runtime.startedAt)));
+    assert.ok(body.runtime.uptimeSeconds >= 0);
+    assert.equal(body.runtime.pid, process.pid);
+  });
+});
+
+test("keeps liveness HTTP 200 while reporting degraded ledger storage", async () => {
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/health`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      status: string;
+      storage: { status: string; lastFailureAt: string | null; consecutiveFailures: number };
+    };
+    assert.equal(body.status, "degraded");
+    assert.deepEqual(body.storage, {
+      status: "degraded",
+      lastSuccessfulAt: null,
+      lastFailureAt: "2026-07-21T06:05:00.000Z",
+      consecutiveFailures: 2,
+    });
+  }, undefined, {
+    matchQueueRequests: (items) => items.map(() => null),
+    getStorageHealth: () => ({
+      status: "degraded",
+      lastSuccessfulAt: null,
+      lastFailureAt: "2026-07-21T06:05:00.000Z",
+      consecutiveFailures: 2,
+    }),
   });
 });
 
@@ -231,6 +407,7 @@ test("reports degraded health without changing liveness status when DingTalk is 
       connected: false,
       reconnecting: true,
       queuedMessages: 4,
+      droppedMessages: 0,
       status: "reconnecting",
     });
   }, () => ({

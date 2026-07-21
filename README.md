@@ -124,9 +124,10 @@ npm.cmd run dev
 
 - 网页通过单个 `GET /api/snapshot` 同步播放、队列和设备：播放中每 5 秒，暂停或空闲时每 15 秒；页面隐藏后停止轮询，重新可见时立即刷新。
 - Spotify 传输连续失败 3 次后开启全局熔断，按 30、60、120、300 秒逐级退避，每个窗口最多放行一个半开探测。GET 网络错误仅重试一次；播放、切歌、音量、入队和设备切换不会自动重试。
+- 传输熔断期间全进程只有一条 5 秒 TCP 连通检查链；只有真正观察到“不可达 → 可达”后才提前放行一个半开 Spotify 请求。TCP 始终可达但 API 失败时继续原退避；429 期间完全停用提前探测。
 - Spotify 返回 429 时严格遵守 `Retry-After`。熔断或限流期间只返回内存中的最后成功数据；进程重启后没有缓存时会明确显示空状态，不伪造播放器数据。
 - 网页保留最后成功数据并显示同步状态、最后同步时间和下次重试倒计时。超过 15 秒未成功更新后，播放、切歌、音量和设备切换会禁用；手动刷新仍可用，但不会绕过服务端熔断或限流窗口。
-- `/health` 始终以 HTTP 200 表示进程存活；Spotify 或钉钉异常时正文返回 `status: "degraded"`，并附两个组件的状态，避免依赖抖动触发进程重启。
+- `/health` 始终以 HTTP 200 表示进程存活；Spotify、钉钉或点歌账本存储异常时正文返回 `status: "degraded"`，并附组件状态、发布版本、进程运行时间和无个人信息的请求计数。单纯缓存 TTL 到期不会被当成依赖故障。
 
 如需绕过钉钉直接验证 Spotify，可在完成 OAuth 后执行：
 
@@ -152,9 +153,19 @@ npm.cmd run check
 
 ## 6. 生产运行
 
+普通本地启动仍可使用 `npm.cmd run build` 和 `npm.cmd start`。受控生产发布建议使用：
+
 ```powershell
-npm.cmd run build
-npm.cmd start
+# 不输出密钥，只检查环境、构建、回环绑定和运行状态
+npm.cmd run doctor
+
+# 首次接管已有旧进程时必须明确给出实际监听 3000 的 PID；
+# FallbackRef 是该旧进程对应的已知 Git 提交（省略时默认 HEAD^）
+npm.cmd run ops:deploy -- -AdoptPid <PID> -FallbackRef <旧提交>
+
+# 后续版本由 .runtime/current.json 精确管理，无需 AdoptPid
+npm.cmd run ops:deploy
+npm.cmd run ops:status -- -Json
 ```
 
 生产环境只启动一个 Node 进程，使用 `.env` 中的 `PORT`（默认 `3000`），同时提供网页、OAuth、API 和健康检查：
@@ -164,20 +175,30 @@ http://127.0.0.1:3000/
 http://127.0.0.1:3000/health
 ```
 
-首次部署或前端更新后必须重新执行 `npm.cmd run build`。`npm.cmd start` 实际运行 `node dist/index.js`，因此不依赖 TypeScript 或 Vite 开发服务器。
+发布脚本要求 Git 工作区干净，通过 `git archive` 在 `.runtime/releases/<时间>-<提交>` 中执行 `npm ci`、完整检查和构建，然后才停止已验证的旧 PID。首次接管还会先从 `FallbackRef` 构建独立、不可变的回滚版本；候选健康门禁会同时校验 JSON 契约、发布 ID、PID、命令路径与端口所有权。失败时恢复该回滚版本；不会执行 `git reset`，也不会把 `.env`、`data/` 或旧日志复制进发布目录。
+
+常用恢复与验收命令：
+
+```powershell
+npm.cmd run ops:rollback
+npm.cmd run ops:soak -- -DurationMinutes 10
+npm.cmd run ops:quarantine-logs -- -WhatIf
+```
+
+浸泡汇总会统计真实的 `jukebox-*.jsonl` 增长、Spotify 故障事件数、API/TCP 计数增量、PID、HTTP 200 和工作集变化。应用日志按每日或 10 MiB 轮转，保留 14 天且总量不超过 200 MiB。旧版根目录日志可先用 `-WhatIf` 核对，再移动到 `.runtime/quarantine/`；脚本会逐文件关闭 ACL 继承并校验，不会删除它们。
 
 ### Windows 常驻运行
 
 可使用 Windows 任务计划程序：
 
-1. 先在项目目录执行 `npm.cmd ci` 和 `npm.cmd run build`。
+1. 先完成一次 `npm.cmd run ops:deploy`。
 2. 新建“计算机启动时”或“用户登录时”触发的任务。
-3. “程序或脚本”填写 Node 可执行文件，例如 `C:\Program Files\nodejs\node.exe`。
-4. “添加参数”填写 `dist/index.js`。
-5. “起始于”填写本项目的绝对目录，确保程序能读取 `.env`、`web-dist/` 和 `data/`。
-6. 启用失败后重试，并让 Spotify 桌面客户端随登录启动。
+3. “程序或脚本”填写 `powershell.exe`。
+4. “添加参数”填写 `-NoProfile -ExecutionPolicy Bypass -File "<项目绝对路径>\scripts\start.ps1"`。
+5. “起始于”填写本项目的绝对目录，并设置“已有实例正在运行时不启动新实例”。
+6. 看门狗只能在本地端口连续 3 次无响应时重启；不得因 `/health` 正文为 `degraded` 而重启。
 
-也可以使用组织已经批准的 PM2 或 Windows 服务管理工具。升级代码后先停止旧进程，重新安装依赖、构建，再启动并访问 `/health` 验证。
+也可以使用组织已经批准的 PM2 或 Windows 服务管理工具，但仍应保持单实例，并沿用 `/health` 的存活与依赖状态分离语义。
 
 ## 本机访问安全边界
 

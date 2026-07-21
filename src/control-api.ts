@@ -50,6 +50,8 @@ export interface QueueItemView extends PlayerItemView {
 export interface QueueView {
   currentlyPlaying: PlayerItemView | null;
   items: QueueItemView[];
+  estimatedAt: string | null;
+  totalEstimatedWaitMs: number | null;
 }
 
 export interface DevicesResponse {
@@ -61,21 +63,89 @@ export type SyncStatus = "fresh" | "stale" | "rate_limited" | "offline";
 
 export type StaleResource = "playback" | "queue" | "devices";
 
+export type ResourceLastSuccessfulAt = Record<StaleResource, string | null>;
+
 export interface SyncState {
   status: SyncStatus;
   lastSuccessfulAt: string | null;
+  resourceLastSuccessfulAt: ResourceLastSuccessfulAt;
+  /** Next safe local snapshot check. This never overrides the Spotify API gate. */
+  nextCheckAt: string | null;
+  /** Next time an upstream Spotify API request is permitted. */
   nextRetryAt: string | null;
   consecutiveFailures: number;
   staleResources: StaleResource[];
 }
 
+export type BotConnectionStatus =
+  | "stopped"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "disconnected";
+
+export interface BotConnectionView {
+  connected: boolean;
+  reconnecting: boolean;
+  queuedMessages: number;
+  droppedMessages: number;
+  status: BotConnectionStatus;
+}
+
 export interface JukeboxSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
   authorized: boolean;
   playback: PlaybackView | null;
   queue: QueueView;
   devices: DeviceView[];
   selectedDeviceId: string | null;
   sync: SyncState;
+  bot: BotConnectionView | null;
+}
+
+export interface SpotifyRuntimeMetricsView {
+  apiAttempts: number;
+  cacheHits: number;
+  coalescedReads: number;
+  staleResponses: number;
+  circuitRejections: number;
+  connectivityChecks: number;
+  recoveryProbes: number;
+}
+
+export interface RuntimeInfoView {
+  releaseId: string;
+  startedAt: string;
+  uptimeSeconds: number;
+  pid: number;
+}
+
+export interface StorageHealthView {
+  status: "ok" | "degraded";
+  lastSuccessfulAt: string | null;
+  lastFailureAt: string | null;
+  consecutiveFailures: number;
+}
+
+export interface HealthResponse {
+  ok: true;
+  status: "ok" | "degraded";
+  spotifyAuthorized: boolean;
+  spotify: {
+    authorized: boolean;
+    status: SyncStatus;
+    lastSuccessfulAt: string | null;
+    staleResources: StaleResource[];
+    nextCheckAt: string | null;
+    nextRetryAt: string | null;
+    consecutiveFailures: number;
+    metrics: SpotifyRuntimeMetricsView;
+  };
+  dingtalk: BotConnectionView | null;
+  storage: StorageHealthView;
+  runtime: RuntimeInfoView;
+  timestamp: string;
 }
 
 export type PlayerAction = "play" | "pause" | "next" | "previous";

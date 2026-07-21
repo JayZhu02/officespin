@@ -37,10 +37,18 @@ function isAbortError(error: unknown): boolean {
 }
 
 function retryDelayFromServer(sync: SyncState, now: number): number | null {
-  if (!sync.nextRetryAt) return null;
-  const nextRetryAt = Date.parse(sync.nextRetryAt);
-  if (!Number.isFinite(nextRetryAt) || nextRetryAt <= now) return null;
-  return Math.max(250, nextRetryAt - now);
+  const timestamp = earliestScheduledAt(sync);
+  if (timestamp === null) return null;
+  if (!Number.isFinite(timestamp) || timestamp <= now) return null;
+  return Math.max(250, timestamp - now);
+}
+
+function earliestScheduledAt(sync: SyncState): number | null {
+  const candidates = [sync.nextCheckAt, sync.nextRetryAt]
+    .filter((value): value is string => Boolean(value))
+    .map((value) => Date.parse(value))
+    .filter(Number.isFinite);
+  return candidates.length > 0 ? Math.min(...candidates) : null;
 }
 
 function controlsAreStale(sync: SyncState | null, now: number): boolean {
@@ -208,7 +216,7 @@ export function useJukebox() {
         fallbackRetryIndex.current += 1;
         const effectiveSync = {
           ...snapshot.sync,
-          nextRetryAt: new Date(now + delayMs).toISOString(),
+          nextCheckAt: new Date(now + delayMs).toISOString(),
         };
         commitSync(effectiveSync);
         return { delayMs };
@@ -220,10 +228,17 @@ export function useJukebox() {
         const delayMs = FALLBACK_RETRY_MS[retryIndex] ?? FALLBACK_RETRY_MS.at(-1) ?? 60_000;
         fallbackRetryIndex.current += 1;
         const previousSync = syncRef.current;
+        const nextCheckAt = new Date(now + delayMs).toISOString();
         commitSync({
           status: "offline",
           lastSuccessfulAt: previousSync?.lastSuccessfulAt ?? null,
-          nextRetryAt: new Date(now + delayMs).toISOString(),
+          resourceLastSuccessfulAt: previousSync?.resourceLastSuccessfulAt ?? {
+            playback: null,
+            queue: null,
+            devices: null,
+          },
+          nextCheckAt,
+          nextRetryAt: previousSync?.nextRetryAt ?? null,
           consecutiveFailures: (previousSync?.consecutiveFailures ?? 0) + 1,
           staleResources: ["playback", "queue", "devices"],
         });
@@ -461,9 +476,9 @@ export function useJukebox() {
     }
   }, [commitDevices, commitSelectedDeviceId, controlsDisabled, notify, scheduleRefresh]);
 
-  const nextRetryAtMs = sync?.nextRetryAt ? Date.parse(sync.nextRetryAt) : Number.NaN;
-  const secondsUntilRetry = Number.isFinite(nextRetryAtMs)
-    ? Math.max(0, Math.ceil((nextRetryAtMs - syncNow) / 1_000))
+  const nextScheduledAtMs = sync ? earliestScheduledAt(sync) : null;
+  const secondsUntilRetry = nextScheduledAtMs !== null
+    ? Math.max(0, Math.ceil((nextScheduledAtMs - syncNow) / 1_000))
     : null;
 
   return {

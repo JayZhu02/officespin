@@ -1,7 +1,18 @@
 import axios, { type AxiosProxyConfig, type AxiosResponse } from "axios";
 
 import type { AppConfig } from "./config.js";
+import {
+  ConnectivityMonitor,
+  connectivityTarget,
+  createTcpConnectivityCheck,
+  type ConnectivityMonitorLike,
+} from "./connectivity-monitor.js";
+import type { SpotifyRuntimeMetricsView } from "./control-api.js";
 import { UserVisibleError } from "./errors.js";
+import {
+  SpotifyRuntimeMetrics,
+  type SpotifyRuntimeMetricsSnapshot,
+} from "./runtime-metrics.js";
 import {
   SpotifyReadResilience,
   SpotifyRequestBlockedError,
@@ -54,6 +65,8 @@ export interface SpotifyClientOptions {
   random?: () => number;
   sleep?: (milliseconds: number) => Promise<void>;
   logger?: SpotifyStructuredLogger;
+  metrics?: SpotifyRuntimeMetrics;
+  connectivityMonitor?: ConnectivityMonitorLike;
 }
 
 export class SpotifyClient {
@@ -62,9 +75,11 @@ export class SpotifyClient {
   private selectedDeviceId?: string;
   private readonly proxy: AxiosProxyConfig | false;
   private readonly resilience: SpotifyReadResilience;
+  private readonly metrics: SpotifyRuntimeMetrics;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
+  private readonly logger: SpotifyStructuredLogger;
 
   constructor(
     private readonly config: AppConfig["spotify"],
@@ -75,9 +90,22 @@ export class SpotifyClient {
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
     this.sleep = options.sleep ?? delay;
+    this.metrics = options.metrics ?? new SpotifyRuntimeMetrics(this.now);
+    this.logger = options.logger ?? {
+      error: (event: { eventCode: string; [key: string]: unknown }) => console.error(JSON.stringify(event)),
+      info: (event: { eventCode: string; [key: string]: unknown }) => console.info(JSON.stringify(event)),
+    };
+    const monitor = options.connectivityMonitor ?? new ConnectivityMonitor({
+      check: createTcpConnectivityCheck(connectivityTarget(config.proxyUrl)),
+      logger: this.logger,
+      metrics: this.metrics,
+      now: this.now,
+    });
     this.resilience = new SpotifyReadResilience({
       now: this.now,
-      logger: options.logger,
+      logger: this.logger,
+      metrics: this.metrics,
+      connectivityMonitor: monitor,
     });
   }
 
@@ -194,6 +222,14 @@ export class SpotifyClient {
 
   getSyncState(): SyncState {
     return this.resilience.getSyncState();
+  }
+
+  getRuntimeMetrics(): SpotifyRuntimeMetricsView {
+    return this.metrics.view();
+  }
+
+  getDetailedRuntimeMetrics(): SpotifyRuntimeMetricsSnapshot {
+    return this.metrics.snapshot();
   }
 
   invalidateReadCache(...resources: SpotifyReadResource[]): void {
@@ -330,6 +366,7 @@ export class SpotifyClient {
     const endpoint = path.split("?", 1)[0] ?? path;
     let response: AxiosResponse<T> | undefined;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      const accessToken = await this.getAccessToken();
       let permit: SpotifyRequestPermit;
       try {
         permit = this.resilience.beforeRequest();
@@ -341,11 +378,11 @@ export class SpotifyClient {
       }
 
       try {
-        const accessToken = await this.getAccessToken();
         const headers = new Headers(init.headers);
         headers.set("Authorization", `Bearer ${accessToken}`);
         if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
+        this.metrics.increment("upstreamRequestsTotal");
         response = await axios.request<T>({
           url: `${SPOTIFY_API}${path}`,
           method,
@@ -355,13 +392,11 @@ export class SpotifyClient {
           timeout: 15_000,
           validateStatus: () => true,
         });
-        this.resilience.recordTransportResponse(permit);
-        break;
+        this.metrics.increment("upstreamResponsesTotal");
       } catch (error) {
-        if (error instanceof UserVisibleError && error.code !== "SPOTIFY_AUTH_NETWORK") throw error;
         this.resilience.recordTransportFailure(permit, {
           method,
-          endpoint: error instanceof UserVisibleError ? "/oauth/token" : endpoint,
+          endpoint,
           errorCode: networkErrorCode(error),
         });
         if (attempt >= attempts) {
@@ -369,10 +404,25 @@ export class SpotifyClient {
           throw spotifyNetworkError(Boolean(this.proxy));
         }
         await this.sleep(randomRetryDelay(this.random));
+        continue;
       }
+
+      if (response.status >= 500) {
+        this.resilience.recordTransportFailure(permit, {
+          method,
+          endpoint,
+          errorCode: `HTTP_${response.status}`,
+        });
+        response = undefined;
+        if (attempt >= attempts) break;
+        await this.sleep(randomRetryDelay(this.random));
+        continue;
+      }
+      this.resilience.recordTransportResponse(permit);
+      break;
     }
 
-    if (!response) throw new Error("Spotify API request completed without a response");
+    if (!response) throw spotifyNetworkError(Boolean(this.proxy));
     if (response.status === 401 && retryAfterRefresh) {
       await this.getAccessToken(true);
       return this.api<T>(path, init, false);
@@ -413,12 +463,21 @@ export class SpotifyClient {
   private async refreshAccessToken(): Promise<string> {
     if (!this.token) throw new Error("Cannot refresh a missing token");
 
-    const response = await this.requestToken(
-      new URLSearchParams({
-        grant_type: "refresh_token",
-        refresh_token: this.token.refreshToken,
-      }),
-    );
+    let response: TokenResponse;
+    try {
+      response = await this.requestToken(
+        new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: this.token.refreshToken,
+        }),
+      );
+    } catch (error) {
+      if (error instanceof UserVisibleError && error.code === "SPOTIFY_AUTH_FAILED") {
+        // A rejected refresh token cannot recover by polling every few seconds.
+        this.token = undefined;
+      }
+      throw error;
+    }
     const refreshToken = response.refresh_token ?? this.token.refreshToken;
     this.token = toStoredToken(response, refreshToken, this.now());
     await this.tokenStore.save(this.token);
@@ -426,7 +485,18 @@ export class SpotifyClient {
   }
 
   private async requestToken(body: URLSearchParams): Promise<TokenResponse> {
+    let permit: SpotifyRequestPermit;
+    try {
+      permit = this.resilience.beforeRequest();
+    } catch (error) {
+      if (error instanceof SpotifyRequestBlockedError) {
+        throw availabilityError(error, Boolean(this.proxy));
+      }
+      throw error;
+    }
+
     let response: AxiosResponse<Partial<TokenResponse>>;
+    this.metrics.increment("upstreamRequestsTotal");
     try {
       response = await axios.post<Partial<TokenResponse>>(`${SPOTIFY_ACCOUNTS}/api/token`, body.toString(), {
         headers: {
@@ -438,15 +508,38 @@ export class SpotifyClient {
         validateStatus: () => true,
       });
     } catch {
+      this.resilience.recordTransportFailure(permit, {
+        method: "POST",
+        endpoint: "/api/token",
+        errorCode: "NETWORK",
+      });
+      throw new UserVisibleError("无法连接 Spotify 授权服务，请检查网络。", "SPOTIFY_AUTH_NETWORK");
+    }
+    this.metrics.increment("upstreamResponsesTotal");
+
+    if (response.status >= 500) {
+      this.resilience.recordTransportFailure(permit, {
+        method: "POST",
+        endpoint: "/api/token",
+        errorCode: `HTTP_${response.status}`,
+      });
       throw new UserVisibleError("无法连接 Spotify 授权服务，请检查网络。", "SPOTIFY_AUTH_NETWORK");
     }
 
+    if (response.status === 429) {
+      const retryAfter = headerValue(response.headers["retry-after"]);
+      this.resilience.recordTransportResponse(permit);
+      this.resilience.recordRateLimit(parseRetryAfterMilliseconds(retryAfter, this.now()));
+      throwSpotifyApiError(response.status, undefined, retryAfter);
+    }
+
     if (response.status < 200 || response.status >= 300) {
-      console.error(JSON.stringify({
+      this.resilience.recordTransportResponse(permit);
+      this.logger.error({
         timestamp: new Date(this.now()).toISOString(),
         eventCode: "SPOTIFY_OAUTH_FAILURE",
         status: response.status,
-      }));
+      });
       throw new UserVisibleError(
         "Spotify 授权已失效或应用凭证不正确，请管理员重新打开本地授权页。",
         "SPOTIFY_AUTH_FAILED",
@@ -455,8 +548,14 @@ export class SpotifyClient {
 
     const value = response.data;
     if (!value.access_token || !value.token_type || !value.expires_in) {
+      this.resilience.recordTransportFailure(permit, {
+        method: "POST",
+        endpoint: "/api/token",
+        errorCode: "BAD_TOKEN_RESPONSE",
+      });
       throw new UserVisibleError("Spotify 返回了无法识别的授权结果。", "SPOTIFY_BAD_TOKEN_RESPONSE");
     }
+    this.resilience.recordTransportResponse(permit);
     return value as TokenResponse;
   }
 }

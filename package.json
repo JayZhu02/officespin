@@ -8,13 +8,21 @@
     "node": ">=20.19.0"
   },
   "scripts": {
-    "build": "npm run build:server && npm run build:web",
+    "clean": "node scripts/clean.mjs",
+    "build": "npm run clean && npm run build:server && npm run build:web",
     "build:server": "tsc -p tsconfig.build.json",
     "build:web": "vite build --config web/vite.config.ts",
     "check": "npm run typecheck && npm test && npm run build",
     "dev": "concurrently --kill-others --names server,web --prefix-colors cyan,green \"npm run dev:server\" \"npm run dev:web\"",
     "dev:server": "cross-env PORT=3001 tsx watch src/index.ts",
     "dev:web": "vite --config web/vite.config.ts",
+    "doctor": "node scripts/doctor.mjs",
+    "ops:deploy": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/deploy.ps1",
+    "ops:quarantine-logs": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/quarantine-legacy-logs.ps1",
+    "ops:rollback": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/rollback.ps1",
+    "ops:soak": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/soak.ps1",
+    "ops:start": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/start.ps1",
+    "ops:status": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/status.ps1",
     "simulate": "tsx src/simulate.ts",
     "start": "node dist/index.js",
     "test": "npm run test:server && npm run test:web",
@@ -22,7 +30,8 @@
     "test:web": "vitest run --config web/vite.config.ts",
     "typecheck": "npm run typecheck:server && npm run typecheck:web",
     "typecheck:server": "tsc -p tsconfig.json --noEmit",
-    "typecheck:web": "tsc -p web/tsconfig.json --noEmit"
+    "typecheck:web": "tsc -p web/tsconfig.json --noEmit",
+    "verify:release": "node scripts/verify-release.mjs"
   },
   "dependencies": {
     "axios": "^1.18.1",

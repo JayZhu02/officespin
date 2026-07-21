@@ -4,6 +4,7 @@ import { jukeboxApi } from "./api";
 import {
   activeDevice,
   jukeboxSnapshot,
+  jukeboxSyncState,
   playback,
 } from "./test/fixtures";
 import {
@@ -146,13 +147,13 @@ describe("useJukebox controls", () => {
       playback: { isPlaying: false, progressMs: 0, item: null, device: null },
       devices: [],
       selectedDeviceId: null,
-      sync: {
+      sync: jukeboxSyncState({
         status: "stale",
         lastSuccessfulAt: new Date().toISOString(),
         nextRetryAt: null,
         consecutiveFailures: 1,
         staleResources: ["playback", "devices"],
-      },
+      }),
     }));
 
     await act(async () => {
@@ -171,13 +172,13 @@ describe("useJukebox controls", () => {
       playback: { isPlaying: false, progressMs: 0, item: null, device: null },
       devices: [],
       selectedDeviceId: null,
-      sync: {
+      sync: jukeboxSyncState({
         status: "fresh",
         lastSuccessfulAt: new Date().toISOString(),
         nextRetryAt: null,
         consecutiveFailures: 0,
         staleResources: [],
-      },
+      }),
     }));
 
     await act(async () => {
@@ -196,13 +197,13 @@ describe("useJukebox adaptive snapshot polling", () => {
     vi.useFakeTimers();
     vi.setSystemTime(startTime);
     api.getSnapshot.mockResolvedValue(jukeboxSnapshot({
-      sync: {
+      sync: jukeboxSyncState({
         status: "fresh",
         lastSuccessfulAt: startTime.toISOString(),
         nextRetryAt: null,
         consecutiveFailures: 0,
         staleResources: [],
-      },
+      }),
     }));
   });
 
@@ -214,13 +215,13 @@ describe("useJukebox adaptive snapshot polling", () => {
 
     api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
       playback: { ...playback, isPlaying: false },
-      sync: {
+      sync: jukeboxSyncState({
         status: "fresh",
         lastSuccessfulAt: new Date(startTime.getTime() + PLAYING_POLL_MS).toISOString(),
         nextRetryAt: null,
         consecutiveFailures: 0,
         staleResources: [],
-      },
+      }),
     }));
     await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
     expect(api.getSnapshot).toHaveBeenCalledTimes(2);
@@ -238,18 +239,68 @@ describe("useJukebox adaptive snapshot polling", () => {
 
     const retryAt = startTime.getTime() + PLAYING_POLL_MS + 30_000;
     api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
-      sync: {
+      sync: jukeboxSyncState({
         status: "rate_limited",
         lastSuccessfulAt: startTime.toISOString(),
         nextRetryAt: new Date(retryAt).toISOString(),
         consecutiveFailures: 1,
         staleResources: ["playback", "queue", "devices"],
-      },
+      }),
     }));
     await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
     expect(api.getSnapshot).toHaveBeenCalledTimes(2);
 
     await act(async () => vi.advanceTimersByTimeAsync(29_999));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses nextCheckAt for a safe local check without waiting for the upstream gate", async () => {
+    renderHook(() => useJukebox());
+    await flushPromises();
+
+    const localCheckAt = startTime.getTime() + PLAYING_POLL_MS + 5_000;
+    const upstreamRetryAt = startTime.getTime() + PLAYING_POLL_MS + 300_000;
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      sync: jukeboxSyncState({
+        status: "offline",
+        lastSuccessfulAt: startTime.toISOString(),
+        nextCheckAt: new Date(localCheckAt).toISOString(),
+        nextRetryAt: new Date(upstreamRetryAt).toISOString(),
+        consecutiveFailures: 3,
+        staleResources: ["playback", "queue", "devices"],
+      }),
+    }));
+
+    await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+
+    await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("uses an earlier upstream retry immediately after connectivity recovers", async () => {
+    renderHook(() => useJukebox());
+    await flushPromises();
+
+    const upstreamRetryAt = startTime.getTime() + PLAYING_POLL_MS + 2_000;
+    const nextLocalCheckAt = startTime.getTime() + PLAYING_POLL_MS + 5_000;
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      sync: jukeboxSyncState({
+        status: "offline",
+        lastSuccessfulAt: startTime.toISOString(),
+        nextCheckAt: new Date(nextLocalCheckAt).toISOString(),
+        nextRetryAt: new Date(upstreamRetryAt).toISOString(),
+        consecutiveFailures: 3,
+        staleResources: ["playback", "queue", "devices"],
+      }),
+    }));
+
+    await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
+    await act(async () => vi.advanceTimersByTimeAsync(1_999));
     expect(api.getSnapshot).toHaveBeenCalledTimes(2);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(api.getSnapshot).toHaveBeenCalledTimes(3);

@@ -149,6 +149,40 @@ test("ACKs duplicate deliveries but invokes the command handler only once", asyn
   await bot.stop();
 });
 
+test("uses an empty display name when DingTalk omits the sender nickname", async () => {
+  const client = new FakeStreamClient();
+  let receivedContext: { userId: string; userName: string } | undefined;
+  const bot = new DingTalkBot({
+    clientId: "test-client",
+    clientSecret: "test-secret",
+    client,
+    connectionStatePollMs: 60_000,
+    fetch: successfulFetch,
+    handler(_text, context) {
+      receivedContext = { userId: context.userId, userName: context.userName };
+      return "ok";
+    },
+  });
+
+  await bot.start();
+  client.emit(robotEvent(
+    "stream-no-nick",
+    "msg-no-nick",
+    "我的点歌",
+    "conversation-1",
+    "private-staff-id",
+    "webhook-secret",
+    null,
+  ));
+  await waitFor(() => bot.queuedMessageCount === 0);
+
+  assert.deepEqual(receivedContext, {
+    userId: "private-staff-id",
+    userName: "",
+  });
+  await bot.stop();
+});
+
 test("observes five SDK reconnect cycles without starting a second reconnect loop", async () => {
   const client = new FakeStreamClient();
   const logger = new CapturingLogger();
@@ -302,6 +336,7 @@ function robotEvent(
   conversationId = "conversation-1",
   senderStaffId = "user-1",
   webhookSecret = "webhook-secret",
+  senderNick: string | null = "Tester",
 ): DWClientDownStream {
   return {
     specVersion: "1.0",
@@ -319,7 +354,7 @@ function robotEvent(
       msgId,
       conversationId,
       senderStaffId,
-      senderNick: "Tester",
+      ...(senderNick === null ? {} : { senderNick }),
       sessionWebhook: `https://oapi.dingtalk.com/robot/sendBySession?session=${webhookSecret}`,
       text: { content: text },
     }),

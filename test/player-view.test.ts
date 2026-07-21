@@ -130,6 +130,8 @@ test("limits queue items to 30 and assigns one-based positions", () => {
   assert.deepEqual(queue.items.map((item) => item.position), Array.from({ length: 30 }, (_, index) => index + 1));
   assert.equal(queue.items[0]?.id, "track-1");
   assert.equal(queue.items[29]?.id, "track-30");
+  assert.equal(queue.estimatedAt, null);
+  assert.equal(queue.totalEstimatedWaitMs, null);
 });
 
 test("adds conservative request attribution and cumulative wait estimates", () => {
@@ -140,6 +142,7 @@ test("adds conservative request attribution and cumulative wait estimates", () =
     },
     {
       currentRemainingMs: 90_000,
+      estimatedAt: "2026-07-21T06:00:00.000Z",
       attributions: [
         { requestedByName: "Alice", requestedAt: Date.UTC(2026, 6, 21, 6) },
         null,
@@ -153,6 +156,8 @@ test("adds conservative request attribution and cumulative wait estimates", () =
   assert.equal(queue.items[1]?.requestedByName, null);
   assert.equal(queue.items[1]?.requestedAt, null);
   assert.equal(queue.items[1]?.estimatedWaitMs, 300_123);
+  assert.equal(queue.estimatedAt, "2026-07-21T06:00:00.000Z");
+  assert.equal(queue.totalEstimatedWaitMs, 510_246);
 });
 
 test("maps devices and lets an explicit selection override the active device", () => {

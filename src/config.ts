@@ -7,6 +7,8 @@ export interface AppConfig {
     clientId: string;
     clientSecret: string;
     adminUserIds: ReadonlySet<string>;
+    maxQueuedMessages?: number;
+    busyReplyCooldownMs?: number;
   };
   spotify: {
     clientId: string;
@@ -27,6 +29,13 @@ export interface AppConfig {
     searchResultMinutes: number;
   };
   dataDir: string;
+  runtime?: {
+    releaseId: string;
+    logDir: string;
+    logMaxFileBytes: number;
+    logRetentionDays: number;
+    logMaxTotalBytes: number;
+  };
 }
 
 export interface LoadConfigOptions {
@@ -114,6 +123,13 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       clientId,
       clientSecret,
       adminUserIds,
+      maxQueuedMessages: integer("DINGTALK_MAX_QUEUED_MESSAGES", 100, 1, 10_000),
+      busyReplyCooldownMs: integer(
+        "DINGTALK_BUSY_REPLY_COOLDOWN_SECONDS",
+        60,
+        1,
+        3_600,
+      ) * 1_000,
     },
     spotify: {
       clientId: required("SPOTIFY_CLIENT_ID"),
@@ -136,5 +152,12 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       searchResultMinutes: integer("SEARCH_RESULT_MINUTES", 10, 1, 60),
     },
     dataDir: path.resolve(optional("DATA_DIR") ?? "./data"),
+    runtime: {
+      releaseId: optional("APP_RELEASE_ID") ?? "dev",
+      logDir: path.resolve(optional("LOG_DIR") ?? "./.runtime/logs"),
+      logMaxFileBytes: integer("LOG_MAX_FILE_MIB", 10, 1, 1_024) * 1024 * 1024,
+      logRetentionDays: integer("LOG_RETENTION_DAYS", 14, 1, 365),
+      logMaxTotalBytes: integer("LOG_MAX_TOTAL_MIB", 200, 10, 10_240) * 1024 * 1024,
+    },
   };
 }
