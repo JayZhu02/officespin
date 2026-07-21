@@ -1,0 +1,11 @@
+node_modules/
+dist/
+web-dist/
+coverage/
+.env
+.env.local
+data/*.json
+data/*.tmp
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,187 @@
+# 钉钉点歌 → Spotify 播放台
+
+这是一个面向办公室 Windows 播放电脑的本机应用：同事在钉钉群里 `@机器人 点歌 稻香 周杰伦`，机器人通过 Stream 长连接接收命令，经限流、去重和内容过滤后，将曲目加入指定 Spotify Connect 设备。播放电脑还会提供一个深色网页控制台，用于 Spotify 授权、查看队列、切换设备和控制播放。
+
+```text
+钉钉群 @点歌机器人 ── Stream 长连接 ──┐
+                                      ├── Node 控制台/API ── Spotify Web API
+本机浏览器 ── React 播放台 ────────────┘                         │
+                                                               ▼
+                                                    Spotify 桌面客户端
+```
+
+## 已实现
+
+- `搜索+<歌名/歌手/专辑>`：返回 5 个候选结果，回复序号后加入队列
+- `点歌 <歌名/歌手/Spotify 链接>`：直接加入最匹配的曲目
+- 入队成功后反馈预计第几首轮到，以及按当前曲目剩余时长和前方队列估算的等待分钟数
+- `当前`、`队列`、`设备`、`帮助`；所有人可用 `切歌`
+- 管理员命令：`暂停`、`继续`、`音量 35`
+- 默认过滤 Explicit 曲目，支持每人限流、最近曲目去重和消息串行处理
+- Spotify OAuth 自动刷新；token 仅保存在本机 `data/`
+- 本机网页播放台、设备选择、播放控制、队列刷新和 `/health` 健康检查
+
+## 运行前提
+
+- Node.js **20.19 或更高版本**（也支持较新的 Node.js 22/24 LTS）
+- Spotify Premium 账号、Spotify Developer 应用和保持在线的 Spotify Connect 设备
+- 钉钉企业内部应用及启用了 Stream 模式的机器人
+- 播放电脑能够访问 Spotify API 和钉钉出站 WebSocket
+
+Spotify 将普通服务限定为个人、非商业使用，也限制在商业场所公开播放。公司使用前应自行确认音乐公开播放授权；正式商用环境应改用具备相应场所授权的音乐服务。本项目的钉钉机器人和规则层可以继续复用。
+
+## 1. 准备 Spotify
+
+1. 打开 [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)，创建应用。
+2. 在应用的 Redirect URIs 中精确添加：
+
+   ```text
+   http://127.0.0.1:3000/auth/spotify/callback
+   ```
+
+   必须使用 `127.0.0.1`，不要改成 `localhost`。开发环境的浏览器入口仍是 `3000`，Vite 会把 OAuth 回调转发到开发后端。
+3. 记下 Client ID 和 Client Secret。
+4. 在播放电脑上安装并登录 Spotify，建议先手动播放一首歌，让设备成为活跃设备。
+
+Spotify Development Mode 对应用所有者、Premium 状态及授权用户数量可能有限制。此应用只需授权办公室使用的播放账号。
+
+## 2. 准备钉钉机器人
+
+1. 在[钉钉开放平台](https://open-dev.dingtalk.com/)创建“企业内部应用”。
+2. 添加“机器人”能力，并将消息接收模式设为 **Stream 模式**。
+3. 记下 AppKey（对应 `DINGTALK_CLIENT_ID`）和 AppSecret。
+4. 发布应用，并将机器人加入目标群。
+5. 群成员需要 `@机器人` 才能触发命令，这是钉钉平台规则。
+
+官方参考：[钉钉 Stream 机器人教程](https://opensource.dingtalk.com/developerpedia/docs/explore/tutorials/stream/overview/)。
+
+## 3. 配置环境
+
+在 PowerShell 中执行：
+
+```powershell
+Copy-Item .env.example .env
+npm.cmd ci
+```
+
+至少填写以下凭证：
+
+```dotenv
+DINGTALK_CLIENT_ID=
+DINGTALK_CLIENT_SECRET=
+SPOTIFY_CLIENT_ID=
+SPOTIFY_CLIENT_SECRET=
+SPOTIFY_REDIRECT_URI=http://127.0.0.1:3000/auth/spotify/callback
+SERVER_HOST=127.0.0.1
+PORT=3000
+```
+
+可选配置：
+
+- `SPOTIFY_DEVICE_NAME`：Spotify Connect 中显示的播放设备名，不区分大小写。
+- `DINGTALK_ADMIN_USER_IDS`：允许执行暂停、继续和音量命令的 `senderStaffId`，多个值用英文逗号分隔。
+- `SPOTIFY_PROXY_URL`：Spotify 需要经过 Clash Verge 等代理时，填写 HTTP/mixed 代理，例如 `http://127.0.0.1:7897`。
+- 限流、去重、Explicit 过滤和数据目录等设置见 [.env.example](./.env.example)。
+
+不要提交 `.env` 或 `data/` 中的 token 文件。
+
+## 4. 开发运行
+
+一条命令同时启动后端和 React/Vite：
+
+```powershell
+npm.cmd run dev
+```
+
+开发端口固定如下：
+
+| 地址 | 用途 |
+| --- | --- |
+| `http://127.0.0.1:3000/` | Vite 网页入口；代理 `/api`、`/auth`、`/health` |
+| `http://127.0.0.1:3001/` | Node 开发后端，仅供 Vite 代理使用 |
+
+`dev:server` 会使用 `cross-env` 临时把后端 `PORT` 覆盖为 `3001`，不会改变 `.env` 中生产环境使用的 `PORT=3000`。端口被占用时 Vite 会直接报错，不会悄悄切换端口，以免 OAuth 回调地址失效。
+
+浏览器打开 `http://127.0.0.1:3000/`，点击“连接 Spotify”完成授权。随后可在钉钉群测试：
+
+```text
+@点歌机器人 搜索+晴天 周杰伦
+@点歌机器人 1
+@点歌机器人 点歌 晴天 周杰伦
+@点歌机器人 当前
+@点歌机器人 队列
+@点歌机器人 切歌
+```
+
+搜索结果按“群 + 用户”隔离，默认 10 分钟内有效，多人同时搜索不会串单。
+
+如需绕过钉钉直接验证 Spotify，可在完成 OAuth 后执行：
+
+```powershell
+npm.cmd run simulate -- "点歌 Viva La Vida Coldplay"
+npm.cmd run simulate -- "当前"
+```
+
+## 5. 测试与验收
+
+```powershell
+# 后端与前端类型检查
+npm.cmd run typecheck
+
+# Node 测试 + Vitest/jsdom 前端测试
+npm.cmd test
+
+# 类型检查、全部测试和生产构建
+npm.cmd run check
+```
+
+生产构建会把后端编译到 `dist/`，把 React 静态资源构建到 `web-dist/`；两个目录均不提交到 Git。
+
+## 6. 生产运行
+
+```powershell
+npm.cmd run build
+npm.cmd start
+```
+
+生产环境只启动一个 Node 进程，使用 `.env` 中的 `PORT`（默认 `3000`），同时提供网页、OAuth、API 和健康检查：
+
+```text
+http://127.0.0.1:3000/
+http://127.0.0.1:3000/health
+```
+
+首次部署或前端更新后必须重新执行 `npm.cmd run build`。`npm.cmd start` 实际运行 `node dist/index.js`，因此不依赖 TypeScript 或 Vite 开发服务器。
+
+### Windows 常驻运行
+
+可使用 Windows 任务计划程序：
+
+1. 先在项目目录执行 `npm.cmd ci` 和 `npm.cmd run build`。
+2. 新建“计算机启动时”或“用户登录时”触发的任务。
+3. “程序或脚本”填写 Node 可执行文件，例如 `C:\Program Files\nodejs\node.exe`。
+4. “添加参数”填写 `dist/index.js`。
+5. “起始于”填写本项目的绝对目录，确保程序能读取 `.env`、`web-dist/` 和 `data/`。
+6. 启用失败后重试，并让 Spotify 桌面客户端随登录启动。
+
+也可以使用组织已经批准的 PM2 或 Windows 服务管理工具。升级代码后先停止旧进程，重新安装依赖、构建，再启动并访问 `/health` 验证。
+
+## 本机访问安全边界
+
+本项目按单台办公室 Windows 电脑设计。保持 `SERVER_HOST=127.0.0.1`：控制台只允许绑定回环地址，不应改成 `0.0.0.0`、局域网 IP 或公网地址。服务不开启 CORS，播放控制请求要求同源；Spotify token 仍保存在本机。
+
+不要通过端口转发、反向代理或路由器映射把 `3000`/`3001` 暴露到局域网或公网。如未来需要多人网页访问，应先单独设计登录、权限、HTTPS、CSRF 防护、密钥托管和审计，不能直接放宽当前绑定地址。
+
+## 常见问题
+
+- **`3000` 或 `3001` 端口已占用**：运行 `netstat -ano | findstr :3000`（或 `:3001`）找到进程，关闭冲突程序后再启动。不要改用随机端口，否则 Spotify Redirect URI 不匹配。
+- **`redirect_uri_mismatch`**：确认 Dashboard 与 `.env` 都是 `http://127.0.0.1:3000/auth/spotify/callback`，包括协议、端口和路径。
+- **网页提示未连接 / 控制操作返回 401**：在网页点击“连接 Spotify”重新授权，确认 `data/` 可写且系统时间正确。
+- **没有可用设备或设备离线**：打开 Spotify 桌面端，使用授权账号登录并先手动播放一首歌；检查 `SPOTIFY_DEVICE_NAME` 是否匹配。
+- **403 / Premium required**：确认播放账号和 Spotify Developer 应用所有者满足当前 Premium/Development Mode 要求。
+- **429 或同步失败**：等待 Spotify 限流窗口后刷新；避免多个实例同时轮询同一账号。
+- **Spotify 无法访问**：确认外网连接；需要代理时配置 `SPOTIFY_PROXY_URL`，代理必须支持 HTTP CONNECT。
+- **机器人收不到消息**：确认应用已发布、机器人已入群、使用了 `@机器人`，且消息接收模式是 Stream。
+- **生产页面空白或 404**：先执行 `npm.cmd run build`，确认 `web-dist/index.html` 存在，并从项目根目录启动。
+- **`dist/index.js` 不存在**：生产后端尚未构建，执行 `npm.cmd run build:server`；完整发布建议执行 `npm.cmd run check`。
+- **管理员命令不可用**：把用户的 `senderStaffId` 加入 `DINGTALK_ADMIN_USER_IDS` 后重启；`切歌`不要求管理员权限。
