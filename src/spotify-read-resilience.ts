@@ -45,6 +45,7 @@ interface CacheEntry {
 
 interface FailureSeries {
   startedAt: number;
+  lastFailureAt: number;
   lastLoggedAt: number;
   total: number;
   pending: number;
@@ -57,6 +58,7 @@ const CACHE_TTL_MS: Readonly<Record<SpotifyReadResource, number>> = {
 };
 const CIRCUIT_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000] as const;
 const FAILURE_SUMMARY_INTERVAL_MS = 60_000;
+const RECOVERY_STABILITY_MS = 10_000;
 
 /**
  * Coordinates Spotify reads and transport availability for the whole process.
@@ -187,7 +189,7 @@ export class SpotifyReadResilience {
 
   recordTransportResponse(_permit: SpotifyRequestPermit): void {
     const now = this.now();
-    this.logRecovery(now);
+    this.logRecoveryIfStable(now);
     this.consecutiveFailures = 0;
     this.circuitOpenUntil = undefined;
     this.circuitBackoffIndex = -1;
@@ -317,6 +319,7 @@ export class SpotifyReadResilience {
     if (!this.failureSeries) {
       this.failureSeries = {
         startedAt: now,
+        lastFailureAt: now,
         lastLoggedAt: now,
         total: 1,
         pending: 0,
@@ -334,6 +337,7 @@ export class SpotifyReadResilience {
 
     this.failureSeries.total += 1;
     this.failureSeries.pending += 1;
+    this.failureSeries.lastFailureAt = now;
     if (now - this.failureSeries.lastLoggedAt < FAILURE_SUMMARY_INTERVAL_MS) return;
 
     this.logger.error({
@@ -347,9 +351,9 @@ export class SpotifyReadResilience {
     this.failureSeries.lastLoggedAt = now;
   }
 
-  private logRecovery(now: number): void {
+  private logRecoveryIfStable(now: number): void {
     const series = this.failureSeries;
-    if (!series) return;
+    if (!series || now - series.lastFailureAt < RECOVERY_STABILITY_MS) return;
     this.logger.info({
       timestamp: iso(now),
       eventCode: "SPOTIFY_NETWORK_RECOVERED",

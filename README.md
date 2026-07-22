@@ -181,11 +181,15 @@ http://127.0.0.1:3000/health
 
 ```powershell
 npm.cmd run ops:rollback
-npm.cmd run ops:soak -- -DurationMinutes 10
+# 默认 Observe 只采样；在线空闲、播放和人工断网使用各自门槛
+npm.cmd run ops:soak -- -DurationMinutes 10 -Scenario Observe
+npm.cmd run ops:soak -- -DurationMinutes 10 -Scenario OnlineIdle
+npm.cmd run ops:soak -- -DurationMinutes 10 -Scenario OnlinePlaying
+npm.cmd run ops:soak -- -DurationMinutes 10 -Scenario Outage
 npm.cmd run ops:quarantine-logs -- -WhatIf
 ```
 
-浸泡汇总会统计真实的 `jukebox-*.jsonl` 增长、Spotify 故障事件数、API/TCP 计数增量、PID、HTTP 200 和工作集变化。应用日志按每日或 10 MiB 轮转，保留 14 天且总量不超过 200 MiB。旧版根目录日志可先用 `-WhatIf` 核对，再移动到 `.runtime/quarantine/`；脚本会逐文件关闭 ACL 继承并校验，不会删除它们。
+浸泡汇总会统计真实的 `jukebox-*.jsonl` 增长、Spotify 故障事件数、API/TCP 计数增量、PID、HTTP 200 和工作集变化。`Outage` 才使用 10 次 API 尝试上限；`OnlineIdle` 和 `OnlinePlaying` 分别使用 105 和 195 次上限，避免把正常的 5/15/60 秒缓存刷新误判为请求风暴；`Observe` 不判定 API 次数。应用日志按每日或 10 MiB 轮转，保留 14 天且总量不超过 200 MiB。旧版根目录日志可先用 `-WhatIf` 核对，再移动到 `.runtime/quarantine/`；脚本会逐文件关闭 ACL 继承并校验，不会删除它们。
 
 ### Windows 常驻运行
 

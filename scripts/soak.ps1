@@ -2,12 +2,27 @@
 param(
     [ValidateRange(0.1, 1440)][double]$DurationMinutes = 10,
     [ValidateRange(1, 60)][int]$IntervalSeconds = 5,
-    [string]$OutputPath
+    [string]$OutputPath,
+    [ValidateSet("Observe", "Outage", "OnlineIdle", "OnlinePlaying")][string]$Scenario = "Observe"
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 Import-Module (Join-Path $PSScriptRoot "lib\Runtime.psm1") -Force
+
+$scenarioName = switch ($Scenario) {
+    "Outage" { "Outage" }
+    "OnlineIdle" { "OnlineIdle" }
+    "OnlinePlaying" { "OnlinePlaying" }
+    default { "Observe" }
+}
+$apiAttemptsLimit = switch ($scenarioName) {
+    "Outage" { 10 }
+    "OnlineIdle" { 105 }
+    "OnlinePlaying" { 195 }
+    default { $null }
+}
+$apiAttemptsGateApplicable = $null -ne $apiAttemptsLimit
 
 function Get-SafeFileLength {
     param([AllowNull()][string]$Path, [string]$RuntimeRoot)
@@ -112,13 +127,17 @@ $healthUrl = "http://${urlHost}:$($state.port)/health"
 if ($WhatIfPreference) {
     [pscustomobject]@{
         action          = "soak"
+        scenario        = $scenarioName
         durationMinutes = $DurationMinutes
         intervalSeconds = $IntervalSeconds
         expectedSamples = [Math]::Ceiling(($DurationMinutes * 60) / $IntervalSeconds)
+        apiAttemptsLimit = $apiAttemptsLimit
+        apiAttemptsGateApplicable = $apiAttemptsGateApplicable
+        acceptanceMode  = if ($scenarioName -eq "Observe") { "observeOnly" } else { "enforced" }
         outputPath      = $OutputPath
         summaryPath     = $summaryPath
         willMutate      = $false
-    } | ConvertTo-Json
+    } | ConvertTo-Json -Depth 4
     return
 }
 if (-not $PSCmdlet.ShouldProcess($OutputPath, "sample safe health and process telemetry")) {
@@ -197,10 +216,20 @@ $metricDeltas = [ordered]@{
 $structuredLogGrowth = [long]$finalStructuredLogs.Bytes - [long]$initialStructuredLogs.Bytes
 $failureEventDelta = [int]$finalStructuredLogs.FailureEvents - [int]$initialStructuredLogs.FailureEvents
 $workingSetGrowth = if ($null -eq $firstWorkingSet -or $null -eq $lastWorkingSet) { $null } else { [Math]::Round($lastWorkingSet - $firstWorkingSet, 2) }
+$apiAttemptsWithinLimit = if (-not $apiAttemptsGateApplicable) {
+    $null
+} elseif ($null -eq $metricDeltas.apiAttempts) {
+    $false
+} else {
+    [long]$metricDeltas.apiAttempts -le [long]$apiAttemptsLimit
+}
 
 $summary = [ordered]@{
     startedAt          = $startedAt.ToString("o")
     completedAt        = [DateTimeOffset]::UtcNow.ToString("o")
+    scenario           = $scenarioName
+    acceptanceMode     = if ($scenarioName -eq "Observe") { "observeOnly" } else { "enforced" }
+    apiAttemptsGateApplicable = $apiAttemptsGateApplicable
     releaseId          = [string]$state.releaseId
     pid                = $baselinePid
     pidStable          = $pidStable
@@ -212,10 +241,19 @@ $summary = [ordered]@{
     structuredLogGrowthBytes = $structuredLogGrowth
     spotifyFailureLogEvents = $failureEventDelta
     metricDeltas       = $metricDeltas
+    thresholds         = [ordered]@{
+        apiAttempts        = $apiAttemptsLimit
+        tcpChecks          = 120
+        spotifyFailureLogs = 15
+        structuredLogBytes = 1MB
+        workingSetGrowthMiB = 50
+    }
     acceptance         = [ordered]@{
         allHealthHttp200       = $samples -gt 0 -and $http200 -eq $samples
         pidStable              = $pidStable
-        apiAttemptsWithin10    = $null -ne $metricDeltas.apiAttempts -and $metricDeltas.apiAttempts -le 10
+        apiAttemptsWithinLimit = $apiAttemptsWithinLimit
+        # Compatibility alias for consumers of the original outage-only field.
+        apiAttemptsWithin10    = if ($scenarioName -eq "Outage") { $apiAttemptsWithinLimit } else { $null }
         tcpChecksWithin120     = $null -ne $metricDeltas.connectivityChecks -and $metricDeltas.connectivityChecks -le 120
         failureLogsWithin15    = $failureEventDelta -le 15
         logGrowthBelow1MiB     = $structuredLogGrowth -lt 1MB

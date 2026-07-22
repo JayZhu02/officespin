@@ -10,6 +10,7 @@ import {
 } from "../src/connectivity-monitor.js";
 import { UserVisibleError } from "../src/errors.js";
 import { SpotifyRuntimeMetrics } from "../src/runtime-metrics.js";
+import { SpotifyReadResilience } from "../src/spotify-read-resilience.js";
 import {
   parseSpotifyTrackId,
   SpotifyClient,
@@ -392,6 +393,102 @@ test("returns stale cached reads after a transport outage and exposes offline sy
   });
   assert.equal(events[0]?.eventCode, "SPOTIFY_NETWORK_FAILURE");
   assert.equal(JSON.stringify(events).includes("secret payload"), false);
+});
+
+test("logs recovery only after ten stable seconds and keeps transport flaps in one failure series", () => {
+  let now = 0;
+  const events: Record<string, unknown>[] = [];
+  const resilience = new SpotifyReadResilience({
+    now: () => now,
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+  const permit = { halfOpenProbe: false, connectivityRecoveryProbe: false };
+  const fail = (): void => {
+    resilience.recordTransportFailure(permit, {
+      method: "GET",
+      endpoint: "/me/player",
+      errorCode: "ECONNRESET",
+    });
+  };
+  const succeed = (): void => { resilience.recordTransportResponse(permit); };
+
+  fail();
+  now = 1_000;
+  succeed();
+  assert.equal(resilience.getSyncState().consecutiveFailures, 0);
+  assert.deepEqual(events.map((event) => event.eventCode), ["SPOTIFY_NETWORK_FAILURE"]);
+
+  now = 2_000;
+  fail();
+  now = 11_000;
+  succeed();
+  now = 12_000;
+  fail();
+  now = 21_999;
+  succeed();
+  assert.deepEqual(events.map((event) => event.eventCode), ["SPOTIFY_NETWORK_FAILURE"]);
+
+  now = 22_000;
+  succeed();
+  assert.deepEqual(events.map((event) => event.eventCode), [
+    "SPOTIFY_NETWORK_FAILURE",
+    "SPOTIFY_NETWORK_RECOVERED",
+  ]);
+  assert.deepEqual(events.at(-1), {
+    timestamp: new Date(22_000).toISOString(),
+    eventCode: "SPOTIFY_NETWORK_RECOVERED",
+    outageDurationMs: 22_000,
+    totalFailures: 3,
+  });
+});
+
+test("keeps reporting one aggregate for each sixty seconds of a long transport failure", () => {
+  let now = 0;
+  const events: Record<string, unknown>[] = [];
+  const resilience = new SpotifyReadResilience({
+    now: () => now,
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+  const permit = { halfOpenProbe: false, connectivityRecoveryProbe: false };
+  const fail = (): void => {
+    resilience.recordTransportFailure(permit, {
+      method: "GET",
+      endpoint: "/me/player",
+      errorCode: "ETIMEDOUT",
+    });
+  };
+
+  fail();
+  now = 59_999;
+  fail();
+  now = 60_000;
+  fail();
+  now = 119_999;
+  fail();
+  now = 120_000;
+  fail();
+
+  const networkEvents = events.filter((event) =>
+    typeof event.eventCode === "string" && event.eventCode.startsWith("SPOTIFY_NETWORK_"),
+  );
+  assert.deepEqual(networkEvents.map((event) => event.eventCode), [
+    "SPOTIFY_NETWORK_FAILURE",
+    "SPOTIFY_NETWORK_FAILURE_SUMMARY",
+    "SPOTIFY_NETWORK_FAILURE_SUMMARY",
+  ]);
+  assert.deepEqual(networkEvents.slice(1).map((event) => ({
+    failuresSinceLastReport: event.failuresSinceLastReport,
+    totalFailures: event.totalFailures,
+  })), [
+    { failuresSinceLastReport: 2, totalFailures: 3 },
+    { failuresSinceLastReport: 2, totalFailures: 5 },
+  ]);
 });
 
 test("bounds API, TCP, and structured-log activity during a ten-minute outage", async (t) => {

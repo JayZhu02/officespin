@@ -43,6 +43,14 @@ const PROCESS_HASH_KEY = randomBytes(32);
 const RESERVED_FIELDS = new Set(["timestamp", "level", "component", "eventCode", "releaseId", "pid"]);
 const PRIVATE_IDENTIFIER_KEY = /^(?:user|sender|staff|open|union|conversation|chat|message)(?:_?id)$/i;
 const SECRET_KEY = /(?:authorization|cookie|password|secret|token|webhook|proxy(?:url|uri)|response(?:body)?|requestbody)/i;
+const BODY_KEY = /^(?:body|request_?body|response_?body)$/i;
+const ERROR_CODE_KEY = /^error_?codes?$/i;
+const SAFE_ERROR_CODE = /^[A-Z0-9_-]{1,40}$/i;
+const AUTHORIZATION_TEXT = /\b((?:proxy[-_\s]?)?authorization)\s*[:=]\s*(bearer|basic)\s+[^\s,;|]+/gi;
+const BEARER_TEXT = /\bBearer\s+[^\s,;|]+/gi;
+const HTTP_URL_TEXT = /\bhttps?:\/\/[^\s\"'<>|]+/gi;
+const INLINE_ASSIGNMENT = /([\"']?)\b([A-Za-z][A-Za-z0-9_-]{0,63})\b\1\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;|&]+)/g;
+const INLINE_BODY = /([\"']?)\b((?:spotify[_\s-]*)?(?:request|response)[_\s.-]*(?:body|data|payload))\b\1\s*[:=]\s*[\s\S]*$/i;
 
 /**
  * Synchronous JSONL logger for the single-process Windows deployment.
@@ -183,8 +191,14 @@ function sanitizeFields(input: StructuredLogInput): Record<string, unknown> {
 }
 
 function sanitizeValue(key: string, value: unknown, depth: number): unknown {
-  if (SECRET_KEY.test(key)) return "[REDACTED]";
+  if (SECRET_KEY.test(key) || BODY_KEY.test(key)) return "[REDACTED]";
   if (PRIVATE_IDENTIFIER_KEY.test(key)) return hashIdentifier(value);
+  if (ERROR_CODE_KEY.test(key)) {
+    if (Array.isArray(value)) {
+      return value.slice(0, 20).map((item) => sanitizeErrorCode(item));
+    }
+    return sanitizeErrorCode(value);
+  }
   if (value === null || typeof value === "boolean" || typeof value === "number") return value;
   if (typeof value === "string") return sanitizeText(value);
   if (depth >= 3) return "[TRUNCATED]";
@@ -201,7 +215,7 @@ function sanitizeValue(key: string, value: unknown, depth: number): unknown {
         ]),
     );
   }
-  return String(value).slice(0, 128);
+  return sanitizeText(String(value)).slice(0, 128);
 }
 
 function hashIdentifier(value: unknown): string {
@@ -210,14 +224,122 @@ function hashIdentifier(value: unknown): string {
 }
 
 function sanitizeText(value: string): string {
+  let sanitized = value.slice(0, 512);
+  sanitized = sanitized.replace(
+    INLINE_BODY,
+    (_match, quote: string, name: string) => `${quote}${name}${quote}=[REDACTED]`,
+  );
+  sanitized = sanitized.replace(
+    AUTHORIZATION_TEXT,
+    (_match, name: string, scheme: string) => `${name}=${scheme} [REDACTED]`,
+  );
+  sanitized = sanitized.replace(BEARER_TEXT, "Bearer [REDACTED]");
+  sanitized = sanitized.replace(HTTP_URL_TEXT, sanitizeUrlText);
+  sanitized = sanitized.replace(
+    INLINE_ASSIGNMENT,
+    (match, quote: string, name: string) => (
+      isSensitiveAssignmentName(name)
+        ? `${quote}${name}${quote}=[REDACTED]`
+        : match
+    ),
+  );
+  return sanitized.slice(0, 512);
+}
+
+function sanitizeErrorCode(value: unknown): string {
+  return typeof value === "string" && SAFE_ERROR_CODE.test(value)
+    ? value
+    : "[REDACTED]";
+}
+
+function sanitizeUrlText(rawValue: string): string {
+  const { urlText, suffix } = splitUrlSuffix(rawValue);
+  let url: URL;
+  try {
+    url = new URL(urlText);
+  } catch {
+    return `[URL_REDACTED]${suffix}`;
+  }
+
+  url.username = "";
+  url.password = "";
+  for (const key of [...new Set(url.searchParams.keys())]) {
+    if (isSensitiveName(key)) url.searchParams.set(key, "[REDACTED]");
+  }
+
+  const fragment = url.hash.startsWith("#") ? url.hash.slice(1) : url.hash;
+  if (fragment.includes("=")) {
+    const fragmentParameters = new URLSearchParams(fragment);
+    let changed = false;
+    for (const key of [...new Set(fragmentParameters.keys())]) {
+      if (!isSensitiveName(key)) continue;
+      fragmentParameters.set(key, "[REDACTED]");
+      changed = true;
+    }
+    if (changed) url.hash = fragmentParameters.toString();
+  }
+
+  return `${url.toString()}${suffix}`;
+}
+
+function splitUrlSuffix(value: string): { urlText: string; suffix: string } {
+  let end = value.length;
+  while (end > 0 && /[\]),.;!?}]/.test(value[end - 1] ?? "")) end -= 1;
+  return { urlText: value.slice(0, end), suffix: value.slice(end) };
+}
+
+function isSensitiveAssignmentName(value: string): boolean {
+  const normalized = normalizeName(value);
+  if (normalized === "proxy" || normalized === "proxy_url" || normalized === "proxy_uri") {
+    return false;
+  }
+  return isSensitiveNormalizedName(normalized);
+}
+
+function isSensitiveName(value: string): boolean {
+  return isSensitiveNormalizedName(normalizeName(value));
+}
+
+function isSensitiveNormalizedName(value: string): boolean {
+  return value === "token"
+    || value.endsWith("_token")
+    || value === "secret"
+    || value.endsWith("_secret")
+    || value === "password"
+    || value.endsWith("_password")
+    || value === "passwd"
+    || value === "api_key"
+    || value.endsWith("_api_key")
+    || value === "apikey"
+    || value === "webhook"
+    || value.endsWith("_webhook")
+    || value.startsWith("webhook_")
+    || value.includes("_webhook_")
+    || value === "secret_key"
+    || value === "authorization"
+    || value === "proxy_authorization"
+    || value === "proxy"
+    || value === "proxy_url"
+    || value === "proxy_uri"
+    || value === "proxy_user"
+    || value === "proxy_username"
+    || value === "proxy_pass"
+    || value === "proxy_credential"
+    || value === "proxy_credentials"
+    || value === "body"
+    || value === "request_body"
+    || value === "response_body"
+    || value === "signature"
+    || value === "sig";
+}
+
+function normalizeName(value: string): string {
   return value
-    .slice(0, 512)
-    .replace(/\bBearer\s+[^\s,;]+/gi, "Bearer [REDACTED]")
-    .replace(/https?:\/\/[^\s\"'<>]+/gi, "[URL_REDACTED]")
-    .replace(
-      /\b(access[_-]?token|client[_-]?secret|session[_-]?webhook|password|token)\s*[:=]\s*[^\s,;]+/gi,
-      "$1=[REDACTED]",
-    );
+    .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/[^A-Za-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .toLowerCase();
 }
 
 function fingerprint(value: unknown): string {
