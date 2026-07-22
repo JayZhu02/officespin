@@ -58,6 +58,7 @@ const CACHE_TTL_MS: Readonly<Record<SpotifyReadResource, number>> = {
   devices: 60_000,
 };
 const CIRCUIT_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000] as const;
+const CIRCUIT_FAILURE_THRESHOLD = 3;
 const FAILURE_SUMMARY_INTERVAL_MS = 60_000;
 const RECOVERY_LOG_STABILITY_MS = 10_000;
 const FAILURE_SERIES_QUIET_CLOSE_MS = 120_000;
@@ -164,7 +165,12 @@ export class SpotifyReadResilience {
 
   recordTransportFailure(
     permit: SpotifyRequestPermit,
-    context: { method: string; endpoint: string; errorCode?: string },
+    context: {
+      method: string;
+      endpoint: string;
+      errorCode?: string;
+      countsTowardCircuit?: boolean;
+    },
   ): void {
     const now = this.now();
     if (this.rateLimitedUntil !== undefined && now < this.rateLimitedUntil) {
@@ -174,17 +180,25 @@ export class SpotifyReadResilience {
       this.metrics.increment("transportFailuresTotal");
       return;
     }
-    this.consecutiveFailures += 1;
+    const countsTowardCircuit = context.countsTowardCircuit !== false;
+    if (countsTowardCircuit) this.consecutiveFailures += 1;
     this.metrics.increment("transportFailuresTotal");
     this.logTransportFailure(now, context);
+    if (!countsTowardCircuit) return;
 
+    // Retries are attempts within one logical read. Count only the exhausted
+    // read toward the circuit so one two-attempt request cannot almost open a
+    // global breaker by itself.
     if (permit.halfOpenProbe) {
       this.halfOpenProbeInFlight = false;
       this.openCircuit(now, Math.min(this.circuitBackoffIndex + 1, CIRCUIT_BACKOFF_MS.length - 1));
       return;
     }
 
-    if (this.circuitOpenUntil === undefined && this.consecutiveFailures >= 3) {
+    if (
+      this.circuitOpenUntil === undefined
+      && this.consecutiveFailures >= CIRCUIT_FAILURE_THRESHOLD
+    ) {
       this.openCircuit(now, 0);
     }
   }
@@ -228,7 +242,10 @@ export class SpotifyReadResilience {
       return !cached || cached.invalidated || now - cached.fetchedAt >= CACHE_TTL_MS[resource];
     });
     const rateLimited = this.rateLimitedUntil !== undefined && now < this.rateLimitedUntil;
-    const offline = this.circuitOpenUntil !== undefined || this.consecutiveFailures > 0;
+    // A single exhausted read can still be served from a stale cache. Treat it
+    // as stale until the circuit actually opens so one transient upstream 5xx
+    // does not masquerade as a full proxy/network outage.
+    const offline = this.circuitOpenUntil !== undefined;
     const status: SpotifySyncStatus = rateLimited
       ? "rate_limited"
       : offline
@@ -379,6 +396,7 @@ export function isSpotifyAvailabilityError(error: unknown): boolean {
     (error.code === "SPOTIFY_NETWORK" ||
       error.code === "SPOTIFY_AUTH_NETWORK" ||
       error.code === "SPOTIFY_BAD_TOKEN_RESPONSE" ||
+      error.code === "SPOTIFY_UPSTREAM_UNAVAILABLE" ||
       error.code === "SPOTIFY_RATE_LIMITED")
   );
 }

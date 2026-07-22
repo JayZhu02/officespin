@@ -366,6 +366,7 @@ export class SpotifyClient {
     const attempts = method === "GET" || method === "HEAD" ? READ_REQUEST_ATTEMPTS : 1;
     const endpoint = path.split("?", 1)[0] ?? path;
     let response: AxiosResponse<T> | undefined;
+    let lastUpstreamStatus: number | undefined;
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
       const accessToken = await this.getAccessToken();
       let permit: SpotifyRequestPermit;
@@ -373,7 +374,7 @@ export class SpotifyClient {
         permit = this.resilience.beforeRequest();
       } catch (error) {
         if (error instanceof SpotifyRequestBlockedError) {
-          throw availabilityError(error, Boolean(this.proxy));
+          throw availabilityError(error);
         }
         throw error;
       }
@@ -399,6 +400,7 @@ export class SpotifyClient {
           method,
           endpoint,
           errorCode: networkErrorCode(error),
+          countsTowardCircuit: attempt >= attempts || permit.halfOpenProbe,
         });
         if (attempt >= attempts) {
           if (error instanceof UserVisibleError) throw error;
@@ -409,10 +411,12 @@ export class SpotifyClient {
       }
 
       if (response.status >= 500) {
+        lastUpstreamStatus = response.status;
         this.resilience.recordTransportFailure(permit, {
           method,
           endpoint,
           errorCode: `HTTP_${response.status}`,
+          countsTowardCircuit: attempt >= attempts || permit.halfOpenProbe,
         });
         response = undefined;
         if (attempt >= attempts) break;
@@ -423,7 +427,10 @@ export class SpotifyClient {
       break;
     }
 
-    if (!response) throw spotifyNetworkError(Boolean(this.proxy));
+    if (!response) {
+      if (lastUpstreamStatus !== undefined) throw spotifyUpstreamError(lastUpstreamStatus);
+      throw spotifyNetworkError(Boolean(this.proxy));
+    }
     if (response.status === 401 && retryAfterRefresh) {
       await this.getAccessToken(true);
       return this.api<T>(path, init, false);
@@ -491,7 +498,7 @@ export class SpotifyClient {
       permit = this.resilience.beforeRequest();
     } catch (error) {
       if (error instanceof SpotifyRequestBlockedError) {
-        throw availabilityError(error, Boolean(this.proxy));
+        throw availabilityError(error);
       }
       throw error;
     }
@@ -628,14 +635,24 @@ function headerValue(value: unknown): string | undefined {
   return undefined;
 }
 
-function availabilityError(error: SpotifyRequestBlockedError, usesProxy: boolean): UserVisibleError {
+function availabilityError(error: SpotifyRequestBlockedError): UserVisibleError {
   if (error.reason === "rate_limited") {
     return new UserVisibleError(
       `Spotify 请求受到限流保护，请在 ${new Date(error.retryAt).toISOString()} 后再试。`,
       "SPOTIFY_RATE_LIMITED",
     );
   }
-  return spotifyNetworkError(usesProxy);
+  return new UserVisibleError(
+    "Spotify 暂时不可用，系统正在自动重试。",
+    "SPOTIFY_NETWORK",
+  );
+}
+
+function spotifyUpstreamError(status: number): UserVisibleError {
+  return new UserVisibleError(
+    `Spotify 服务暂时不可用（HTTP ${status}），系统会自动重试。`,
+    "SPOTIFY_UPSTREAM_UNAVAILABLE",
+  );
 }
 
 function spotifyNetworkError(usesProxy: boolean): UserVisibleError {

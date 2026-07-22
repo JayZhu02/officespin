@@ -1080,6 +1080,7 @@ function spotifyErrorStatus(code: string): number {
     code === "SPOTIFY_NETWORK" ||
     code === "SPOTIFY_AUTH_NETWORK" ||
     code === "SPOTIFY_API_ERROR" ||
+    code === "SPOTIFY_UPSTREAM_UNAVAILABLE" ||
     code === "SPOTIFY_BAD_TOKEN_RESPONSE" ||
     code === "SPOTIFY_NO_REFRESH_TOKEN"
   ) {

@@ -432,6 +432,11 @@ test("Spotify and unexpected failures map to conflict, rate-limit, upstream, and
     [new UserVisibleError("Device offline", "DEVICE_NOT_FOUND"), 409, "DEVICE_NOT_FOUND"],
     [new UserVisibleError("Slow down", "SPOTIFY_RATE_LIMITED"), 429, "SPOTIFY_RATE_LIMITED"],
     [new UserVisibleError("Network failed", "SPOTIFY_NETWORK"), 502, "SPOTIFY_NETWORK"],
+    [
+      new UserVisibleError("Upstream failed", "SPOTIFY_UPSTREAM_UNAVAILABLE"),
+      502,
+      "SPOTIFY_UPSTREAM_UNAVAILABLE",
+    ],
     [new Error("unexpected"), 500, "INTERNAL_ERROR"],
   ] as const;
 

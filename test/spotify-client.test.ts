@@ -294,7 +294,9 @@ test("does not expose Spotify response bodies in errors or structured logs", asy
 
   await assert.rejects(client.searchTracks("query", true), (error: unknown) => (
     error instanceof UserVisibleError
-    && error.code === "SPOTIFY_NETWORK"
+    && error.code === "SPOTIFY_UPSTREAM_UNAVAILABLE"
+    && error.message.includes("HTTP 500")
+    && !error.message.includes("本机代理")
     && !error.message.includes("sensitive response payload")
   ));
   assert.equal(JSON.stringify(events).includes("sensitive response payload"), false);
@@ -349,7 +351,7 @@ test("caches playback, queue, and devices with independent TTLs and merges concu
   assert.deepEqual(client.getSyncState().staleResources, ["playback", "queue"]);
 });
 
-test("returns stale cached reads after a transport outage and exposes offline sync state", async (t) => {
+test("returns stale cached reads after one transport failure without declaring a full outage", async (t) => {
   let now = 0;
   let fail = false;
   let requests = 0;
@@ -379,7 +381,7 @@ test("returns stale cached reads after a transport outage and exposes offline sy
   assert.equal(requests, 3);
   assert.deepEqual(retryDelays, [500]);
   assert.deepEqual(client.getSyncState(), {
-    status: "offline",
+    status: "stale",
     lastSuccessfulAt: new Date(0).toISOString(),
     resourceLastSuccessfulAt: {
       playback: new Date(0).toISOString(),
@@ -388,7 +390,7 @@ test("returns stale cached reads after a transport outage and exposes offline sy
     },
     nextCheckAt: null,
     nextRetryAt: null,
-    consecutiveFailures: 2,
+    consecutiveFailures: 1,
     staleResources: ["playback", "queue", "devices"],
   });
   assert.equal(events[0]?.eventCode, "SPOTIFY_NETWORK_FAILURE");
@@ -655,7 +657,7 @@ test("bounds API, TCP, and structured-log activity during a ten-minute outage", 
     await runDueChecks();
   }
 
-  assert.ok(requests <= 8, `expected at most 8 upstream calls, received ${requests}`);
+  assert.ok(requests <= 12, `expected at most 12 upstream calls, received ${requests}`);
   assert.ok(events.length <= 15, `expected at most 15 log events, received ${events.length}`);
   assert.ok(metrics.view().connectivityChecks > 0);
   assert.ok(metrics.view().connectivityChecks <= 120);
@@ -687,7 +689,7 @@ test("serves stale cache and backs off when a reachable proxy returns HTTP 503",
     assert.deepEqual(await client.getPlaybackState(), PLAYBACK);
   }
 
-  assert.ok(requests <= 8, `expected at most 8 upstream calls, received ${requests}`);
+  assert.ok(requests <= 12, `expected at most 12 upstream calls, received ${requests}`);
   assert.equal(client.getSyncState().status, "offline");
   assert.equal(monitor.restoresOffered, 0);
 });
@@ -721,11 +723,15 @@ test("opens one global half-open probe and advances circuit backoff through reco
 
   await assert.rejects(client.searchTracks("first", true), hasCode("SPOTIFY_NETWORK"));
   await assert.rejects(client.searchTracks("second", true), hasCode("SPOTIFY_NETWORK"));
-  assert.equal(requests, 3);
+  assert.equal(requests, 4);
+  assert.equal(client.getSyncState().nextRetryAt, null);
+
+  await assert.rejects(client.searchTracks("third", true), hasCode("SPOTIFY_NETWORK"));
+  assert.equal(requests, 6);
   assert.equal(client.getSyncState().nextRetryAt, new Date(30_000).toISOString());
 
   await assert.rejects(client.searchTracks("blocked", true), hasCode("SPOTIFY_NETWORK"));
-  assert.equal(requests, 3);
+  assert.equal(requests, 6);
 
   now = 30_000;
   mode = "pending-fail";
@@ -733,7 +739,7 @@ test("opens one global half-open probe and advances circuit backoff through reco
   await new Promise<void>((resolve) => setImmediate(resolve));
   const competing = client.searchTracks("competing", true);
   await assert.rejects(competing, hasCode("SPOTIFY_NETWORK"));
-  assert.equal(requests, 4);
+  assert.equal(requests, 7);
   assert.ok(rejectProbe);
   rejectProbe(new Error("probe failed"));
   await assert.rejects(probe, hasCode("SPOTIFY_NETWORK"));
@@ -894,7 +900,8 @@ test("releases a half-open permit when token refresh is rejected", async (t) => 
 
   await assert.rejects(client.searchTracks("one", true), hasCode("SPOTIFY_NETWORK"));
   await assert.rejects(client.searchTracks("two", true), hasCode("SPOTIFY_NETWORK"));
-  assert.equal(apiRequests, 3);
+  await assert.rejects(client.searchTracks("three", true), hasCode("SPOTIFY_NETWORK"));
+  assert.equal(apiRequests, 6);
 
   now = 100_000;
   await assert.rejects(client.searchTracks("half open", true), hasCode("SPOTIFY_AUTH_FAILED"));
