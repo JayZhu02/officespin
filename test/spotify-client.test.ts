@@ -395,7 +395,7 @@ test("returns stale cached reads after a transport outage and exposes offline sy
   assert.equal(JSON.stringify(events).includes("secret payload"), false);
 });
 
-test("logs recovery only after ten stable seconds and keeps transport flaps in one failure series", () => {
+test("keeps sub-two-minute transport flaps in one recovered failure series", () => {
   let now = 0;
   const events: Record<string, unknown>[] = [];
   const resilience = new SpotifyReadResilience({
@@ -421,28 +421,88 @@ test("logs recovery only after ten stable seconds and keeps transport flaps in o
   assert.equal(resilience.getSyncState().consecutiveFailures, 0);
   assert.deepEqual(events.map((event) => event.eventCode), ["SPOTIFY_NETWORK_FAILURE"]);
 
-  now = 2_000;
-  fail();
-  now = 11_000;
-  succeed();
-  now = 12_000;
-  fail();
-  now = 21_999;
-  succeed();
-  assert.deepEqual(events.map((event) => event.eventCode), ["SPOTIFY_NETWORK_FAILURE"]);
-
-  now = 22_000;
+  now = 10_000;
   succeed();
   assert.deepEqual(events.map((event) => event.eventCode), [
     "SPOTIFY_NETWORK_FAILURE",
     "SPOTIFY_NETWORK_RECOVERED",
   ]);
-  assert.deepEqual(events.at(-1), {
-    timestamp: new Date(22_000).toISOString(),
+
+  now = 20_000;
+  fail();
+  now = 30_000;
+  succeed();
+  now = 70_000;
+  fail();
+  now = 80_000;
+  succeed();
+  now = 130_000;
+  fail();
+  now = 140_000;
+  succeed();
+
+  const networkEvents = events.filter((event) =>
+    typeof event.eventCode === "string" && event.eventCode.startsWith("SPOTIFY_NETWORK_"),
+  );
+  assert.deepEqual(networkEvents.map((event) => event.eventCode), [
+    "SPOTIFY_NETWORK_FAILURE",
+    "SPOTIFY_NETWORK_RECOVERED",
+    "SPOTIFY_NETWORK_FAILURE_SUMMARY",
+    "SPOTIFY_NETWORK_FAILURE_SUMMARY",
+  ]);
+  assert.deepEqual(networkEvents[1], {
+    timestamp: new Date(10_000).toISOString(),
     eventCode: "SPOTIFY_NETWORK_RECOVERED",
-    outageDurationMs: 22_000,
-    totalFailures: 3,
+    outageDurationMs: 10_000,
+    totalFailures: 1,
   });
+  assert.equal(networkEvents.filter((event) => event.eventCode === "SPOTIFY_NETWORK_FAILURE").length, 1);
+  assert.equal(networkEvents.filter((event) => event.eventCode === "SPOTIFY_NETWORK_RECOVERED").length, 1);
+  assert.deepEqual(networkEvents.slice(2).map((event) => event.totalFailures), [3, 4]);
+});
+
+test("silently closes a failure series after two quiet minutes", () => {
+  let now = 0;
+  const events: Record<string, unknown>[] = [];
+  const resilience = new SpotifyReadResilience({
+    now: () => now,
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+  const permit = { halfOpenProbe: false, connectivityRecoveryProbe: false };
+  const fail = (): void => {
+    resilience.recordTransportFailure(permit, {
+      method: "GET",
+      endpoint: "/me/player",
+      errorCode: "ECONNRESET",
+    });
+  };
+  const succeed = (): void => { resilience.recordTransportResponse(permit); };
+
+  fail();
+  now = 10_000;
+  succeed();
+  now = 119_999;
+  succeed();
+  now = 120_000;
+  succeed();
+
+  now = 120_001;
+  fail();
+  now = 130_001;
+  succeed();
+
+  const networkEvents = events.filter((event) =>
+    typeof event.eventCode === "string" && event.eventCode.startsWith("SPOTIFY_NETWORK_"),
+  );
+  assert.deepEqual(networkEvents.map((event) => event.eventCode), [
+    "SPOTIFY_NETWORK_FAILURE",
+    "SPOTIFY_NETWORK_RECOVERED",
+    "SPOTIFY_NETWORK_FAILURE",
+    "SPOTIFY_NETWORK_RECOVERED",
+  ]);
 });
 
 test("keeps reporting one aggregate for each sixty seconds of a long transport failure", () => {
@@ -489,6 +549,49 @@ test("keeps reporting one aggregate for each sixty seconds of a long transport f
     { failuresSinceLastReport: 2, totalFailures: 3 },
     { failuresSinceLastReport: 2, totalFailures: 5 },
   ]);
+});
+
+test("keeps ten minutes of observed direct-connect flap intervals below fifteen log events", () => {
+  let now = 0;
+  const events: Record<string, unknown>[] = [];
+  const resilience = new SpotifyReadResilience({
+    now: () => now,
+    logger: {
+      error: (event) => { events.push(event); },
+      info: (event) => { events.push(event); },
+    },
+  });
+  const permit = { halfOpenProbe: false, connectivityRecoveryProbe: false };
+  const fail = (): void => {
+    resilience.recordTransportFailure(permit, {
+      method: "GET",
+      endpoint: "/me/player",
+      errorCode: "ECONNRESET",
+    });
+  };
+
+  // Fourteen observed failures spanning ten minutes, with gaps from 14.5 to
+  // 85 seconds. Two incidents model three already-permitted parallel reads,
+  // which open the circuit once each before the successful response arrives.
+  const failureTimes = [
+    0, 14_500, 36_500, 71_500, 119_500, 180_500, 265_500,
+    283_500, 356_500, 385_500, 441_500, 482_500, 549_500, 582_500,
+  ];
+  failureTimes.forEach((failureAt, index) => {
+    now = failureAt;
+    const parallelFailures = index === 0 || index === 6 ? 3 : 1;
+    for (let attempt = 0; attempt < parallelFailures; attempt += 1) fail();
+    now = failureAt + 10_000;
+    resilience.recordTransportResponse(permit);
+  });
+
+  const relevantEvents = events.filter((event) =>
+    typeof event.eventCode === "string" && /^(?:SPOTIFY_NETWORK_|SPOTIFY_CIRCUIT_OPEN$)/.test(event.eventCode),
+  );
+  assert.ok(relevantEvents.length <= 15, `expected at most 15 events, received ${relevantEvents.length}`);
+  assert.equal(relevantEvents.filter((event) => event.eventCode === "SPOTIFY_NETWORK_FAILURE").length, 1);
+  assert.equal(relevantEvents.filter((event) => event.eventCode === "SPOTIFY_NETWORK_RECOVERED").length, 1);
+  assert.equal(relevantEvents.filter((event) => event.eventCode === "SPOTIFY_CIRCUIT_OPEN").length, 2);
 });
 
 test("bounds API, TCP, and structured-log activity during a ten-minute outage", async (t) => {

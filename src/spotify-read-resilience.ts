@@ -49,6 +49,7 @@ interface FailureSeries {
   lastLoggedAt: number;
   total: number;
   pending: number;
+  recoveryLogged: boolean;
 }
 
 const CACHE_TTL_MS: Readonly<Record<SpotifyReadResource, number>> = {
@@ -58,7 +59,8 @@ const CACHE_TTL_MS: Readonly<Record<SpotifyReadResource, number>> = {
 };
 const CIRCUIT_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000] as const;
 const FAILURE_SUMMARY_INTERVAL_MS = 60_000;
-const RECOVERY_STABILITY_MS = 10_000;
+const RECOVERY_LOG_STABILITY_MS = 10_000;
+const FAILURE_SERIES_QUIET_CLOSE_MS = 120_000;
 
 /**
  * Coordinates Spotify reads and transport availability for the whole process.
@@ -189,7 +191,7 @@ export class SpotifyReadResilience {
 
   recordTransportResponse(_permit: SpotifyRequestPermit): void {
     const now = this.now();
-    this.logRecoveryIfStable(now);
+    this.updateFailureSeriesAfterSuccess(now);
     this.consecutiveFailures = 0;
     this.circuitOpenUntil = undefined;
     this.circuitBackoffIndex = -1;
@@ -323,6 +325,7 @@ export class SpotifyReadResilience {
         lastLoggedAt: now,
         total: 1,
         pending: 0,
+        recoveryLogged: false,
       };
       this.logger.error({
         timestamp: iso(now),
@@ -351,16 +354,22 @@ export class SpotifyReadResilience {
     this.failureSeries.lastLoggedAt = now;
   }
 
-  private logRecoveryIfStable(now: number): void {
+  private updateFailureSeriesAfterSuccess(now: number): void {
     const series = this.failureSeries;
-    if (!series || now - series.lastFailureAt < RECOVERY_STABILITY_MS) return;
-    this.logger.info({
-      timestamp: iso(now),
-      eventCode: "SPOTIFY_NETWORK_RECOVERED",
-      outageDurationMs: Math.max(0, now - series.startedAt),
-      totalFailures: series.total,
-    });
-    this.failureSeries = undefined;
+    if (!series) return;
+    const stableDurationMs = Math.max(0, now - series.lastFailureAt);
+    if (!series.recoveryLogged && stableDurationMs >= RECOVERY_LOG_STABILITY_MS) {
+      this.logger.info({
+        timestamp: iso(now),
+        eventCode: "SPOTIFY_NETWORK_RECOVERED",
+        outageDurationMs: Math.max(0, now - series.startedAt),
+        totalFailures: series.total,
+      });
+      series.recoveryLogged = true;
+    }
+    if (stableDurationMs >= FAILURE_SERIES_QUIET_CLOSE_MS) {
+      this.failureSeries = undefined;
+    }
   }
 }
 
