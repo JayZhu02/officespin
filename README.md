@@ -1,6 +1,19 @@
-# 钉钉点歌 → Spotify 播放台
+<p align="center">
+  <img src="./web/public/dingbeat-mark.svg" width="96" height="96" alt="叮歌台图标">
+</p>
 
-这是一个面向办公室 Windows 播放电脑的本机应用：同事在钉钉群里 `@机器人 点歌 稻香 周杰伦`，机器人通过 Stream 长连接接收命令，经限流、去重和内容过滤后，将曲目加入指定 Spotify Connect 设备。播放电脑还会提供一个深色网页控制台，用于 Spotify 授权、查看队列、切换设备和控制播放。
+<h1 align="center">叮歌台</h1>
+
+<p align="center"><strong>群里点歌，桌面开唱。</strong></p>
+<p align="center">钉钉群协作点歌 · Spotify Connect 播放 · 本机 Web 控制台</p>
+
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-63DB8D.svg" alt="MIT 许可证"></a>
+</p>
+
+叮歌台（DingBeat）是一个运行在办公室 Windows 播放电脑上的本机应用：同事在钉钉群里 `@机器人 点歌 稻香 周杰伦`，机器人通过 Stream 长连接接收命令，经限流、去重和内容过滤后，将曲目加入指定 Spotify Connect 设备。播放电脑同时提供深色网页控制台，用于 Spotify 授权、查看队列、切换设备和控制播放。
+
+项目的命名、图标含义和使用规范见[品牌与图标](./docs/brand.md)。
 
 ```text
 钉钉群 @点歌机器人 ── Stream 长连接 ──┐
@@ -227,3 +240,9 @@ npm.cmd run ops:quarantine-logs -- -WhatIf
 - **生产页面空白或 404**：先执行 `npm.cmd run build`，确认 `web-dist/index.html` 存在，并从项目根目录启动。
 - **`dist/index.js` 不存在**：生产后端尚未构建，执行 `npm.cmd run build:server`；完整发布建议执行 `npm.cmd run check`。
 - **管理员命令不可用**：把用户的 `senderStaffId` 加入 `DINGTALK_ADMIN_USER_IDS` 后重启；`切歌`不要求管理员权限。
+
+## 开源与贡献
+
+叮歌台采用 [MIT License](./LICENSE) 开源。欢迎通过 [Issues](https://github.com/JayZhu02/dingbeat-jukebox/issues) 反馈问题，或按 [CONTRIBUTING.md](./CONTRIBUTING.md) 提交改进。
+
+发现安全问题时请遵循 [SECURITY.md](./SECURITY.md)，不要在公开 Issue 中披露漏洞细节或真实凭证。钉钉与 Spotify 是本项目集成的第三方服务，各自的商标、服务条款和内容许可仍归其权利人所有。

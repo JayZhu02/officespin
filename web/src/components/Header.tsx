@@ -5,7 +5,6 @@ import {
   LoaderCircle,
   MessageCircleMore,
   Monitor,
-  Music2,
   RefreshCw,
 } from "lucide-react";
 import { syncUiLabel, type SyncUiStatus } from "../sync-presentation";
@@ -84,12 +83,12 @@ export function Header({
   return (
     <header className="app-header">
       <div className="header-left">
-        <a className="brand" href="/" aria-label="办公室点歌台首页">
+        <a className="brand" href="/" aria-label="叮歌台首页">
           <span className="brand-mark" aria-hidden="true">
-            <Music2 size={27} strokeWidth={2.2} />
+            <img src="/dingbeat-mark.svg" alt="" width="38" height="38" />
           </span>
           <span className="brand-copy">
-            <strong>办公室点歌台</strong>
+            <strong>叮歌台</strong>
           </span>
         </a>
 

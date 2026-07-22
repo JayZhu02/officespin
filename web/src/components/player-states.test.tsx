@@ -189,6 +189,7 @@ describe("device picker", () => {
       />,
     );
 
+    expect(screen.getByRole("link", { name: "叮歌台首页" })).toHaveAttribute("href", "/");
     expect(screen.getByRole("link", { name: "重新连接 Spotify" })).toHaveAttribute("href", "/auth/spotify");
     expect(screen.getByRole("option", { name: /受限/ })).toBeDisabled();
     fireEvent.change(screen.getByRole("combobox", { name: "选择 Spotify 播放设备" }), {

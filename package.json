@@ -1,8 +1,23 @@
 {
-  "name": "dingtalk-spotify-jukebox",
+  "name": "dingbeat-jukebox",
   "version": "0.1.0",
   "private": true,
-  "description": "A DingTalk group jukebox that queues songs on a Spotify Connect device.",
+  "license": "MIT",
+  "description": "DingBeat: a DingTalk-powered office jukebox for Spotify Connect.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JayZhu02/dingbeat-jukebox.git"
+  },
+  "bugs": {
+    "url": "https://github.com/JayZhu02/dingbeat-jukebox/issues"
+  },
+  "homepage": "https://github.com/JayZhu02/dingbeat-jukebox#readme",
+  "keywords": [
+    "dingtalk",
+    "spotify",
+    "jukebox",
+    "office-music"
+  ],
   "type": "module",
   "engines": {
     "node": ">=20.19.0"

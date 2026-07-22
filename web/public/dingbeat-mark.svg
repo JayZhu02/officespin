@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <title>叮歌台</title>
+  <path
+    d="M16 7.5h32a9 9 0 0 1 9 9v23a9 9 0 0 1-9 9H31L19 57v-8.5h-3a9 9 0 0 1-9-9v-23a9 9 0 0 1 9-9Z"
+    fill="#111612"
+    stroke="#63DB8D"
+    stroke-linejoin="round"
+    stroke-width="3"
+  />
+  <path d="M39 18.5v18.75M39 20.5l-14 3.25V40" stroke="#F1F4F0" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5" />
+  <circle cx="20.5" cy="40.5" r="5" fill="#63DB8D" />
+  <circle cx="34.5" cy="37.75" r="5" fill="#63DB8D" />
+</svg>

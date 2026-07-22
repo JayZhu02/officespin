@@ -520,7 +520,7 @@ export class AuthServer {
       response,
       200,
       page(
-        "办公室点歌台",
+        "叮歌台",
         `<p class="status ${authorized ? "connected" : "disconnected"}">${escapeHtml(statusText)}</p>
          <p>${escapeHtml(explanation)}</p>
          <p><a class="button" href="/auth/spotify">${escapeHtml(action)}</a></p>`,
