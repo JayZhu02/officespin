@@ -47,6 +47,7 @@ export interface DingTalkConnectionState {
 export type DingTalkEventCode =
   | "DINGTALK_CONNECTION_STARTING"
   | "DINGTALK_CONNECTION_CONNECTED"
+  | "DINGTALK_CONNECTION_STATE_CONFLICT"
   | "DINGTALK_CONNECTION_INTERRUPTED"
   | "DINGTALK_CONNECTION_RECONNECTING"
   | "DINGTALK_CONNECTION_RECOVERED"
@@ -154,6 +155,12 @@ interface OverloadLogState {
   suppressedDrops: number;
 }
 
+interface DingTalkConnectionSnapshot {
+  connected: boolean;
+  reconnecting: boolean;
+  hasSdkStateConflict: boolean;
+}
+
 const defaultLogger: DingTalkBotLogger = {
   info(message, metadata) {
     writeDefaultLog("info", message, metadata);
@@ -206,6 +213,7 @@ export class DingTalkBot {
   private hasConnected = false;
   private outageStartedAt: number | undefined;
   private interruptionCount = 0;
+  private connectionStateConflictActive = false;
 
   constructor(options: DingTalkBotOptions) {
     if (options.client && options.clientFactory) {
@@ -272,12 +280,12 @@ export class DingTalkBot {
 
   /** Reads the SDK's live transport state; it is not inferred from start(). */
   get connected(): boolean {
-    return Boolean(this.client.connected);
+    return this.readConnectionSnapshot().connected;
   }
 
-  /** Reads whether the SDK currently owns a reconnect attempt/backoff. */
+  /** Reads whether a disconnected SDK currently owns a reconnect attempt/backoff. */
   get reconnecting(): boolean {
-    return Boolean(this.client.reconnecting);
+    return this.readConnectionSnapshot().reconnecting;
   }
 
   get queuedMessageCount(): number {
@@ -289,10 +297,11 @@ export class DingTalkBot {
   }
 
   get connectionState(): DingTalkConnectionState {
-    const status = this.observeConnectionState();
+    const snapshot = this.readConnectionSnapshot();
+    const status = this.observeConnectionState(snapshot);
     return {
-      connected: this.connected,
-      reconnecting: this.reconnecting,
+      connected: snapshot.connected,
+      reconnecting: snapshot.reconnecting,
       queuedMessages: this.pendingMessages,
       droppedMessages: this.droppedMessages,
       status,
@@ -309,6 +318,7 @@ export class DingTalkBot {
     this.hasConnected = false;
     this.outageStartedAt = undefined;
     this.interruptionCount = 0;
+    this.connectionStateConflictActive = false;
     this.lastConnectionStatus = "connecting";
     this.safeLog(
       "info",
@@ -381,6 +391,7 @@ export class DingTalkBot {
     this.overloadLogState = undefined;
     this.lastConnectionStatus = "stopped";
     this.outageStartedAt = undefined;
+    this.connectionStateConflictActive = false;
 
     if (wasActive) {
       this.safeLog("info", "DINGTALK_CONNECTION_STOPPED", "Stream 连接已停止");
@@ -828,16 +839,31 @@ export class DingTalkBot {
     this.connectionStateTimer = undefined;
   }
 
-  private deriveConnectionStatus(): DingTalkConnectionStatus {
+  private readConnectionSnapshot(): DingTalkConnectionSnapshot {
+    const connected = Boolean(this.client.connected);
+    const sdkReconnecting = Boolean(this.client.reconnecting);
+    return {
+      connected,
+      reconnecting: !connected && sdkReconnecting,
+      hasSdkStateConflict: connected && sdkReconnecting,
+    };
+  }
+
+  private deriveConnectionStatus(
+    snapshot: DingTalkConnectionSnapshot,
+  ): DingTalkConnectionStatus {
     if (!this.acceptingMessages) return "stopped";
-    if (this.reconnecting) return "reconnecting";
-    if (this.connected) return "connected";
+    if (snapshot.connected) return "connected";
+    if (snapshot.reconnecting) return "reconnecting";
     if (this.connectPromise !== undefined) return "connecting";
     return "disconnected";
   }
 
-  private observeConnectionState(): DingTalkConnectionStatus {
-    const current = this.deriveConnectionStatus();
+  private observeConnectionState(
+    snapshot = this.readConnectionSnapshot(),
+  ): DingTalkConnectionStatus {
+    this.observeConnectionStateConflict(snapshot.hasSdkStateConflict);
+    const current = this.deriveConnectionStatus(snapshot);
     const previous = this.lastConnectionStatus;
     if (current === previous) return current;
     this.lastConnectionStatus = current;
@@ -889,7 +915,7 @@ export class DingTalkBot {
           "DINGTALK_CONNECTION_RECONNECTING",
           "Stream SDK 正在重连",
           {
-            connected: this.connected,
+            connected: snapshot.connected,
             reconnecting: true,
             interruptionCount: this.interruptionCount,
           },
@@ -898,6 +924,26 @@ export class DingTalkBot {
     }
 
     return current;
+  }
+
+  private observeConnectionStateConflict(hasConflict: boolean): void {
+    if (!hasConflict) {
+      this.connectionStateConflictActive = false;
+      return;
+    }
+    if (this.connectionStateConflictActive) return;
+
+    this.connectionStateConflictActive = true;
+    this.safeLog(
+      "warn",
+      "DINGTALK_CONNECTION_STATE_CONFLICT",
+      "Stream SDK 报告了冲突的连接状态，已按已连接处理",
+      {
+        connected: true,
+        reconnecting: true,
+        effectiveReconnecting: false,
+      },
+    );
   }
 
   private safeLog(

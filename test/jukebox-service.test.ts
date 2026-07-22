@@ -24,8 +24,6 @@ const config: AppConfig = {
   server: { host: "127.0.0.1", port: 3000 },
   policy: {
     allowExplicit: false,
-    maxRequestsPerUser: 3,
-    requestWindowMinutes: 60,
     duplicateWindowMinutes: 180,
     searchResultMinutes: 10,
   },
@@ -61,7 +59,6 @@ function searchTrack(
 
 function permissiveLedger(records: SpotifyTrack[] = []): RequestLedger {
   return {
-    assertUserCanRequest() {},
     assertTrackNotDuplicate() {},
     async record(_userId: string, _userName: string, track: SpotifyTrack) {
       records.push(track);
@@ -295,9 +292,6 @@ test("returns the existing unique queue position for a recent duplicate without 
     },
   } as unknown as SpotifyClient;
   const ledger = {
-    assertUserCanRequest() {
-      throw new UserVisibleError("额度已用完", "USER_REQUEST_LIMIT");
-    },
     assertTrackNotDuplicate() {
       throw new UserVisibleError("最近已经点过了", "DUPLICATE_TRACK");
     },
@@ -337,7 +331,6 @@ test("keeps the conservative duplicate warning when queue attribution is ambiguo
     },
   } as unknown as SpotifyClient;
   const ledger = {
-    assertUserCanRequest() {},
     assertTrackNotDuplicate() {
       throw new UserVisibleError("最近已经点过了", "DUPLICATE_TRACK");
     },
@@ -461,7 +454,6 @@ test("reports success with a warning when the queued request cannot be persisted
     },
   } as unknown as SpotifyClient;
   const ledger = {
-    assertUserCanRequest() {},
     assertTrackNotDuplicate() {},
     async record() {
       return { persisted: false };
@@ -480,12 +472,50 @@ test("reports success with a warning when the queued request cannot be persisted
   assert.match(reply, /请勿重复提交/);
 });
 
+test("allows one user to queue more than the former three-song limit", async () => {
+  const queued: SpotifyTrack[] = [];
+  const spotify = {
+    async resolveTrack(reference: string) {
+      const id = reference.slice(-22);
+      return searchTrack(id, `Song ${id}`, "Artist", "Album");
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: queued.slice(-1) };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    assertTrackNotDuplicate() {},
+    async record() {
+      return { persisted: true };
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+  const context = { userId: "user-1", userName: "Alice" };
+
+  for (let index = 1; index <= 4; index += 1) {
+    const id = String(index).padStart(22, "0");
+    const reply = await service.execute(
+      { kind: "request", query: `spotify:track:${id}` },
+      context,
+    );
+    assert.match(reply, /已加入播放队列/);
+  }
+
+  assert.equal(queued.length, 4);
+});
+
 test("shows numbered search results and queues the selected track", async () => {
   const first = searchTrack("track-1", "晴天", "周杰伦", "叶惠美");
   const second = searchTrack("track-2", "晴天（现场版）", "五月天", "现场人生");
   const queued: SpotifyTrack[] = [];
   const searchCalls: Array<[string, boolean, number]> = [];
-  let userLimitChecks = 0;
   let duplicateChecks = 0;
   const records: SpotifyTrack[] = [];
 
@@ -506,9 +536,6 @@ test("shows numbered search results and queues the selected track", async () => 
     },
   } as unknown as SpotifyClient;
   const ledger = {
-    assertUserCanRequest() {
-      userLimitChecks += 1;
-    },
     assertTrackNotDuplicate(track: SpotifyTrack) {
       duplicateChecks += 1;
       assert.equal(track.id, second.id);
@@ -536,7 +563,6 @@ test("shows numbered search results and queues the selected track", async () => 
 
   assert.deepEqual(queued.map((track) => track.id), [second.id]);
   assert.deepEqual(records.map((track) => track.id), [second.id]);
-  assert.equal(userLimitChecks, 1);
   assert.equal(duplicateChecks, 1);
   assert.match(selectedReply, /已加入播放队列/);
   assert.match(selectedReply, /晴天（现场版）/);
@@ -663,7 +689,7 @@ test("keeps ambiguous keyword candidates isolated to the requesting user", async
   assert.deepEqual(queued.map(({ id }) => id), ["first"]);
 });
 
-test("reports quota, recent songs, and a conservatively matched queue ETA", async () => {
+test("reports recent songs and a conservatively matched queue ETA without quota text", async () => {
   const current = searchTrack("current", "Current", "Artist", "Album");
   current.duration_ms = 300_000;
   const ahead = searchTrack("ahead", "Ahead", "Artist", "Album");
@@ -681,9 +707,6 @@ test("reports quota, recent songs, and a conservatively matched queue ETA", asyn
   const ledger = {
     getUserSummary() {
       return {
-        used: 2,
-        remaining: 1,
-        resetAt: Date.now() + 20 * 60_000,
         recentRequests: [
           {
             trackUri: requested.uri,
@@ -705,7 +728,7 @@ test("reports quota, recent songs, and a conservatively matched queue ETA", asyn
     { userId: "user-1", userName: "Alice" },
   );
 
-  assert.match(reply, /已用 2\/3 首，剩余 1 首/);
+  assert.doesNotMatch(reply, /额度|剩余|恢复/);
   assert.match(reply, /Requested — Artist/);
   assert.match(reply, /第 2 首 · Requested — Artist · 约 5 分钟后/);
   assert.doesNotMatch(reply, /user-1/);

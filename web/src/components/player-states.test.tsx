@@ -214,6 +214,33 @@ describe("device picker", () => {
     expect(screen.getByText("已选设备离线", { selector: "small" })).toBeInTheDocument();
   });
 
+  it("shows a normalized DingTalk connection as online", () => {
+    render(
+      <Header
+        authorized
+        devices={[activeDevice]}
+        selectedDeviceId={activeDevice.id}
+        busyDeviceId={null}
+        devicesLoading={false}
+        syncStatus="fresh"
+        bot={{
+          connected: true,
+          reconnecting: false,
+          queuedMessages: 0,
+          droppedMessages: 0,
+          status: "connected",
+        }}
+        deviceControlsDisabled={false}
+        onSelectDevice={vi.fn()}
+      />,
+    );
+
+    const botStatus = screen.getByLabelText("钉钉已连接");
+    expect(botStatus).toHaveClass("bot-connection-state", "is-online");
+    expect(botStatus).not.toHaveClass("has-warning");
+    expect(screen.queryByText("钉钉重连中")).not.toBeInTheDocument();
+  });
+
   it("shows DingTalk reconnection, backlog, and dropped-message counts", () => {
     render(
       <Header

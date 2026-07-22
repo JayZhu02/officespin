@@ -502,8 +502,6 @@ function config(): AppConfig {
     },
     policy: {
       allowExplicit: false,
-      maxRequestsPerUser: 3,
-      requestWindowMinutes: 60,
       duplicateWindowMinutes: 180,
       searchResultMinutes: 10,
     },

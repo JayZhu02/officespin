@@ -9,11 +9,7 @@ import { RequestLedger, type RequestLedgerLogEvent } from "../src/request-ledger
 import type { SpotifyTrack } from "../src/spotify-types.js";
 
 const policy = {
-  allowExplicit: false,
-  maxRequestsPerUser: 2,
-  requestWindowMinutes: 60,
   duplicateWindowMinutes: 180,
-  searchResultMinutes: 10,
 };
 
 function track(id: string): SpotifyTrack {
@@ -27,23 +23,24 @@ function track(id: string): SpotifyTrack {
   };
 }
 
-test("enforces the per-user request window and persists it", async (t) => {
+test("persists consecutive requests from one user without quota metadata", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const now = Date.now();
 
   const ledger = new RequestLedger(directory, policy);
-  await ledger.record("user-1", "Alice", track("track000000000000000001"), now - 20_000);
-  await ledger.record("user-1", "Alice", track("track000000000000000002"), now - 10_000);
+  for (let index = 1; index <= 5; index += 1) {
+    await ledger.record(
+      "user-1",
+      "Alice",
+      track(`track${String(index).padStart(18, "0")}`),
+      now - (6 - index) * 1_000,
+    );
+  }
 
   const reloaded = new RequestLedger(directory, policy);
   await reloaded.initialize();
-  assert.throws(
-    () => reloaded.assertUserCanRequest("user-1", now),
-    (error: unknown) => error instanceof UserVisibleError && error.code === "USER_REQUEST_LIMIT",
-  );
-  assert.doesNotThrow(() => reloaded.assertUserCanRequest("user-2", now));
-  assert.doesNotThrow(() => reloaded.assertUserCanRequest("user-1", now + 60 * 60_000));
+  assert.equal(reloaded.getUserSummary("user-1", now).recentRequests.length, 3);
 });
 
 test("rejects a duplicate track inside the duplicate window", async (t) => {
@@ -62,7 +59,7 @@ test("rejects a duplicate track inside the duplicate window", async (t) => {
   assert.doesNotThrow(() => ledger.assertTrackNotDuplicate(duplicate, now + 180 * 60_000));
 });
 
-test("returns quota and the three most recent requests without changing the v1 file", async (t) => {
+test("returns the three most recent requests without changing the v1 file", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const now = Date.now();
@@ -74,9 +71,6 @@ test("returns quota and the three most recent requests without changing the v1 f
   await ledger.record("user-1", "Alice", track("track000000000000000014"), now - 10 * 60_000);
 
   assert.deepEqual(ledger.getUserSummary("user-1", now), {
-    used: 2,
-    remaining: 0,
-    resetAt: now + 30 * 60_000,
     recentRequests: [
       {
         trackUri: "spotify:track:track000000000000000014",
@@ -211,22 +205,52 @@ test("matches all retained requests for a user independently of the recent-three
   );
 });
 
-test("does not attribute a retained record after the effective request windows expire", async (t) => {
+test("keeps queue attribution for at least 60 minutes while retaining history for 24 hours", async (t) => {
   const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const now = Date.now();
-  const oldTrack = track("track000000000000000045");
+  const recentTrack = track("track000000000000000045");
+  const oldQueueTrack = track("track000000000000000046");
+  const historyTrack = track("track000000000000000047");
+  const expiredHistoryTrack = track("track000000000000000048");
   const ledger = new RequestLedger(directory, {
-    ...policy,
-    requestWindowMinutes: 30,
-    duplicateWindowMinutes: 60,
+    duplicateWindowMinutes: 30,
   });
 
-  await ledger.record("user-1", "Alice", oldTrack, now - 61 * 60_000);
+  await ledger.record("user-1", "Alice", expiredHistoryTrack, now - 25 * 60 * 60_000);
+  await ledger.record("user-1", "Alice", historyTrack, now - 23 * 60 * 60_000);
+  await ledger.record("user-1", "Alice", oldQueueTrack, now - 61 * 60_000);
+  await ledger.record("user-1", "Alice", recentTrack, now - 59 * 60_000);
 
-  assert.deepEqual(ledger.matchQueueRequests([oldTrack], now), [null]);
-  assert.deepEqual(ledger.findUserQueueRequests("user-1", [oldTrack], now), []);
-  assert.equal(ledger.getUserSummary("user-1", now).recentRequests.length, 1);
+  assert.deepEqual(
+    ledger.matchQueueRequests([recentTrack, oldQueueTrack, historyTrack], now),
+    [{ requestedByName: "Alice", requestedAt: now - 59 * 60_000 }, null, null],
+  );
+  assert.deepEqual(
+    ledger.findUserQueueRequests("user-1", [recentTrack, oldQueueTrack, historyTrack], now),
+    [{ position: 1, trackUri: recentTrack.uri, requestedAt: now - 59 * 60_000 }],
+  );
+  assert.deepEqual(
+    ledger.getUserSummary("user-1", now).recentRequests.map(({ trackUri }) => trackUri),
+    [recentTrack.uri, oldQueueTrack.uri, historyTrack.uri],
+  );
+});
+
+test("extends queue attribution to the duplicate window when it exceeds 60 minutes", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const retainedTrack = track("track000000000000000049");
+  const expiredTrack = track("track000000000000000050");
+  const ledger = new RequestLedger(directory, { duplicateWindowMinutes: 120 });
+
+  await ledger.record("user-1", "Alice", expiredTrack, now - 121 * 60_000);
+  await ledger.record("user-1", "Alice", retainedTrack, now - 119 * 60_000);
+
+  assert.deepEqual(ledger.matchQueueRequests([retainedTrack, expiredTrack], now), [
+    { requestedByName: "Alice", requestedAt: now - 119 * 60_000 },
+    null,
+  ]);
 });
 
 test("keeps an in-memory record and emits a structured event when persistence fails", async (t) => {
@@ -247,7 +271,7 @@ test("keeps an in-memory record and emits a structured event when persistence fa
   const result = await ledger.record("private-user-id", "Alice", requestedTrack, now);
 
   assert.deepEqual(result, { persisted: false });
-  assert.equal(ledger.getUserSummary("private-user-id", now).used, 1);
+  assert.equal(ledger.getUserSummary("private-user-id", now).recentRequests.length, 1);
   assert.deepEqual(ledger.getStorageHealth(), {
     status: "degraded",
     lastSuccessfulAt: null,

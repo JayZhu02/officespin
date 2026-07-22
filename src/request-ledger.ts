@@ -7,10 +7,10 @@ import type { StorageHealthView } from "./control-api.js";
 import { UserVisibleError } from "./errors.js";
 import type { SpotifyTrack } from "./spotify-types.js";
 
-type RequestPolicy = Pick<
-  AppConfig["policy"],
-  "maxRequestsPerUser" | "requestWindowMinutes" | "duplicateWindowMinutes"
->;
+type RequestPolicy = Pick<AppConfig["policy"], "duplicateWindowMinutes">;
+
+const MINIMUM_QUEUE_ATTRIBUTION_MINUTES = 60;
+const MINIMUM_HISTORY_RETENTION_MINUTES = 24 * 60;
 
 interface RequestRecord {
   userId: string;
@@ -34,9 +34,6 @@ export interface RecentRequest {
 }
 
 export interface UserRequestSummary {
-  used: number;
-  remaining: number;
-  resetAt: number | null;
   recentRequests: RecentRequest[];
 }
 
@@ -123,22 +120,6 @@ export class RequestLedger {
     return { ...this.storageHealth };
   }
 
-  assertUserCanRequest(userId: string, now = Date.now()): void {
-    this.prune(now);
-    const windowMs = this.policy.requestWindowMinutes * 60_000;
-    const recent = this.requests
-      .filter((record) => record.userId === userId && record.requestedAt > now - windowMs)
-      .sort((a, b) => a.requestedAt - b.requestedAt);
-
-    if (recent.length < this.policy.maxRequestsPerUser) return;
-    const oldest = recent[0];
-    const waitMinutes = oldest ? Math.max(1, Math.ceil((oldest.requestedAt + windowMs - now) / 60_000)) : 1;
-    throw new UserVisibleError(
-      `你在最近 ${this.policy.requestWindowMinutes} 分钟已点了 ${this.policy.maxRequestsPerUser} 首，请约 ${waitMinutes} 分钟后再点，让大家都能听到想听的歌。`,
-      "USER_REQUEST_LIMIT",
-    );
-  }
-
   assertTrackNotDuplicate(track: SpotifyTrack, now = Date.now()): void {
     if (this.policy.duplicateWindowMinutes === 0) return;
     const cutoff = now - this.policy.duplicateWindowMinutes * 60_000;
@@ -158,30 +139,18 @@ export class RequestLedger {
 
   /**
    * Returns a point-in-time view without changing the v1 ledger on disk.
-   * resetAt is the next time one of the requests in the active quota window expires.
    */
   getUserSummary(userId: string, now = Date.now()): UserRequestSummary {
-    const windowMs = this.policy.requestWindowMinutes * 60_000;
     const retainedRequests = this.requests.filter(
       (record) => record.requestedAt > this.retentionCutoff(now),
     );
-    const activeRequests = retainedRequests
-      .filter((record) => record.userId === userId && record.requestedAt > now - windowMs)
-      .sort((left, right) => left.requestedAt - right.requestedAt);
     const recentRequests = retainedRequests
       .filter((record) => record.userId === userId)
       .sort((left, right) => right.requestedAt - left.requestedAt)
       .slice(0, 3)
       .map(toRecentRequest);
 
-    return {
-      used: activeRequests.length,
-      remaining: Math.max(this.policy.maxRequestsPerUser - activeRequests.length, 0),
-      resetAt: activeRequests[0]
-        ? activeRequests[0].requestedAt + windowMs
-        : null,
-      recentRequests,
-    };
+    return { recentRequests };
   }
 
   /**
@@ -248,7 +217,7 @@ export class RequestLedger {
     now: number,
   ): Array<RequestRecord | null> {
     const cutoff = now - Math.max(
-      this.policy.requestWindowMinutes,
+      MINIMUM_QUEUE_ATTRIBUTION_MINUTES,
       this.policy.duplicateWindowMinutes,
     ) * 60_000;
     const retained = this.requests.filter((record) => record.requestedAt > cutoff);
@@ -277,9 +246,8 @@ export class RequestLedger {
 
   private retentionCutoff(now: number): number {
     const longestWindowMinutes = Math.max(
-      this.policy.requestWindowMinutes,
       this.policy.duplicateWindowMinutes,
-      24 * 60,
+      MINIMUM_HISTORY_RETENTION_MINUTES,
     );
     return now - longestWindowMinutes * 60_000;
   }

@@ -32,7 +32,7 @@ export interface CommandContext {
 export interface JukeboxServiceOptions {
   /** Read lazily so the status command reflects the SDK-owned live state. */
   getDingTalkState?: () => DingTalkConnectionState | undefined;
-  /** Primarily useful for deterministic status, quota, and session tests. */
+  /** Primarily useful for deterministic status, history, and session tests. */
   now?: () => number;
 }
 
@@ -51,7 +51,6 @@ export type PlaybackControlPort = Pick<
 export type JukeboxSpotifyPort = SpotifyCatalogPort & PlaybackReadPort & PlaybackControlPort;
 export type RequestHistoryPort = Pick<
   RequestLedger,
-  | "assertUserCanRequest"
   | "assertTrackNotDuplicate"
   | "record"
   | "getUserSummary"
@@ -174,9 +173,6 @@ export class JukeboxService {
       }
       throw error;
     }
-    // A recent duplicate can still return its existing position even when the
-    // requester has no remaining quota. New enqueue work remains quota-gated.
-    this.ledger.assertUserCanRequest(context.userId);
     const device = await this.spotify.addToQueue(track);
     const recordResult = await this.ledger.record(context.userId, context.userName, track, this.now());
     const queueEstimate = await this.getQueueEstimate(track);
@@ -286,16 +282,7 @@ export class JukeboxService {
   private async mine(context: CommandContext): Promise<string> {
     const now = this.now();
     const summary = this.ledger.getUserSummary(context.userId, now);
-    const lines = [
-      "🎧 我的点歌",
-      `额度：已用 ${summary.used}/${this.config.policy.maxRequestsPerUser} 首，剩余 ${summary.remaining} 首。`,
-    ];
-
-    if (summary.resetAt !== null) {
-      lines.push(`下次恢复：${formatRelativeWait(summary.resetAt - now)}。`);
-    }
-
-    lines.push("", "最近点过：");
+    const lines = ["🎧 我的点歌", "", "最近点过："];
     if (summary.recentRequests.length === 0) {
       lines.push("（暂无记录）", "", "排队中：暂无可匹配的点歌。");
       return lines.join("\n");

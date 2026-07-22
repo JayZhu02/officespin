@@ -238,6 +238,102 @@ test("observes five SDK reconnect cycles without starting a second reconnect loo
   assert.equal(bot.connectionStatus, "stopped");
 });
 
+test("normalizes a connected/reconnecting SDK conflict and logs once per episode", async () => {
+  const client = new FakeStreamClient();
+  const logger = new CapturingLogger();
+  const bot = new DingTalkBot({
+    clientId: "test-client",
+    clientSecret: "test-secret",
+    client,
+    logger,
+    connectionStatePollMs: 60_000,
+    fetch: successfulFetch,
+    handler: () => "ok",
+  });
+
+  await bot.start();
+  client.connected = true;
+  client.reconnecting = true;
+
+  assert.equal(bot.connected, true);
+  assert.equal(bot.reconnecting, false);
+  assert.deepEqual(bot.connectionState, {
+    connected: true,
+    reconnecting: false,
+    queuedMessages: 0,
+    droppedMessages: 0,
+    status: "connected",
+  });
+  assert.equal(bot.connectionStatus, "connected");
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_STATE_CONFLICT"), 1);
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_INTERRUPTED"), 0);
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_RECONNECTING"), 0);
+
+  client.reconnecting = false;
+  assert.equal(bot.connectionStatus, "connected", "a normal snapshot clears the conflict episode");
+  client.reconnecting = true;
+  assert.equal(bot.connectionStatus, "connected");
+  assert.equal(
+    eventCount(logger, "DINGTALK_CONNECTION_STATE_CONFLICT"),
+    2,
+    "a later conflict is logged after the prior conflict resolves",
+  );
+
+  const conflictLogs = logger.records.filter(
+    (record) => record.metadata?.eventCode === "DINGTALK_CONNECTION_STATE_CONFLICT",
+  );
+  assert.ok(conflictLogs.every((record) => record.level === "warn"));
+  assert.ok(conflictLogs.every((record) => record.metadata?.connected === true));
+  assert.ok(conflictLogs.every((record) => record.metadata?.reconnecting === true));
+  assert.ok(conflictLogs.every((record) => record.metadata?.effectiveReconnecting === false));
+
+  await bot.stop();
+});
+
+test("recovers from a real reconnect when the SDK briefly reports both flags", async () => {
+  const client = new FakeStreamClient();
+  const logger = new CapturingLogger();
+  const bot = new DingTalkBot({
+    clientId: "test-client",
+    clientSecret: "test-secret",
+    client,
+    logger,
+    connectionStatePollMs: 60_000,
+    fetch: successfulFetch,
+    handler: () => "ok",
+  });
+
+  await bot.start();
+  client.connected = false;
+  client.reconnecting = true;
+  assert.deepEqual(bot.connectionState, {
+    connected: false,
+    reconnecting: true,
+    queuedMessages: 0,
+    droppedMessages: 0,
+    status: "reconnecting",
+  });
+
+  client.connected = true;
+  assert.deepEqual(bot.connectionState, {
+    connected: true,
+    reconnecting: false,
+    queuedMessages: 0,
+    droppedMessages: 0,
+    status: "connected",
+  });
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_INTERRUPTED"), 1);
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_RECONNECTING"), 1);
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_RECOVERED"), 1);
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_STATE_CONFLICT"), 1);
+
+  assert.equal(bot.connectionStatus, "connected");
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_RECOVERED"), 1);
+  assert.equal(eventCount(logger, "DINGTALK_CONNECTION_STATE_CONFLICT"), 1);
+
+  await bot.stop();
+});
+
 test("caps overload work, ACKs every callback, and rate-limits safe busy replies per group", async (context) => {
   const raw = {
     groupA: "private-overload-group-a",

@@ -23,8 +23,6 @@ export interface AppConfig {
   };
   policy: {
     allowExplicit: boolean;
-    maxRequestsPerUser: number;
-    requestWindowMinutes: number;
     duplicateWindowMinutes: number;
     searchResultMinutes: number;
   };
@@ -146,8 +144,6 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     },
     policy: {
       allowExplicit: boolean("ALLOW_EXPLICIT", false),
-      maxRequestsPerUser: integer("MAX_REQUESTS_PER_USER", 3, 1, 100),
-      requestWindowMinutes: integer("REQUEST_WINDOW_MINUTES", 60, 1, 24 * 60),
       duplicateWindowMinutes: integer("DUPLICATE_WINDOW_MINUTES", 180, 0, 7 * 24 * 60),
       searchResultMinutes: integer("SEARCH_RESULT_MINUTES", 10, 1, 60),
     },
