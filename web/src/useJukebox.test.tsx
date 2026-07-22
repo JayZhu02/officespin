@@ -1,6 +1,8 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { jukeboxApi } from "./api";
+import { SnapshotDecodeError } from "./snapshot-codec";
+import { RECOVERED_HOLD_MS } from "./sync-presentation";
 import {
   activeDevice,
   jukeboxSnapshot,
@@ -188,6 +190,90 @@ describe("useJukebox controls", () => {
     expect(result.current.selectedDeviceId).toBeNull();
     expect(result.current.devices).toEqual([]);
   });
+
+  it("uses per-resource timestamps to disable only affected controls", async () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-07-21T06:00:00.000Z");
+    vi.setSystemTime(now);
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      sync: jukeboxSyncState({
+        status: "stale",
+        lastSuccessfulAt: now.toISOString(),
+        resourceLastSuccessfulAt: {
+          playback: new Date(now.getTime() - CONTROL_STALE_MS - 1).toISOString(),
+          queue: now.toISOString(),
+          devices: now.toISOString(),
+        },
+        staleResources: ["playback"],
+      }),
+    }));
+
+    const { result } = renderHook(() => useJukebox());
+    await flushPromises();
+
+    expect(result.current.playbackControlsDisabled).toBe(true);
+    expect(result.current.deviceControlsDisabled).toBe(false);
+    expect(result.current.queueStale).toBe(false);
+  });
+
+  it("does not disable playback when only devices and queue are expired", async () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-07-21T06:00:00.000Z");
+    vi.setSystemTime(now);
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      sync: jukeboxSyncState({
+        status: "stale",
+        lastSuccessfulAt: now.toISOString(),
+        resourceLastSuccessfulAt: {
+          playback: now.toISOString(),
+          queue: new Date(now.getTime() - 60_001).toISOString(),
+          devices: new Date(now.getTime() - 60_001).toISOString(),
+        },
+        staleResources: ["queue", "devices"],
+      }),
+    }));
+
+    const { result } = renderHook(() => useJukebox());
+    await flushPromises();
+
+    expect(result.current.playbackControlsDisabled).toBe(false);
+    expect(result.current.deviceControlsDisabled).toBe(true);
+    expect(result.current.queueStale).toBe(true);
+  });
+
+  it("keeps the player data through a rejected future snapshot and exposes recovery states", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-07-21T06:00:00.000Z"));
+    const { result } = renderHook(() => useJukebox());
+    await flushPromises();
+    const rememberedTrack = result.current.playback?.item?.name;
+
+    api.getSnapshot.mockRejectedValueOnce(
+      new SnapshotDecodeError("UNSUPPORTED_SNAPSHOT_VERSION"),
+    );
+    await act(async () => {
+      await result.current.refreshAll();
+    });
+    expect(result.current.playback?.item?.name).toBe(rememberedTrack);
+    expect(result.current.syncUiStatus).toBe("waiting");
+
+    const recovery = deferred<ReturnType<typeof jukeboxSnapshot>>();
+    api.getSnapshot.mockReturnValueOnce(recovery.promise);
+    let refreshPromise!: Promise<void>;
+    act(() => {
+      refreshPromise = result.current.refreshAll();
+    });
+    expect(result.current.syncUiStatus).toBe("probing");
+
+    await act(async () => {
+      recovery.resolve(jukeboxSnapshot());
+      await refreshPromise;
+    });
+    expect(result.current.syncUiStatus).toBe("recovered");
+
+    await act(async () => vi.advanceTimersByTimeAsync(RECOVERED_HOLD_MS));
+    expect(result.current.syncUiStatus).toBe("fresh");
+  });
 });
 
 describe("useJukebox adaptive snapshot polling", () => {
@@ -277,6 +363,33 @@ describe("useJukebox adaptive snapshot polling", () => {
     expect(api.getSnapshot).toHaveBeenCalledTimes(2);
 
     await act(async () => vi.advanceTimersByTimeAsync(4_999));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it("ignores an expired retry time when a future local check is available", async () => {
+    const { result } = renderHook(() => useJukebox());
+    await flushPromises();
+
+    const snapshotAt = startTime.getTime() + PLAYING_POLL_MS;
+    const localCheckAt = snapshotAt + 7_000;
+    api.getSnapshot.mockResolvedValueOnce(jukeboxSnapshot({
+      sync: jukeboxSyncState({
+        status: "offline",
+        lastSuccessfulAt: startTime.toISOString(),
+        nextCheckAt: new Date(localCheckAt).toISOString(),
+        nextRetryAt: new Date(snapshotAt - 1_000).toISOString(),
+        consecutiveFailures: 3,
+        staleResources: ["playback", "queue", "devices"],
+      }),
+    }));
+
+    await act(async () => vi.advanceTimersByTimeAsync(PLAYING_POLL_MS));
+    expect(api.getSnapshot).toHaveBeenCalledTimes(2);
+    expect(result.current.secondsUntilRetry).toBe(7);
+
+    await act(async () => vi.advanceTimersByTimeAsync(6_999));
     expect(api.getSnapshot).toHaveBeenCalledTimes(2);
     await act(async () => vi.advanceTimersByTimeAsync(1));
     expect(api.getSnapshot).toHaveBeenCalledTimes(3);

@@ -7,8 +7,8 @@ export interface AppConfig {
     clientId: string;
     clientSecret: string;
     adminUserIds: ReadonlySet<string>;
-    maxQueuedMessages?: number;
-    busyReplyCooldownMs?: number;
+    maxQueuedMessages: number;
+    busyReplyCooldownMs: number;
   };
   spotify: {
     clientId: string;

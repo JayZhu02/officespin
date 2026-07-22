@@ -1,3 +1,5 @@
+import { isSpotifyTrackReference } from "./spotify-track-reference.js";
+
 export type BotCommand =
   | { kind: "request"; query: string }
   | { kind: "search"; query: string }
@@ -5,6 +7,8 @@ export type BotCommand =
   | { kind: "current" }
   | { kind: "queue" }
   | { kind: "mine" }
+  | { kind: "status" }
+  | { kind: "cancelSelection" }
   | { kind: "devices" }
   | { kind: "skip" }
   | { kind: "pause" }
@@ -35,6 +39,8 @@ export function parseCommand(raw: string): BotCommand {
   if (/^(?:当前|正在播放|现在放的|now)$/i.test(text)) return { kind: "current" };
   if (/^(?:队列|歌单|下一首是什么|queue)$/i.test(text)) return { kind: "queue" };
   if (/^(?:我的点歌|我的|额度)$/i.test(text)) return { kind: "mine" };
+  if (/^(?:状态|status)$/i.test(text)) return { kind: "status" };
+  if (/^(?:取消选择|取消)$/i.test(text)) return { kind: "cancelSelection" };
   if (/^(?:设备|播放器|devices?)$/i.test(text)) return { kind: "devices" };
   if (/^(?:切歌|下一首|跳过|skip)$/i.test(text)) return { kind: "skip" };
   if (/^(?:暂停|pause)$/i.test(text)) return { kind: "pause" };
@@ -56,7 +62,8 @@ export function helpText(isAdmin: boolean): string {
     "• 搜索+歌名/歌手/专辑，然后回复序号",
     "• 点歌 歌名 歌手",
     "• 点歌 Spotify曲目链接",
-    "• 当前 / 队列 / 我的点歌 / 设备 / 帮助",
+    "• 当前 / 队列 / 我的点歌 / 状态 / 设备 / 帮助",
+    "• 取消选择",
   ];
   lines.push("• 切歌");
   if (isAdmin) lines.push("• 管理员：暂停 / 继续 / 音量 35");
@@ -67,18 +74,4 @@ export function helpText(isAdmin: boolean): string {
 function stripLeadingMention(value: string): string {
   // 某些钉钉客户端会把 “@机器人名” 留在 text.content 中。
   return value.replace(/^@[^\s]+\s*/, "");
-}
-
-function isSpotifyTrackReference(value: string): boolean {
-  if (/^spotify:track:[A-Za-z0-9]{10,32}$/i.test(value)) return true;
-  try {
-    const url = new URL(value);
-    if (url.protocol !== "https:" || url.hostname !== "open.spotify.com") return false;
-    const parts = url.pathname.split("/").filter(Boolean);
-    const trackIndex = parts.findIndex((part) => part === "track");
-    const id = trackIndex >= 0 ? parts[trackIndex + 1] : undefined;
-    return Boolean(id && /^[A-Za-z0-9]{10,32}$/.test(id));
-  } catch {
-    return false;
-  }
 }

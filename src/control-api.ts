@@ -49,6 +49,8 @@ export interface QueueItemView extends PlayerItemView {
 
 export interface QueueView {
   currentlyPlaying: PlayerItemView | null;
+  /** Full Spotify queue length before the browser projection is capped. */
+  totalItems: number;
   items: QueueItemView[];
   estimatedAt: string | null;
   totalEstimatedWaitMs: number | null;

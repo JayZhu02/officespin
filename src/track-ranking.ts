@@ -68,20 +68,6 @@ export function shouldAutoSelectTrack(
   return sameTitleInTopFive.length === 1;
 }
 
-export function isSpotifyTrackReference(value: string): boolean {
-  const input = value.trim();
-  if (/^spotify:track:[A-Za-z0-9]{10,32}$/i.test(input)) return true;
-  try {
-    const url = new URL(input);
-    if (url.protocol !== "https:" || url.hostname !== "open.spotify.com") return false;
-    const parts = url.pathname.split("/").filter(Boolean);
-    const trackIndex = parts.findIndex((part) => part === "track");
-    const id = trackIndex >= 0 ? parts[trackIndex + 1] : undefined;
-    return Boolean(id && /^[A-Za-z0-9]{10,32}$/.test(id));
-  } catch {
-    return false;
-  }
-}
 
 function scoreTrack(normalizedQuery: string, track: SpotifyTrack): number {
   const title = normalizeTrackText(track.name);

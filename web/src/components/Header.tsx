@@ -3,11 +3,13 @@ import {
   ChevronDown,
   CircleAlert,
   LoaderCircle,
+  MessageCircleMore,
   Monitor,
   Music2,
   RefreshCw,
 } from "lucide-react";
-import type { DeviceView } from "../types";
+import { syncUiLabel, type SyncUiStatus } from "../sync-presentation";
+import type { BotConnectionView, DeviceView } from "../types";
 
 interface HeaderProps {
   authorized: boolean | null;
@@ -15,8 +17,9 @@ interface HeaderProps {
   selectedDeviceId: string | null;
   busyDeviceId: string | null;
   devicesLoading: boolean;
-  syncError: string | null;
-  controlsDisabled: boolean;
+  syncStatus: SyncUiStatus;
+  bot: BotConnectionView | null;
+  deviceControlsDisabled: boolean;
   onSelectDevice: (deviceId: string) => void;
 }
 
@@ -39,8 +42,9 @@ export function Header({
   selectedDeviceId,
   busyDeviceId,
   devicesLoading,
-  syncError,
-  controlsDisabled,
+  syncStatus,
+  bot,
+  deviceControlsDisabled,
   onSelectDevice,
 }: HeaderProps) {
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId);
@@ -49,8 +53,22 @@ export function Header({
   const statusText = authorized === null
     ? "正在连接"
     : authorized
-      ? syncError ? "同步暂时中断" : "Spotify 已连接"
+      ? syncUiLabel(syncStatus)
       : "等待 Spotify 授权";
+  const spotifyHealthy = authorized === true && (syncStatus === "fresh" || syncStatus === "recovered");
+  const botHealthy = bot?.connected === true && !bot.reconnecting;
+  const botStatusText = bot === null
+    ? "钉钉未启动"
+    : bot.reconnecting
+      ? "钉钉重连中"
+      : bot.connected
+        ? "钉钉已连接"
+        : "钉钉未连接";
+  const botDetails = [
+    botStatusText,
+    bot && bot.queuedMessages > 0 ? `积压 ${bot.queuedMessages}` : null,
+    bot && bot.droppedMessages > 0 ? `丢弃 ${bot.droppedMessages}` : null,
+  ].filter(Boolean).join(" · ");
   const deviceHint = devicesLoading
     ? "正在查找设备"
     : selectedDeviceOffline
@@ -75,18 +93,28 @@ export function Header({
           </span>
         </a>
 
-        <div
-          className={`connection-state ${authorized ? "is-online" : ""} ${syncError ? "has-error" : ""}`}
-          title={syncError ?? undefined}
-          role="status"
-          aria-live="polite"
-        >
-          {authorized && !syncError
+        <div className="header-statuses">
+          <div
+            className={`connection-state ${spotifyHealthy ? "is-online" : ""} ${authorized && !spotifyHealthy ? "has-error" : ""}`}
+            title={statusText}
+          >
+          {spotifyHealthy
             ? <CheckCircle2 size={17} aria-hidden="true" />
-            : syncError
+            : authorized
               ? <CircleAlert size={17} aria-hidden="true" />
               : <span className="connection-dot" aria-hidden="true" />}
-          {statusText}
+            {statusText}
+          </div>
+          <div
+            className={`bot-connection-state ${botHealthy ? "is-online" : "has-warning"}`}
+            title={botDetails}
+            aria-label={botDetails}
+          >
+            <MessageCircleMore size={16} strokeWidth={1.8} aria-hidden="true" />
+            <span>{botStatusText}</span>
+            {bot && bot.queuedMessages > 0 ? <strong>积压 {bot.queuedMessages}</strong> : null}
+            {bot && bot.droppedMessages > 0 ? <strong>丢弃 {bot.droppedMessages}</strong> : null}
+          </div>
         </div>
       </div>
 
@@ -108,7 +136,7 @@ export function Header({
               value={selectedDeviceId ?? ""}
               disabled={
                 !authorized
-                || controlsDisabled
+                || deviceControlsDisabled
                 || devicesLoading
                 || !hasSelectableDevice
                 || Boolean(busyDeviceId)

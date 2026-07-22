@@ -53,6 +53,7 @@ class FakeSpotify {
   failPlayback = false;
   failQueue = false;
   failDevices = false;
+  failSync = false;
   queue: SpotifyQueue = { currently_playing: null, queue: [] };
   syncState: SyncState = {
     status: "fresh",
@@ -103,6 +104,7 @@ class FakeSpotify {
   }
 
   getSyncState() {
+    if (this.failSync) throw new Error("sync unavailable");
     return this.syncState;
   }
 
@@ -139,6 +141,7 @@ async function withServer(
     connected: boolean;
     reconnecting: boolean;
     queuedMessages: number;
+    droppedMessages: number;
     status: "stopped" | "connecting" | "connected" | "reconnecting" | "disconnected";
   },
   requestLedger?: AuthServerOptions["requestLedger"],
@@ -239,7 +242,7 @@ test("returns partial snapshot data when one Spotify resource fails", async () =
     assert.equal(response.status, 200);
     const body = await response.json() as {
       playback: { isPlaying: boolean } | null;
-      queue: { items: unknown[]; estimatedAt: string | null; totalEstimatedWaitMs: number | null };
+      queue: { totalItems: number; items: unknown[]; estimatedAt: string | null; totalEstimatedWaitMs: number | null };
       devices: unknown[];
       sync: { status: string; staleResources: string[] };
     };
@@ -248,6 +251,7 @@ test("returns partial snapshot data when one Spotify resource fails", async () =
     assert.equal(body.devices.length, 2);
     assert.deepEqual(body.queue, {
       currentlyPlaying: null,
+      totalItems: 0,
       items: [],
       estimatedAt: null,
       totalEstimatedWaitMs: null,
@@ -361,6 +365,22 @@ test("keeps health HTTP 200 while reporting component detail", async () => {
   });
 });
 
+test("keeps health HTTP 200 when the sync-state provider throws", async () => {
+  await withServer(async (baseUrl, spotify) => {
+    spotify.failSync = true;
+    const response = await fetch(`${baseUrl}/health`);
+    assert.equal(response.status, 200);
+    const body = await response.json() as {
+      status: string;
+      spotify: { status: string; consecutiveFailures: number; staleResources: string[] };
+    };
+    assert.equal(body.status, "degraded");
+    assert.equal(body.spotify.status, "offline");
+    assert.equal(body.spotify.consecutiveFailures, 1);
+    assert.deepEqual(body.spotify.staleResources, ["playback", "queue", "devices"]);
+  });
+});
+
 test("keeps liveness HTTP 200 while reporting degraded ledger storage", async () => {
   await withServer(async (baseUrl) => {
     const response = await fetch(`${baseUrl}/health`);
@@ -414,6 +434,7 @@ test("reports degraded health without changing liveness status when DingTalk is 
     connected: false,
     reconnecting: true,
     queuedMessages: 4,
+    droppedMessages: 0,
     status: "reconnecting",
   }));
 });
@@ -466,6 +487,8 @@ function config(): AppConfig {
       clientId: "test",
       clientSecret: "test",
       adminUserIds: new Set<string>(),
+      maxQueuedMessages: 100,
+      busyReplyCooldownMs: 60_000,
     },
     spotify: {
       clientId: "test",

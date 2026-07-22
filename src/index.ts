@@ -49,10 +49,15 @@ async function main(): Promise<void> {
   });
   await Promise.all([spotify.initialize(), ledger.initialize()]);
 
-  const jukebox = new JukeboxService(spotify, ledger, config);
-  const bot = new DingTalkBot({
+  let bot: DingTalkBot | undefined;
+  const jukebox = new JukeboxService(spotify, ledger, config, {
+    getDingTalkState: () => bot?.connectionState,
+  });
+  bot = new DingTalkBot({
     clientId: config.dingtalk.clientId,
     clientSecret: config.dingtalk.clientSecret,
+    maxQueuedMessages: config.dingtalk.maxQueuedMessages,
+    busyReplyCooldownMs: config.dingtalk.busyReplyCooldownMs,
     logger: dingTalkLogger(dingTalkStructuredLogger),
     handler: async (rawText, context) => {
       try {

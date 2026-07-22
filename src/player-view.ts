@@ -11,6 +11,7 @@ import type {
   PlayerItemView,
   QueueView,
 } from "./control-api.js";
+import { projectQueueItems } from "./queue-projection.js";
 
 export interface QueueItemAttribution {
   requestedByName: string;
@@ -83,30 +84,31 @@ export function toPlaybackView(
 }
 
 export function toQueueView(queue?: SpotifyQueue | null, options: QueueViewOptions = {}): QueueView {
-  let estimatedWaitMs = nullableNonNegativeInteger(options.currentRemainingMs);
-  let totalEstimatedWaitMs = estimatedWaitMs;
-  const items = (queue?.queue ?? []).slice(0, 30).map((item, index) => {
-    const view = toPlayerItemView(item);
-    const attribution = options.attributions?.[index] ?? null;
-    const itemWaitMs = estimatedWaitMs;
-    if (estimatedWaitMs !== null) estimatedWaitMs += view.durationMs;
-    if (totalEstimatedWaitMs !== null) totalEstimatedWaitMs += view.durationMs;
+  const fullQueue = queue?.queue ?? [];
+  const projection = projectQueueItems(
+    fullQueue,
+    nullableNonNegativeInteger(options.currentRemainingMs),
+  );
+  const items = projection.items.slice(0, 30).map((entry) => {
+    const view = toPlayerItemView(entry.item);
+    const attribution = options.attributions?.[entry.index] ?? null;
     return {
       ...view,
-      position: index + 1,
+      position: entry.position,
       requestedByName: attribution?.requestedByName.trim() || null,
       requestedAt: toIsoTimestamp(attribution?.requestedAt),
-      estimatedWaitMs: itemWaitMs,
+      estimatedWaitMs: entry.estimatedWaitMs,
     };
   });
 
   return {
     currentlyPlaying: queue?.currently_playing ? toPlayerItemView(queue.currently_playing) : null,
+    totalItems: fullQueue.length,
     items,
-    estimatedAt: items.length > 0 && totalEstimatedWaitMs !== null
+    estimatedAt: items.length > 0 && projection.totalEstimatedWaitMs !== null
       ? nullableIsoTimestamp(options.estimatedAt)
       : null,
-    totalEstimatedWaitMs: items.length > 0 ? totalEstimatedWaitMs : null,
+    totalEstimatedWaitMs: projection.totalEstimatedWaitMs,
   };
 }
 

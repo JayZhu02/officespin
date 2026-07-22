@@ -90,6 +90,7 @@ export function jukeboxSnapshot(
     queue: {
       currentlyPlaying: playback.item,
       items: [nextTrack],
+      totalItems: 1,
       estimatedAt: generatedAt,
       totalEstimatedWaitMs: 301_000,
     },

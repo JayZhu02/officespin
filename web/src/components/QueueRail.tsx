@@ -1,23 +1,57 @@
 import { ListMusic, LoaderCircle, RefreshCw } from "lucide-react";
 import { formatDuration, itemAlbum, itemArtist } from "../format";
+import { remainingEstimateMs } from "../sync-presentation";
 import type { QueueItemView } from "../types";
 
 interface QueueRailProps {
   authorized: boolean;
   items: QueueItemView[];
+  totalItems?: number;
+  estimatedAt?: string | null;
+  totalEstimatedWaitMs?: number | null;
+  now?: number;
+  isPlaying?: boolean;
+  stale?: boolean;
   loading: boolean;
   refreshing: boolean;
   onRefresh: () => void;
 }
 
-export function QueueRail({ authorized, items, loading, refreshing, onRefresh }: QueueRailProps) {
+export function QueueRail({
+  authorized,
+  items,
+  totalItems,
+  estimatedAt = null,
+  totalEstimatedWaitMs = null,
+  now = Date.now(),
+  isPlaying = false,
+  stale = false,
+  loading,
+  refreshing,
+  onRefresh,
+}: QueueRailProps) {
+  const displayedTotalItems = Math.max(items.length, totalItems ?? items.length);
+  const remainingTotalMs = remainingEstimateMs(
+    totalEstimatedWaitMs,
+    estimatedAt,
+    now,
+    isPlaying,
+  );
+  const totalEtaMinutes = remainingTotalMs === null ? null : Math.ceil(remainingTotalMs / 60_000);
+
   return (
     <aside className="queue-rail" aria-labelledby="queue-heading" aria-busy={loading || refreshing}>
       <div className="queue-header">
-        <h2 id="queue-heading">接下来</h2>
+        <div className="queue-heading-copy">
+          <h2 id="queue-heading">接下来</h2>
+          <p>
+            共 {displayedTotalItems} 首
+            {totalEtaMinutes === null ? null : <> · 约 {totalEtaMinutes} 分钟</>}
+          </p>
+        </div>
         <div className="queue-header-tools">
-          <span className="queue-count" aria-label={`队列中有 ${items.length} 首歌`}>
-            {items.length.toString().padStart(2, "0")}
+          <span className="queue-count" aria-label={`队列中共有 ${displayedTotalItems} 首歌`}>
+            {displayedTotalItems.toString().padStart(2, "0")}
           </span>
           <button
             type="button"
@@ -33,6 +67,8 @@ export function QueueRail({ authorized, items, loading, refreshing, onRefresh }:
         </div>
       </div>
 
+      {stale ? <p className="queue-stale-notice">队列数据可能已过期，正在等待同步。</p> : null}
+
       {loading ? (
         <div className="queue-list" aria-label="正在加载播放队列" role="status">
           {[0, 1, 2, 3].map((index) => (
@@ -46,11 +82,19 @@ export function QueueRail({ authorized, items, loading, refreshing, onRefresh }:
         <ol className="queue-list">
           {items.map((item, index) => {
             const secondary = [itemArtist(item), itemAlbum(item)].filter(Boolean).join(" · ");
+            const remainingWaitMs = remainingEstimateMs(
+              item.estimatedWaitMs,
+              estimatedAt,
+              now,
+              isPlaying,
+            );
             const requestDetails = [
               item.requestedByName ? `由 ${item.requestedByName} 点` : null,
-              item.estimatedWaitMs === null
+              remainingWaitMs === null
                 ? null
-                : `约 ${Math.max(1, Math.ceil(item.estimatedWaitMs / 60_000))} 分钟后`,
+                : remainingWaitMs === 0
+                  ? "即将播放"
+                  : `约 ${Math.ceil(remainingWaitMs / 60_000)} 分钟后`,
             ].filter(Boolean).join(" · ");
             return (
               <li className="queue-item" key={`${item.uri}-${item.position}`}>

@@ -13,6 +13,8 @@ const config: AppConfig = {
     clientId: "test",
     clientSecret: "test",
     adminUserIds: new Set<string>(),
+    maxQueuedMessages: 100,
+    busyReplyCooldownMs: 60_000,
   },
   spotify: {
     clientId: "test",
@@ -99,6 +101,116 @@ test("allows a regular user to skip the current track", async () => {
   assert.match(reply, /下一首/);
 });
 
+test("reports Spotify sync and DingTalk backlog without identifiers", async () => {
+  const now = Date.UTC(2026, 6, 22, 3, 0, 0);
+  const spotify = {
+    getSyncState() {
+      return {
+        status: "offline",
+        lastSuccessfulAt: new Date(now - 90_000).toISOString(),
+        resourceLastSuccessfulAt: {
+          playback: new Date(now - 90_000).toISOString(),
+          queue: null,
+          devices: null,
+        },
+        nextCheckAt: new Date(now + 5_000).toISOString(),
+        nextRetryAt: new Date(now + 30_000).toISOString(),
+        consecutiveFailures: 3,
+        staleResources: ["playback", "queue", "devices"],
+      };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, {} as RequestLedger, config, {
+    now: () => now,
+    getDingTalkState: () => ({
+      connected: false,
+      reconnecting: true,
+      queuedMessages: 7,
+      droppedMessages: 2,
+      status: "reconnecting",
+    }),
+  });
+
+  const reply = await service.execute(
+    { kind: "status" },
+    { userId: "raw-user-id", userName: "Alice", conversationId: "raw-group-id" },
+  );
+
+  assert.match(reply, /Spotify 暂不可达/);
+  assert.match(reply, /最后同步：2 分钟前/);
+  assert.match(reply, /下次 API 重试：30 秒后/);
+  assert.match(reply, /钉钉：重连中 · 积压 7 · 已丢弃 2/);
+  assert.doesNotMatch(reply, /raw-user-id|raw-group-id/);
+});
+
+test("cancels only the requesting user's pending search selection", async () => {
+  const candidate = searchTrack("candidate", "Candidate", "Artist", "Album");
+  const spotify = {
+    async searchTracks() {
+      return [candidate];
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const context = { userId: "user-1", userName: "Alice", conversationId: "group-1" };
+
+  await service.execute({ kind: "search", query: "Candidate" }, context);
+  assert.match(await service.execute({ kind: "cancelSelection" }, context), /已取消/);
+  await assert.rejects(
+    service.execute({ kind: "select", index: 1 }, context),
+    (error: unknown) =>
+      error instanceof UserVisibleError && error.code === "SEARCH_SESSION_NOT_FOUND",
+  );
+  assert.match(await service.execute({ kind: "cancelSelection" }, context), /没有待选择/);
+});
+
+test("invalidates old candidates as soon as a new explicit search starts", async () => {
+  const candidate = searchTrack("candidate", "Candidate", "Artist", "Album");
+  let fail = false;
+  const spotify = {
+    async searchTracks() {
+      if (fail) throw new UserVisibleError("search failed", "SPOTIFY_NETWORK");
+      return [candidate];
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const context = { userId: "user-1", userName: "Alice", conversationId: "group-1" };
+
+  await service.execute({ kind: "search", query: "first" }, context);
+  fail = true;
+  await assert.rejects(service.execute({ kind: "search", query: "second" }, context));
+  await assert.rejects(
+    service.execute({ kind: "select", index: 1 }, context),
+    (error: unknown) =>
+      error instanceof UserVisibleError && error.code === "SEARCH_SESSION_NOT_FOUND",
+  );
+});
+
+test("uses the shared queue projection for requester and ETA details", async () => {
+  const current = searchTrack("current", "Current", "Artist", "Album");
+  current.duration_ms = 60_000;
+  const upcoming = searchTrack("upcoming", "Upcoming", "Artist", "Album");
+  const spotify = {
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 30_000, item: current };
+    },
+    async getQueue() {
+      return { currently_playing: current, queue: [upcoming] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    matchQueueRequests() {
+      return [{ requestedByName: "Alice", requestedAt: 1_000 }];
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+
+  const reply = await service.execute(
+    { kind: "queue" },
+    { userId: "user-1", userName: "Alice" },
+  );
+  assert.match(reply, /1\. Upcoming — Artist · 由 Alice 点 · 不到 1 分钟后/);
+});
+
 test("reports the queue position and estimated wait after adding a track", async () => {
   const current = searchTrack("current", "Current", "Artist", "Album");
   current.duration_ms = 300_000;
@@ -130,7 +242,7 @@ test("reports the queue position and estimated wait after adding a track", async
   assert.match(reply, /预计第 2 首轮到，约 5 分钟后播放/);
 });
 
-test("uses the last matching queue item when the requested track is repeated", async () => {
+test("does not report a queue position when the requested URI is repeated", async () => {
   const current = searchTrack("current", "Current", "Artist", "Album");
   const requested = searchTrack("requested", "Requested", "Artist", "Album");
   const ahead = searchTrack("ahead", "Ahead", "Artist", "Album");
@@ -160,10 +272,92 @@ test("uses the last matching queue item when the requested track is repeated", a
     { userId: "user-1", userName: "Alice" },
   );
 
-  assert.match(reply, /预计第 3 首轮到，约 5 分钟后播放/);
+  assert.match(reply, /排队信息暂不可用/);
+  assert.doesNotMatch(reply, /预计第 \d+ 首/);
 });
 
-test("estimates from queued tracks when playback state is unavailable", async () => {
+test("returns the existing unique queue position for a recent duplicate without enqueueing", async () => {
+  const requested = searchTrack("requested", "Requested", "Artist", "Album");
+  let enqueueCalls = 0;
+  const spotify = {
+    async searchTracks() {
+      return [requested];
+    },
+    async addToQueue() {
+      enqueueCalls += 1;
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [requested] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    assertUserCanRequest() {
+      throw new UserVisibleError("额度已用完", "USER_REQUEST_LIMIT");
+    },
+    assertTrackNotDuplicate() {
+      throw new UserVisibleError("最近已经点过了", "DUPLICATE_TRACK");
+    },
+    matchQueueRequests() {
+      return [{ requestedByName: "Bob", requestedAt: 1_000 }];
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config, { now: () => 2_000 });
+
+  const reply = await service.execute(
+    { kind: "request", query: "Requested" },
+    { userId: "user-1", userName: "Alice" },
+  );
+
+  assert.equal(enqueueCalls, 0);
+  assert.match(reply, /已经在队列中，由 Bob 点播/);
+  assert.match(reply, /当前第 1 首/);
+  assert.match(reply, /等待时间暂不可用/);
+});
+
+test("keeps the conservative duplicate warning when queue attribution is ambiguous", async () => {
+  const requested = searchTrack("requested", "Requested", "Artist", "Album");
+  let enqueueCalls = 0;
+  const spotify = {
+    async searchTracks() {
+      return [requested];
+    },
+    async addToQueue() {
+      enqueueCalls += 1;
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [requested, { ...requested }] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    assertUserCanRequest() {},
+    assertTrackNotDuplicate() {
+      throw new UserVisibleError("最近已经点过了", "DUPLICATE_TRACK");
+    },
+    matchQueueRequests() {
+      return [null, null];
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+
+  await assert.rejects(
+    service.execute(
+      { kind: "request", query: "Requested" },
+      { userId: "user-1", userName: "Alice" },
+    ),
+    (error: unknown) => error instanceof UserVisibleError && error.code === "DUPLICATE_TRACK",
+  );
+  assert.equal(enqueueCalls, 0);
+});
+
+test("keeps the queue position but reports an unknown wait when playback is unavailable", async () => {
   const ahead = searchTrack("ahead", "Ahead", "Artist", "Album");
   ahead.duration_ms = 60_000;
   const requested = searchTrack("requested", "Requested", "Artist", "Album");
@@ -189,7 +383,8 @@ test("estimates from queued tracks when playback state is unavailable", async ()
     { userId: "user-1", userName: "Alice" },
   );
 
-  assert.match(reply, /预计第 2 首轮到，约 1 分钟后播放/);
+  assert.match(reply, /预计第 2 首轮到，等待时间暂不可用/);
+  assert.doesNotMatch(reply, /不到 1 分钟|约 1 分钟/);
 });
 
 test("falls back when the queue is empty after adding a track", async () => {

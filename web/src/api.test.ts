@@ -16,6 +16,15 @@ describe("jukeboxApi", () => {
     }));
   });
 
+  it("rejects malformed JSON without exposing the response body", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("not-json")));
+
+    const error = await jukeboxApi.getSnapshot().catch((reason: unknown) => reason);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ code: "INVALID_RESPONSE" });
+    expect(String(error)).not.toContain("not-json");
+  });
+
   it("consumes the stable player DTO without translating field names", async () => {
     const response = {
       authorized: true,

@@ -229,12 +229,252 @@ test("observes five SDK reconnect cycles without starting a second reconnect loo
     connected: true,
     reconnecting: false,
     queuedMessages: 0,
+    droppedMessages: 0,
     status: "connected",
   });
 
   await bot.stop();
   assert.equal(client.disconnectCalls, 1);
   assert.equal(bot.connectionStatus, "stopped");
+});
+
+test("caps overload work, ACKs every callback, and rate-limits safe busy replies per group", async (context) => {
+  const raw = {
+    groupA: "private-overload-group-a",
+    groupB: "private-overload-group-b",
+    senderA: "private-overload-sender-a",
+    senderB: "private-overload-sender-b",
+    webhookA: "private-overload-webhook-a",
+    webhookB: "private-overload-webhook-b",
+  };
+  const client = new FakeStreamClient();
+  const logger = new CapturingLogger();
+  const calls: Array<{ url: string; body: string }> = [];
+  const handled: string[] = [];
+  let now = 1_000;
+  let activeHandlers = 0;
+  let maxActiveHandlers = 0;
+  let maxObservedQueue = 0;
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const fetchImpl: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), body: String(init?.body) });
+    return new Response('{"errcode":0}', { status: 200 });
+  };
+  const bot = new DingTalkBot({
+    clientId: "overload-client",
+    clientSecret: "overload-secret",
+    client,
+    logger,
+    connectionStatePollMs: 60_000,
+    maxQueuedMessages: 1,
+    busyReplyCooldownMs: 60_000,
+    now: () => now,
+    fetch: fetchImpl,
+    async handler(text) {
+      handled.push(text);
+      activeHandlers += 1;
+      maxActiveHandlers = Math.max(maxActiveHandlers, activeHandlers);
+      try {
+        if (text === "hold") await firstGate;
+        return `reply:${text}`;
+      } finally {
+        activeHandlers -= 1;
+      }
+    },
+  });
+  let stopped = false;
+  context.after(async () => {
+    releaseFirst();
+    if (!stopped) await bot.stop();
+  });
+
+  const emit = (
+    streamMessageId: string,
+    msgId: string,
+    text: string,
+    conversationId: string,
+    senderId: string,
+    webhookSecret: string,
+  ): void => {
+    client.emit(robotEvent(
+      streamMessageId,
+      msgId,
+      text,
+      conversationId,
+      senderId,
+      webhookSecret,
+    ));
+    maxObservedQueue = Math.max(maxObservedQueue, bot.queuedMessageCount);
+    assert.ok(bot.queuedMessageCount <= 1, "the business backlog must stay capped");
+  };
+  const busyCalls = (): Array<{ url: string; body: string }> => calls.filter((call) => {
+    const body = JSON.parse(call.body) as { text?: { content?: unknown } };
+    return body.text?.content === "当前点歌请求较多，请稍后再试。";
+  });
+
+  await bot.start();
+  emit("stream-hold", "msg-hold", "hold", raw.groupA, raw.senderA, raw.webhookA);
+  await waitFor(() => handled.length === 1);
+
+  emit("stream-drop-a1", "msg-drop-a1", "drop-a1", raw.groupA, raw.senderA, raw.webhookA);
+  emit("stream-drop-a2", "msg-drop-a2", "drop-a2", raw.groupA, raw.senderA, raw.webhookA);
+  emit("stream-drop-b1", "msg-drop-b1", "drop-b1", raw.groupB, raw.senderB, raw.webhookB);
+
+  assert.equal(client.acknowledgements.length, 4, "overloaded callbacks are still ACKed");
+  assert.deepEqual(handled, ["hold"], "dropped callbacks never enter the business chain");
+  assert.equal(bot.connectionState.queuedMessages, 1);
+  assert.equal(bot.connectionState.droppedMessages, 3);
+  await waitFor(() => busyCalls().length === 2);
+  assert.equal(
+    busyCalls().filter((call) => call.url.includes(raw.webhookA)).length,
+    1,
+    "same-group overloads share one cooldown",
+  );
+  assert.equal(
+    busyCalls().filter((call) => call.url.includes(raw.webhookB)).length,
+    1,
+    "a different group owns an independent cooldown",
+  );
+
+  now += 60_001;
+  emit("stream-drop-a3", "msg-drop-a3", "drop-a3", raw.groupA, raw.senderA, raw.webhookA);
+  await waitFor(() => busyCalls().length === 3);
+  assert.equal(
+    busyCalls().filter((call) => call.url.includes(raw.webhookA)).length,
+    2,
+    "the group may receive another busy reply after its cooldown",
+  );
+  assert.equal(bot.connectionState.droppedMessages, 4);
+
+  releaseFirst();
+  await waitFor(() => bot.queuedMessageCount === 0);
+  emit(
+    "stream-recovered",
+    "msg-recovered",
+    "recovered",
+    raw.groupA,
+    raw.senderA,
+    raw.webhookA,
+  );
+  await waitFor(() => handled.length === 2 && bot.queuedMessageCount === 0);
+
+  assert.equal(maxObservedQueue, 1);
+  assert.equal(maxActiveHandlers, 1);
+  assert.deepEqual(handled, ["hold", "recovered"], "capacity is reusable after the backlog drains");
+  assert.deepEqual(
+    client.acknowledgements.map(({ messageId }) => messageId),
+    [
+      "stream-hold",
+      "stream-drop-a1",
+      "stream-drop-a2",
+      "stream-drop-b1",
+      "stream-drop-a3",
+      "stream-recovered",
+    ],
+  );
+  assert.deepEqual(bot.connectionState, {
+    connected: true,
+    reconnecting: false,
+    queuedMessages: 0,
+    droppedMessages: 4,
+    status: "connected",
+  });
+  assert.equal(eventCount(logger, "DINGTALK_MESSAGE_OVERLOAD"), 1);
+  assert.equal(eventCount(logger, "DINGTALK_MESSAGE_OVERLOAD_SUMMARY"), 1);
+  const overloadLog = logger.records.find(
+    (record) => record.metadata?.eventCode === "DINGTALK_MESSAGE_OVERLOAD",
+  );
+  const overloadSummary = logger.records.find(
+    (record) => record.metadata?.eventCode === "DINGTALK_MESSAGE_OVERLOAD_SUMMARY",
+  );
+  assert.match(String(overloadLog?.metadata?.streamMessageId), /^id_[a-f0-9]{16}$/);
+  assert.match(String(overloadLog?.metadata?.conversationId), /^id_[a-f0-9]{16}$/);
+  assert.equal(overloadSummary?.metadata?.droppedSinceLastLog, 3);
+
+  const serializedLogs = JSON.stringify(logger.records);
+  for (const identifier of [
+    ...Object.values(raw),
+    "stream-drop-a1",
+    "msg-drop-a1",
+  ]) {
+    assert.equal(
+      serializedLogs.includes(identifier),
+      false,
+      "overload logs must not expose raw DingTalk identifiers",
+    );
+  }
+
+  await bot.stop();
+  stopped = true;
+});
+
+test("caps concurrent busy replies across many overloaded groups", async (context) => {
+  const client = new FakeStreamClient();
+  let releaseHandler!: () => void;
+  const handlerGate = new Promise<void>((resolve) => {
+    releaseHandler = resolve;
+  });
+  let releaseBusyReplies!: () => void;
+  const busyReplyGate = new Promise<void>((resolve) => {
+    releaseBusyReplies = resolve;
+  });
+  let busyReplyCalls = 0;
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as { text?: { content?: unknown } };
+    if (body.text?.content === "当前点歌请求较多，请稍后再试。") {
+      busyReplyCalls += 1;
+      await busyReplyGate;
+    }
+    return new Response('{"errcode":0}', { status: 200 });
+  };
+  const bot = new DingTalkBot({
+    clientId: "busy-cap-client",
+    clientSecret: "busy-cap-secret",
+    client,
+    connectionStatePollMs: 60_000,
+    maxQueuedMessages: 1,
+    maxBusyReplyTasks: 2,
+    fetch: fetchImpl,
+    async handler() {
+      await handlerGate;
+      return "ok";
+    },
+  });
+  let stopped = false;
+  context.after(async () => {
+    releaseHandler();
+    releaseBusyReplies();
+    if (!stopped) await bot.stop();
+  });
+
+  await bot.start();
+  client.emit(robotEvent("stream-hold-cap", "msg-hold-cap", "hold"));
+  await waitFor(() => bot.queuedMessageCount === 1);
+  for (let index = 0; index < 10; index += 1) {
+    client.emit(robotEvent(
+      `stream-drop-cap-${index}`,
+      `msg-drop-cap-${index}`,
+      "drop",
+      `conversation-cap-${index}`,
+      `sender-cap-${index}`,
+      `webhook-cap-${index}`,
+    ));
+  }
+
+  await waitFor(() => busyReplyCalls === 2);
+  assert.equal(client.acknowledgements.length, 11);
+  assert.equal(bot.connectionState.queuedMessages, 1);
+  assert.equal(bot.connectionState.droppedMessages, 10);
+  assert.equal(busyReplyCalls, 2, "busy reply concurrency must remain bounded");
+
+  releaseBusyReplies();
+  releaseHandler();
+  await waitFor(() => bot.queuedMessageCount === 0);
+  await bot.stop();
+  stopped = true;
 });
 
 test("emits timestamped event codes and hashes every DingTalk identifier", async () => {

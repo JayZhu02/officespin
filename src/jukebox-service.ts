@@ -1,14 +1,20 @@
 import type { AppConfig } from "./config.js";
 import { type BotCommand, helpText } from "./commands.js";
+import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { UserVisibleError } from "./errors.js";
-import { RequestLedger, type RecentRequest } from "./request-ledger.js";
-import { SearchSessionStore } from "./search-session-store.js";
-import { SpotifyClient } from "./spotify-client.js";
+import type { RecentRequest, RequestLedger } from "./request-ledger.js";
 import {
-  isSpotifyTrackReference,
+  findUniqueQueueItem,
+  playbackRemainingMs,
+  projectQueueItems,
+} from "./queue-projection.js";
+import { SearchSessionStore } from "./search-session-store.js";
+import type { SpotifyClient } from "./spotify-client.js";
+import {
   rankTracks,
   shouldAutoSelectTrack,
 } from "./track-ranking.js";
+import { isSpotifyTrackReference } from "./spotify-track-reference.js";
 import type {
   SpotifyPlayableItem,
   SpotifyPlaybackState,
@@ -23,16 +29,54 @@ export interface CommandContext {
   isLocalAdmin?: boolean;
 }
 
+export interface JukeboxServiceOptions {
+  /** Read lazily so the status command reflects the SDK-owned live state. */
+  getDingTalkState?: () => DingTalkConnectionState | undefined;
+  /** Primarily useful for deterministic status, quota, and session tests. */
+  now?: () => number;
+}
+
+export type SpotifyCatalogPort = Pick<
+  SpotifyClient,
+  "searchTracks" | "resolveTrack"
+>;
+export type PlaybackReadPort = Pick<
+  SpotifyClient,
+  "getPlaybackState" | "getQueue" | "getDevices" | "getSyncState"
+>;
+export type PlaybackControlPort = Pick<
+  SpotifyClient,
+  "addToQueue" | "skipToNext" | "pause" | "resume" | "setVolume"
+>;
+export type JukeboxSpotifyPort = SpotifyCatalogPort & PlaybackReadPort & PlaybackControlPort;
+export type RequestHistoryPort = Pick<
+  RequestLedger,
+  | "assertUserCanRequest"
+  | "assertTrackNotDuplicate"
+  | "record"
+  | "getUserSummary"
+  | "findUserQueueRequests"
+  | "matchQueueRequests"
+>;
+export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
+  dingtalk: Pick<AppConfig["dingtalk"], "adminUserIds">;
+};
+
 export class JukeboxService {
   private requestChain: Promise<void> = Promise.resolve();
   private readonly searches: SearchSessionStore;
+  private readonly getDingTalkState?: JukeboxServiceOptions["getDingTalkState"];
+  private readonly now: () => number;
 
   constructor(
-    private readonly spotify: SpotifyClient,
-    private readonly ledger: RequestLedger,
-    private readonly config: AppConfig,
+    private readonly spotify: JukeboxSpotifyPort,
+    private readonly ledger: RequestHistoryPort,
+    private readonly config: JukeboxConfiguration,
+    options: JukeboxServiceOptions = {},
   ) {
-    this.searches = new SearchSessionStore(config.policy.searchResultMinutes);
+    this.now = options.now ?? Date.now;
+    this.getDingTalkState = options.getDingTalkState;
+    this.searches = new SearchSessionStore(config.policy.searchResultMinutes, { now: this.now });
   }
 
   async execute(command: BotCommand, context: CommandContext): Promise<string> {
@@ -51,6 +95,10 @@ export class JukeboxService {
         return this.queue();
       case "mine":
         return this.mine(context);
+      case "status":
+        return this.status();
+      case "cancelSelection":
+        return this.cancelSelection(context);
       case "devices":
         return this.devices();
       case "skip":
@@ -76,7 +124,6 @@ export class JukeboxService {
   }
 
   private async requestSong(query: string, context: CommandContext): Promise<string> {
-    this.ledger.assertUserCanRequest(context.userId);
     if (isSpotifyTrackReference(query)) {
       const track = await this.spotify.resolveTrack(query, this.config.policy.allowExplicit);
       return this.queueTrack(track, context);
@@ -92,6 +139,9 @@ export class JukeboxService {
   }
 
   private async search(query: string, context: CommandContext): Promise<string> {
+    // A new explicit search invalidates the old selection immediately, even if
+    // the upstream search later fails, so a stale numeric reply cannot queue it.
+    this.searches.clear(context);
     const tracks = (await this.findRankedTracks(query)).slice(0, 5);
     this.searches.save(context, query, tracks);
     return formatSearchResults(query, tracks, this.config.policy.searchResultMinutes, false);
@@ -109,16 +159,26 @@ export class JukeboxService {
 
   private async selectSearchResult(index: number, context: CommandContext): Promise<string> {
     const track = this.searches.get(context, index);
-    this.ledger.assertUserCanRequest(context.userId);
     const response = await this.queueTrack(track, context);
     this.searches.consume(context);
     return response;
   }
 
   private async queueTrack(track: SpotifyTrack, context: CommandContext): Promise<string> {
-    this.ledger.assertTrackNotDuplicate(track);
+    try {
+      this.ledger.assertTrackNotDuplicate(track, this.now());
+    } catch (error) {
+      if (error instanceof UserVisibleError && error.code === "DUPLICATE_TRACK") {
+        const existing = await this.findExistingQueuedTrack(track);
+        if (existing) return existing;
+      }
+      throw error;
+    }
+    // A recent duplicate can still return its existing position even when the
+    // requester has no remaining quota. New enqueue work remains quota-gated.
+    this.ledger.assertUserCanRequest(context.userId);
     const device = await this.spotify.addToQueue(track);
-    const recordResult = await this.ledger.record(context.userId, context.userName, track);
+    const recordResult = await this.ledger.record(context.userId, context.userName, track, this.now());
     const queueEstimate = await this.getQueueEstimate(track);
 
     const lines = [
@@ -147,6 +207,34 @@ export class JukeboxService {
     }
   }
 
+  private async findExistingQueuedTrack(track: SpotifyTrack): Promise<string | null> {
+    try {
+      const [playback, queue] = await Promise.all([
+        this.spotify.getPlaybackState(),
+        this.spotify.getQueue(),
+      ]);
+      const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
+      const target = findUniqueQueueItem(
+        projection,
+        (item) => sameSpotifyItem(item, track),
+      );
+      if (!target) return null;
+
+      const attribution = this.ledger.matchQueueRequests(queue.queue, this.now())[target.index];
+      if (!attribution) return null;
+      const wait = target.estimatedWaitMs === null
+        ? "等待时间暂不可用。"
+        : `${formatRelativeWait(target.estimatedWaitMs)}后播放。`;
+      return [
+        `ℹ️ “${track.name}”已经在队列中，由 ${attribution.requestedByName} 点播。`,
+        `⏳ 当前第 ${target.position} 首，${wait}`,
+      ].join("\n");
+    } catch {
+      // The original conservative duplicate message remains the fallback.
+      return null;
+    }
+  }
+
   private serializeRequest<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.requestChain.then(operation, operation);
     this.requestChain = result.then(
@@ -166,8 +254,13 @@ export class JukeboxService {
   }
 
   private async queue(): Promise<string> {
-    const queue = await this.spotify.getQueue();
-    const upcoming = queue.queue.slice(0, 8);
+    const [queue, playback] = await Promise.all([
+      this.spotify.getQueue(),
+      this.spotify.getPlaybackState().catch(() => undefined),
+    ]);
+    const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
+    const attributions = this.ledger.matchQueueRequests(queue.queue, this.now());
+    const upcoming = projection.items.slice(0, 8);
     const lines = [
       queue.currently_playing ? `正在播放：${trackLabel(queue.currently_playing)}` : "当前没有播放曲目",
       "",
@@ -175,13 +268,23 @@ export class JukeboxService {
     ];
 
     if (upcoming.length === 0) lines.push("（队列为空）");
-    else upcoming.forEach((track, index) => lines.push(`${index + 1}. ${trackLabel(track)}`));
-    if (queue.queue.length > upcoming.length) lines.push(`…另有 ${queue.queue.length - upcoming.length} 首`);
+    else upcoming.forEach((entry) => {
+      const attribution = attributions[entry.index];
+      const details = [
+        attribution ? `由 ${attribution.requestedByName} 点` : null,
+        entry.estimatedWaitMs === null ? null : `${formatRelativeWait(entry.estimatedWaitMs)}后`,
+      ].filter((value): value is string => Boolean(value));
+      const suffix = details.length > 0 ? ` · ${details.join(" · ")}` : "";
+      lines.push(`${entry.position}. ${trackLabel(entry.item)}${suffix}`);
+    });
+    if (projection.items.length > upcoming.length) {
+      lines.push(`…另有 ${projection.items.length - upcoming.length} 首`);
+    }
     return lines.join("\n");
   }
 
   private async mine(context: CommandContext): Promise<string> {
-    const now = Date.now();
+    const now = this.now();
     const summary = this.ledger.getUserSummary(context.userId, now);
     const lines = [
       "🎧 我的点歌",
@@ -213,12 +316,17 @@ export class JukeboxService {
 
     const queue = queueResult.value;
     const playback = playbackResult.status === "fulfilled" ? playbackResult.value : undefined;
+    const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
     const matches = this.ledger.findUserQueueRequests(context.userId, queue.queue, now);
     matches.forEach((match) => {
-      const item = queue.queue[match.position - 1];
-      if (!item) return;
-      const wait = estimateQueueWaitMilliseconds(match.position - 1, playback, queue);
-      lines.push(`第 ${match.position} 首 · ${trackLabel(item)} · ${formatRelativeWait(wait)}后`);
+      const projected = projection.items[match.position - 1];
+      if (!projected) return;
+      const wait = projected.estimatedWaitMs === null
+        ? "等待时间暂不可用"
+        : `${formatRelativeWait(projected.estimatedWaitMs)}后`;
+      lines.push(
+        `第 ${projected.position} 首 · ${trackLabel(projected.item)} · ${wait}`,
+      );
     });
     if (matches.length === 0) lines.push("暂无可可靠匹配的点歌。");
     return lines.join("\n");
@@ -239,6 +347,46 @@ export class JukeboxService {
     ].join("\n");
   }
 
+  private status(): string {
+    const now = this.now();
+    const sync = this.spotify.getSyncState();
+    const bot = this.getDingTalkState?.();
+    const syncLabel = {
+      fresh: "已同步",
+      stale: "等待刷新",
+      rate_limited: "Spotify 限流中",
+      offline: "Spotify 暂不可达",
+    }[sync.status];
+    const lines = ["📡 运行状态", `Spotify：${syncLabel}`];
+
+    if (sync.lastSuccessfulAt) {
+      lines.push(`最后同步：${formatStatusAge(sync.lastSuccessfulAt, now)}`);
+    } else {
+      lines.push("最后同步：暂无成功记录");
+    }
+    if (sync.nextRetryAt) {
+      lines.push(`下次 API 重试：${formatStatusCountdown(sync.nextRetryAt, now)}`);
+    } else if (sync.nextCheckAt) {
+      lines.push(`下次连通检查：${formatStatusCountdown(sync.nextCheckAt, now)}`);
+    }
+
+    if (!bot) {
+      lines.push("钉钉：状态暂不可用");
+    } else {
+      const botLabel = bot.connected
+        ? (bot.reconnecting ? "重连中" : "已连接")
+        : bot.reconnecting ? "重连中" : "未连接";
+      lines.push(`钉钉：${botLabel} · 积压 ${bot.queuedMessages} · 已丢弃 ${bot.droppedMessages}`);
+    }
+    return lines.join("\n");
+  }
+
+  private cancelSelection(context: CommandContext): string {
+    return this.searches.cancel(context)
+      ? "✅ 已取消本次候选选择。"
+      : "当前没有待选择的搜索结果。";
+  }
+
   private assertAdmin(isAdmin: boolean): void {
     if (!isAdmin) {
       throw new UserVisibleError("这个播放器控制命令仅管理员可用。", "ADMIN_ONLY");
@@ -251,37 +399,21 @@ function formatQueueEstimate(
   playback: SpotifyPlaybackState | undefined,
   queue: SpotifyQueue,
 ): string {
-  let targetIndex = -1;
-  queue.queue.forEach((item, index) => {
-    if (sameSpotifyItem(item, requestedTrack)) targetIndex = index;
-  });
-
-  if (targetIndex < 0) return "ℹ️ 排队信息暂不可用。";
-  const waitingMilliseconds = estimateQueueWaitMilliseconds(targetIndex, playback, queue);
+  const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
+  const target = findUniqueQueueItem(
+    projection,
+    (item) => sameSpotifyItem(item, requestedTrack),
+  );
+  if (!target) return "ℹ️ 排队信息暂不可用。";
+  const waitingMilliseconds = target.estimatedWaitMs;
+  if (waitingMilliseconds === null) {
+    return `⏳ 预计第 ${target.position} 首轮到，等待时间暂不可用。`;
+  }
 
   const waitingTime = waitingMilliseconds < 60_000
     ? "不到 1 分钟"
     : `约 ${Math.ceil(waitingMilliseconds / 60_000)} 分钟`;
-  return `⏳ 预计第 ${targetIndex + 1} 首轮到，${waitingTime}后播放。`;
-}
-
-function estimateQueueWaitMilliseconds(
-  targetIndex: number,
-  playback: SpotifyPlaybackState | undefined,
-  queue: SpotifyQueue,
-): number {
-  const currentDuration = finiteDuration(playback?.item?.duration_ms);
-  const currentProgress = Number.isFinite(playback?.progress_ms)
-    ? (playback?.progress_ms ?? 0)
-    : 0;
-  let waitingMilliseconds = playback?.item
-    ? Math.max(currentDuration - currentProgress, 0)
-    : 0;
-
-  for (let index = 0; index < targetIndex; index += 1) {
-    waitingMilliseconds += finiteDuration(queue.queue[index]?.duration_ms);
-  }
-  return waitingMilliseconds;
+  return `⏳ 预计第 ${target.position} 首轮到，${waitingTime}后播放。`;
 }
 
 function formatSearchResults(
@@ -313,15 +445,29 @@ function formatRelativeWait(milliseconds: number): string {
   return `约 ${Math.ceil(milliseconds / 60_000)} 分钟`;
 }
 
+function formatStatusAge(value: string, now: number): string {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "时间未知";
+  const elapsed = Math.max(0, now - timestamp);
+  if (elapsed < 10_000) return "刚刚";
+  if (elapsed < 60_000) return `${Math.ceil(elapsed / 1_000)} 秒前`;
+  return `${Math.ceil(elapsed / 60_000)} 分钟前`;
+}
+
+function formatStatusCountdown(value: string, now: number): string {
+  const timestamp = Date.parse(value);
+  if (!Number.isFinite(timestamp)) return "时间未知";
+  const remaining = Math.max(0, timestamp - now);
+  if (remaining < 1_000) return "现在";
+  if (remaining < 60_000) return `${Math.ceil(remaining / 1_000)} 秒后`;
+  return `${Math.ceil(remaining / 60_000)} 分钟后`;
+}
+
 function sameSpotifyItem(left: SpotifyPlayableItem, right: SpotifyTrack): boolean {
   return Boolean(
     (right.uri && left.uri === right.uri) ||
     (right.id && left.id === right.id),
   );
-}
-
-function finiteDuration(milliseconds: number | undefined): number {
-  return Number.isFinite(milliseconds) ? Math.max(milliseconds ?? 0, 0) : 0;
 }
 
 export function trackLabel(item: SpotifyPlayableItem): string {

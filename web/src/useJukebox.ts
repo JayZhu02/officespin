@@ -1,13 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { jukeboxApi } from "./api";
 import type {
+  BotConnectionView,
   DeviceView,
-  JukeboxSnapshot,
   PlaybackView,
   PlayerAction,
-  QueueItemView,
   SyncState,
+  WebJukeboxSnapshot,
+  WebQueueView,
 } from "./types";
+import {
+  RECOVERED_HOLD_MS,
+  resourceFreshness,
+  type SyncUiStatus,
+} from "./sync-presentation";
 
 export interface ToastMessage {
   id: number;
@@ -25,6 +31,16 @@ interface RefreshDecision {
   delayMs: number;
 }
 
+function emptyQueue(): WebQueueView {
+  return {
+    currentlyPlaying: null,
+    items: [],
+    estimatedAt: null,
+    totalEstimatedWaitMs: null,
+    totalItems: 0,
+  };
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
   return "操作失败，请稍后重试";
@@ -37,24 +53,17 @@ function isAbortError(error: unknown): boolean {
 }
 
 function retryDelayFromServer(sync: SyncState, now: number): number | null {
-  const timestamp = earliestScheduledAt(sync);
+  const timestamp = earliestScheduledAt(sync, now);
   if (timestamp === null) return null;
-  if (!Number.isFinite(timestamp) || timestamp <= now) return null;
   return Math.max(250, timestamp - now);
 }
 
-function earliestScheduledAt(sync: SyncState): number | null {
+function earliestScheduledAt(sync: SyncState, now: number): number | null {
   const candidates = [sync.nextCheckAt, sync.nextRetryAt]
     .filter((value): value is string => Boolean(value))
     .map((value) => Date.parse(value))
-    .filter(Number.isFinite);
+    .filter((timestamp) => Number.isFinite(timestamp) && timestamp > now);
   return candidates.length > 0 ? Math.min(...candidates) : null;
-}
-
-function controlsAreStale(sync: SyncState | null, now: number): boolean {
-  if (!sync?.lastSuccessfulAt) return true;
-  const lastSuccessfulAt = Date.parse(sync.lastSuccessfulAt);
-  return !Number.isFinite(lastSuccessfulAt) || now - lastSuccessfulAt > CONTROL_STALE_MS;
 }
 
 export function consumeSpotifyConnectionResult(): boolean {
@@ -70,10 +79,12 @@ export function consumeSpotifyConnectionResult(): boolean {
 export function useJukebox() {
   const [authorized, setAuthorized] = useState<boolean | null>(null);
   const [playback, setPlayback] = useState<PlaybackView | null>(null);
-  const [queue, setQueue] = useState<QueueItemView[]>([]);
+  const [queueView, setQueueView] = useState<WebQueueView>(() => emptyQueue());
   const [devices, setDevices] = useState<DeviceView[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [sync, setSync] = useState<SyncState | null>(null);
+  const [syncUiStatus, setSyncUiStatus] = useState<SyncUiStatus>("probing");
+  const [bot, setBot] = useState<BotConnectionView | null>(null);
   const [syncNow, setSyncNow] = useState(() => Date.now());
   const [loading, setLoading] = useState(true);
   const [devicesLoading, setDevicesLoading] = useState(true);
@@ -84,7 +95,7 @@ export function useJukebox() {
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const playbackRef = useRef<PlaybackView | null>(null);
-  const queueRef = useRef<QueueItemView[]>([]);
+  const queueRef = useRef<WebQueueView>(emptyQueue());
   const devicesRef = useRef<DeviceView[]>([]);
   const selectedDeviceIdRef = useRef<string | null>(null);
   const syncRef = useRef<SyncState | null>(null);
@@ -99,6 +110,9 @@ export function useJukebox() {
   const volumeRollback = useRef<number | null>(null);
   const delayedRefreshes = useRef<Set<number>>(new Set());
   const toastId = useRef(0);
+  const syncUiStatusRef = useRef<SyncUiStatus>("probing");
+  const hadSyncProblem = useRef(false);
+  const recoveredTimer = useRef<number | null>(null);
   const pollCycleRef = useRef<(showRefreshing?: boolean, signal?: AbortSignal) => Promise<void>>(
     async () => undefined,
   );
@@ -108,9 +122,9 @@ export function useJukebox() {
     setPlayback(value);
   }, []);
 
-  const commitQueue = useCallback((value: QueueItemView[]) => {
+  const commitQueue = useCallback((value: WebQueueView) => {
     queueRef.current = value;
-    setQueue(value);
+    setQueueView(value);
   }, []);
 
   const commitDevices = useCallback((value: DeviceView[]) => {
@@ -129,6 +143,26 @@ export function useJukebox() {
     setSyncNow(Date.now());
   }, []);
 
+  const commitSyncUiStatus = useCallback((value: SyncUiStatus) => {
+    if (recoveredTimer.current !== null && value !== "recovered") {
+      window.clearTimeout(recoveredTimer.current);
+      recoveredTimer.current = null;
+    }
+    syncUiStatusRef.current = value;
+    setSyncUiStatus(value);
+  }, []);
+
+  const showRecovered = useCallback(() => {
+    if (recoveredTimer.current !== null) window.clearTimeout(recoveredTimer.current);
+    syncUiStatusRef.current = "recovered";
+    setSyncUiStatus("recovered");
+    recoveredTimer.current = window.setTimeout(() => {
+      recoveredTimer.current = null;
+      syncUiStatusRef.current = "fresh";
+      setSyncUiStatus("fresh");
+    }, RECOVERED_HOLD_MS);
+  }, []);
+
   const notify = useCallback((tone: ToastMessage["tone"], message: string) => {
     toastId.current += 1;
     setToast({ id: toastId.current, tone, message });
@@ -144,15 +178,28 @@ export function useJukebox() {
     delayedRefreshes.current.add(timer);
   }, []);
 
-  const commitSnapshot = useCallback((snapshot: JukeboxSnapshot) => {
+  const commitSnapshot = useCallback((snapshot: WebJukeboxSnapshot) => {
     setAuthorized(snapshot.authorized);
     commitSync(snapshot.sync);
     setSyncError(null);
+    setBot(snapshot.bot);
+
+    if (snapshot.sync.status === "fresh") {
+      if (hadSyncProblem.current) {
+        hadSyncProblem.current = false;
+        showRecovered();
+      } else if (syncUiStatusRef.current !== "recovered") {
+        commitSyncUiStatus("fresh");
+      }
+    } else {
+      hadSyncProblem.current = true;
+      commitSyncUiStatus("waiting");
+    }
 
     if (!snapshot.authorized) {
       commitSelectedDeviceId(null);
       commitPlayback(null);
-      commitQueue([]);
+      commitQueue(emptyQueue());
       commitDevices([]);
       return;
     }
@@ -177,8 +224,12 @@ export function useJukebox() {
       }
     }
 
-    if (!staleResources.has("queue") || snapshot.queue.items.length > 0 || queueRef.current.length === 0) {
-      commitQueue(snapshot.queue.items);
+    if (
+      !staleResources.has("queue")
+      || snapshot.queue.items.length > 0
+      || queueRef.current.items.length === 0
+    ) {
+      commitQueue(snapshot.queue);
     }
     if (!staleResources.has("devices") || snapshot.devices.length > 0 || devicesRef.current.length === 0) {
       commitDevices(snapshot.devices);
@@ -191,13 +242,24 @@ export function useJukebox() {
     if (nextSelectedDeviceId || !staleResources.has("devices")) {
       commitSelectedDeviceId(nextSelectedDeviceId);
     }
-  }, [commitDevices, commitPlayback, commitQueue, commitSelectedDeviceId, commitSync]);
+  }, [
+    commitDevices,
+    commitPlayback,
+    commitQueue,
+    commitSelectedDeviceId,
+    commitSync,
+    commitSyncUiStatus,
+    showRecovered,
+  ]);
 
   const requestSnapshot = useCallback((signal?: AbortSignal): Promise<RefreshDecision> => {
     if (requestInFlight.current) return requestInFlight.current;
 
     const operation = (async (): Promise<RefreshDecision> => {
       try {
+        if (hadSyncProblem.current || syncRef.current?.status !== "fresh") {
+          commitSyncUiStatus("probing");
+        }
         const snapshot = await jukeboxApi.getSnapshot(signal);
         if (signal?.aborted) return { delayMs: IDLE_POLL_MS };
 
@@ -242,6 +304,8 @@ export function useJukebox() {
           consecutiveFailures: (previousSync?.consecutiveFailures ?? 0) + 1,
           staleResources: ["playback", "queue", "devices"],
         });
+        hadSyncProblem.current = true;
+        commitSyncUiStatus("waiting");
         setSyncError(errorMessage(error));
         return { delayMs };
       } finally {
@@ -262,7 +326,7 @@ export function useJukebox() {
       },
     );
     return operation;
-  }, [commitSnapshot, commitSync]);
+  }, [commitSnapshot, commitSync, commitSyncUiStatus]);
 
   const schedulePoll = useCallback((delayMs: number) => {
     if (pollTimer.current !== null) window.clearTimeout(pollTimer.current);
@@ -333,10 +397,9 @@ export function useJukebox() {
   }, []);
 
   useEffect(() => {
-    if (!sync || sync.status === "fresh") return;
     const timer = window.setInterval(() => setSyncNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
-  }, [sync]);
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -352,14 +415,19 @@ export function useJukebox() {
 
   useEffect(() => () => {
     if (volumeTimer.current !== null) window.clearTimeout(volumeTimer.current);
+    if (recoveredTimer.current !== null) window.clearTimeout(recoveredTimer.current);
     for (const timer of delayedRefreshes.current) window.clearTimeout(timer);
     delayedRefreshes.current.clear();
   }, []);
 
-  const controlsDisabled = controlsAreStale(sync, syncNow);
+  const freshness = resourceFreshness(sync, syncNow);
+  const playbackControlsDisabled = freshness.playback.expired;
+  const deviceControlsDisabled = freshness.devices.expired;
+  const queueStale = freshness.queue.stale;
+  const controlsDisabled = playbackControlsDisabled;
 
   const runAction = useCallback(async (action: PlayerAction) => {
-    if (controlsDisabled || busyActionRef.current) return;
+    if (playbackControlsDisabled || busyActionRef.current) return;
 
     const previousPlayback = playbackRef.current;
     const previousQueue = queueRef.current;
@@ -368,13 +436,17 @@ export function useJukebox() {
 
     if (previousPlayback && (action === "play" || action === "pause")) {
       commitPlayback({ ...previousPlayback, isPlaying: action === "play" });
-    } else if (previousPlayback && action === "next" && previousQueue[0]) {
+    } else if (previousPlayback && action === "next" && previousQueue.items[0]) {
       commitPlayback({
         ...previousPlayback,
-        item: previousQueue[0],
+        item: previousQueue.items[0],
         progressMs: 0,
       });
-      commitQueue(previousQueue.slice(1));
+      commitQueue({
+        ...previousQueue,
+        items: previousQueue.items.slice(1),
+        totalItems: Math.max(0, (previousQueue.totalItems ?? previousQueue.items.length) - 1),
+      });
     }
 
     try {
@@ -388,12 +460,12 @@ export function useJukebox() {
       busyActionRef.current = null;
       setBusyAction(null);
     }
-  }, [commitPlayback, commitQueue, controlsDisabled, notify, scheduleRefresh]);
+  }, [commitPlayback, commitQueue, playbackControlsDisabled, notify, scheduleRefresh]);
 
   const updateVolume = useCallback((volumePercent: number) => {
     const current = playbackRef.current;
     if (
-      controlsDisabled
+      playbackControlsDisabled
       || !current?.device
       || current.device.volumePercent === null
       || current.device.isRestricted
@@ -441,10 +513,10 @@ export function useJukebox() {
         );
       });
     }, VOLUME_DEBOUNCE_MS);
-  }, [commitPlayback, controlsDisabled, notify]);
+  }, [commitPlayback, playbackControlsDisabled, notify]);
 
   const selectDevice = useCallback(async (deviceId: string) => {
-    if (controlsDisabled || !deviceId || busyDeviceRef.current) return;
+    if (deviceControlsDisabled || !deviceId || busyDeviceRef.current) return;
     const target = devicesRef.current.find((device) => device.id === deviceId);
     if (!target || target.isRestricted) {
       notify("error", "这个设备当前无法用于远程播放");
@@ -474,9 +546,9 @@ export function useJukebox() {
       busyDeviceRef.current = null;
       setBusyDeviceId(null);
     }
-  }, [commitDevices, commitSelectedDeviceId, controlsDisabled, notify, scheduleRefresh]);
+  }, [commitDevices, commitSelectedDeviceId, deviceControlsDisabled, notify, scheduleRefresh]);
 
-  const nextScheduledAtMs = sync ? earliestScheduledAt(sync) : null;
+  const nextScheduledAtMs = sync ? earliestScheduledAt(sync, syncNow) : null;
   const secondsUntilRetry = nextScheduledAtMs !== null
     ? Math.max(0, Math.ceil((nextScheduledAtMs - syncNow) / 1_000))
     : null;
@@ -484,13 +556,19 @@ export function useJukebox() {
   return {
     authorized,
     playback,
-    queue,
+    queue: queueView.items,
+    queueView,
     devices,
     selectedDeviceId,
     sync,
+    syncUiStatus,
     syncNow,
     secondsUntilRetry,
     controlsDisabled,
+    playbackControlsDisabled,
+    deviceControlsDisabled,
+    queueStale,
+    bot,
     loading,
     devicesLoading,
     refreshing,

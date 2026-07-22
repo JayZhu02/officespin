@@ -126,6 +126,8 @@ function config(host = "127.0.0.1"): AppConfig {
       clientId: "test-client",
       clientSecret: "test-secret",
       adminUserIds: new Set(),
+      maxQueuedMessages: 100,
+      busyReplyCooldownMs: 60_000,
     },
     spotify: {
       clientId: "spotify-client",
@@ -239,6 +241,7 @@ test("health and unauthorized read endpoints return renderable empty state", asy
     assert.equal(queueResponse.status, 200);
     assert.deepEqual(await json(queueResponse), {
       currentlyPlaying: null,
+      totalItems: 0,
       items: [],
       estimatedAt: null,
       totalEstimatedWaitMs: null,

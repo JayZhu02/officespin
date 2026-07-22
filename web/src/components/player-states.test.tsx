@@ -1,8 +1,11 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Header } from "./Header";
 import { NowPlaying } from "./NowPlaying";
+import { PanelErrorBoundary } from "./PanelErrorBoundary";
 import { QueueRail } from "./QueueRail";
+import { SyncBanner } from "./SyncBanner";
 import { activeDevice, nextTrack, playback, speakerDevice } from "../test/fixtures";
 
 describe("player states", () => {
@@ -60,6 +63,112 @@ describe("player states", () => {
     expect(screen.getByText("由 小林 点 · 约 2 分钟后")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "正在刷新播放队列" })).toBeDisabled();
   });
+
+  it("decrements the total and per-item ETA from the snapshot timestamp", () => {
+    const estimatedAt = "2026-07-21T06:00:00.000Z";
+    const { rerender } = render(
+      <QueueRail
+        authorized
+        items={[nextTrack]}
+        totalItems={31}
+        estimatedAt={estimatedAt}
+        totalEstimatedWaitMs={301_000}
+        now={Date.parse(estimatedAt) + 90_000}
+        isPlaying
+        loading={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText("共 31 首 · 约 4 分钟")).toBeInTheDocument();
+    expect(screen.getByText("由 小林 点 · 即将播放")).toBeInTheDocument();
+
+    const calibratedAt = "2026-07-21T06:02:00.000Z";
+    rerender(
+      <QueueRail
+        authorized
+        items={[{ ...nextTrack, estimatedWaitMs: 180_000 }]}
+        totalItems={1}
+        estimatedAt={calibratedAt}
+        totalEstimatedWaitMs={420_000}
+        now={Date.parse(calibratedAt)}
+        isPlaying
+        loading={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("共 1 首 · 约 7 分钟")).toBeInTheDocument();
+    expect(screen.getByText("由 小林 点 · 约 3 分钟后")).toBeInTheDocument();
+  });
+
+  it("keeps the player mounted when the queue panel throws", () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    function BrokenQueue(): ReactElement {
+      throw new Error("test queue failure");
+    }
+
+    render(
+      <>
+        <NowPlaying
+          authorized
+          loading={false}
+          playback={playback}
+          deviceIssue={null}
+          busyAction={null}
+          controlsDisabled={false}
+          onAction={vi.fn()}
+          onVolume={vi.fn()}
+        />
+        <PanelErrorBoundary fallback={<div>队列暂时无法显示</div>}>
+          <BrokenQueue />
+        </PanelErrorBoundary>
+      </>,
+    );
+
+    expect(screen.getByRole("button", { name: "暂停" })).toBeInTheDocument();
+    expect(screen.getByText("队列暂时无法显示")).toBeInTheDocument();
+    consoleError.mockRestore();
+  });
+
+  it("keeps the visual retry countdown outside the live status region", () => {
+    const { rerender } = render(
+      <SyncBanner
+        status="waiting"
+        serverStatus="offline"
+        lastSuccessfulAt="2026-07-21T06:00:00.000Z"
+        secondsUntilRetry={5}
+        playbackDisabled
+        deviceDisabled={false}
+        queueStale
+        error={null}
+        refreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    const liveStatus = screen.getByRole("status");
+    expect(liveStatus).toHaveTextContent("正在等待安全重试");
+    expect(within(liveStatus).queryByText(/5 秒/)).not.toBeInTheDocument();
+    expect(screen.getByText(/5 秒后重试/)).toBeInTheDocument();
+
+    rerender(
+      <SyncBanner
+        status="waiting"
+        serverStatus="offline"
+        lastSuccessfulAt="2026-07-21T06:00:00.000Z"
+        secondsUntilRetry={4}
+        playbackDisabled
+        deviceDisabled={false}
+        queueStale
+        error={null}
+        refreshing={false}
+        onRefresh={vi.fn()}
+      />,
+    );
+    expect(liveStatus).toHaveTextContent("正在等待安全重试");
+    expect(screen.getByText(/4 秒后重试/)).toBeInTheDocument();
+  });
 });
 
 describe("device picker", () => {
@@ -73,8 +182,9 @@ describe("device picker", () => {
         selectedDeviceId={activeDevice.id}
         busyDeviceId={null}
         devicesLoading={false}
-        syncError={null}
-        controlsDisabled={false}
+        syncStatus="fresh"
+        bot={null}
+        deviceControlsDisabled={false}
         onSelectDevice={onSelectDevice}
       />,
     );
@@ -95,11 +205,38 @@ describe("device picker", () => {
         selectedDeviceId="missing-device"
         busyDeviceId={null}
         devicesLoading={false}
-        syncError={null}
-        controlsDisabled={false}
+        syncStatus="fresh"
+        bot={null}
+        deviceControlsDisabled={false}
         onSelectDevice={vi.fn()}
       />,
     );
     expect(screen.getByText("已选设备离线", { selector: "small" })).toBeInTheDocument();
+  });
+
+  it("shows DingTalk reconnection, backlog, and dropped-message counts", () => {
+    render(
+      <Header
+        authorized
+        devices={[activeDevice]}
+        selectedDeviceId={activeDevice.id}
+        busyDeviceId={null}
+        devicesLoading={false}
+        syncStatus="waiting"
+        bot={{
+          connected: false,
+          reconnecting: true,
+          queuedMessages: 12,
+          droppedMessages: 2,
+          status: "reconnecting",
+        }}
+        deviceControlsDisabled={false}
+        onSelectDevice={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText("钉钉重连中 · 积压 12 · 丢弃 2")).toBeInTheDocument();
+    expect(screen.getByText("积压 12")).toBeInTheDocument();
+    expect(screen.getByText("丢弃 2")).toBeInTheDocument();
   });
 });

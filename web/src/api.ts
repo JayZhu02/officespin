@@ -1,11 +1,11 @@
 import type {
   ApiErrorResponse,
   DevicesResponse,
-  JukeboxSnapshot,
   PlayerAction,
   PlayerResponse,
   QueueView,
 } from "./types";
+import { decodeJukeboxSnapshot } from "./snapshot-codec";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -62,8 +62,9 @@ async function readJson<T>(response: Response): Promise<T | null> {
 }
 
 export const jukeboxApi = {
-  getSnapshot(signal?: AbortSignal) {
-    return request<JukeboxSnapshot>("/api/snapshot", { signal });
+  async getSnapshot(signal?: AbortSignal) {
+    const body = await request<unknown>("/api/snapshot", { signal });
+    return decodeJukeboxSnapshot(body);
   },
 
   getPlayer(signal?: AbortSignal) {

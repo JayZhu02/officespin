@@ -9,36 +9,65 @@ export interface SearchSessionContext {
 interface SearchSession {
   query: string;
   tracks: SpotifyTrack[];
+  createdAt: number;
+  updatedAt: number;
   expiresAt: number;
 }
+
+export interface SearchSessionStoreOptions {
+  /** Maximum number of active sessions retained in memory. */
+  capacity?: number;
+  /** Primarily useful for deterministic expiry and eviction tests. */
+  now?: () => number;
+}
+
+const DEFAULT_CAPACITY = 1_000;
 
 /**
  * Keeps short-lived search results isolated by conversation and requesting user.
  */
 export class SearchSessionStore {
   private readonly ttlMilliseconds: number;
+  private readonly capacity: number;
+  private readonly now: () => number;
   private readonly sessions = new Map<string, SearchSession>();
 
-  constructor(ttlMinutes: number) {
+  constructor(ttlMinutes: number, options: SearchSessionStoreOptions = {}) {
     if (!Number.isFinite(ttlMinutes) || ttlMinutes < 0) {
       throw new RangeError("ttlMinutes must be a non-negative finite number");
     }
 
+    const capacity = options.capacity ?? DEFAULT_CAPACITY;
+    if (!Number.isSafeInteger(capacity) || capacity <= 0) {
+      throw new RangeError("capacity must be a positive safe integer");
+    }
+
     this.ttlMilliseconds = ttlMinutes * 60_000;
+    this.capacity = capacity;
+    this.now = options.now ?? Date.now;
   }
 
   save(context: SearchSessionContext, query: string, tracks: SpotifyTrack[]): void {
-    const now = Date.now();
+    const now = this.readNow();
     this.pruneExpired(now);
-    this.sessions.set(this.keyFor(context), {
+    const key = this.keyFor(context);
+    const existing = this.sessions.get(key);
+
+    // Delete first so a replacement is an explicit fresh write rather than an
+    // update that accidentally retains the Map's original insertion order.
+    this.sessions.delete(key);
+    this.sessions.set(key, {
       query,
       tracks: tracks.map(cloneTrack),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
       expiresAt: now + this.ttlMilliseconds,
     });
+    this.evictOverflow();
   }
 
   get(context: SearchSessionContext, index: number): SpotifyTrack {
-    const now = Date.now();
+    const now = this.readNow();
     const key = this.keyFor(context);
     const session = this.sessions.get(key);
 
@@ -72,9 +101,17 @@ export class SearchSessionStore {
   }
 
   consume(context: SearchSessionContext): void {
-    const now = Date.now();
-    this.sessions.delete(this.keyFor(context));
+    this.clear(context);
+  }
+
+  clear(context: SearchSessionContext): boolean {
+    const now = this.readNow();
     this.pruneExpired(now);
+    return this.sessions.delete(this.keyFor(context));
+  }
+
+  cancel(context: SearchSessionContext): boolean {
+    return this.clear(context);
   }
 
   private keyFor(context: SearchSessionContext): string {
@@ -86,6 +123,36 @@ export class SearchSessionStore {
       if (key !== preservedKey && session.expiresAt <= now) this.sessions.delete(key);
     }
   }
+
+  private evictOverflow(): void {
+    while (this.sessions.size > this.capacity) {
+      let oldest: { key: string; session: SearchSession } | undefined;
+      for (const [key, session] of this.sessions) {
+        if (!oldest || compareEvictionOrder(key, session, oldest.key, oldest.session) < 0) {
+          oldest = { key, session };
+        }
+      }
+      if (!oldest) return;
+      this.sessions.delete(oldest.key);
+    }
+  }
+
+  private readNow(): number {
+    const now = this.now();
+    if (!Number.isFinite(now)) throw new RangeError("now must return a finite timestamp");
+    return now;
+  }
+}
+
+function compareEvictionOrder(
+  leftKey: string,
+  left: SearchSession,
+  rightKey: string,
+  right: SearchSession,
+): number {
+  if (left.updatedAt !== right.updatedAt) return left.updatedAt - right.updatedAt;
+  if (left.createdAt !== right.createdAt) return left.createdAt - right.createdAt;
+  return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
 }
 
 function cloneTrack(track: SpotifyTrack): SpotifyTrack {

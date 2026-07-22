@@ -126,6 +126,7 @@ test("limits queue items to 30 and assigns one-based positions", () => {
   });
 
   assert.equal(queue.currentlyPlaying?.type, "episode");
+  assert.equal(queue.totalItems, 35);
   assert.equal(queue.items.length, 30);
   assert.deepEqual(queue.items.map((item) => item.position), Array.from({ length: 30 }, (_, index) => index + 1));
   assert.equal(queue.items[0]?.id, "track-1");
@@ -156,8 +157,26 @@ test("adds conservative request attribution and cumulative wait estimates", () =
   assert.equal(queue.items[1]?.requestedByName, null);
   assert.equal(queue.items[1]?.requestedAt, null);
   assert.equal(queue.items[1]?.estimatedWaitMs, 300_123);
+  assert.equal(queue.totalItems, 2);
   assert.equal(queue.estimatedAt, "2026-07-21T06:00:00.000Z");
   assert.equal(queue.totalEstimatedWaitMs, 510_246);
+});
+
+test("calculates the total estimate from the complete queue projection", () => {
+  const queue = toQueueView(
+    {
+      currently_playing: episode(),
+      queue: Array.from({ length: 35 }, (_, index) => track(index + 1)),
+    },
+    {
+      currentRemainingMs: 1_000,
+      estimatedAt: "2026-07-21T06:00:00.000Z",
+    },
+  );
+
+  assert.equal(queue.totalItems, 35);
+  assert.equal(queue.items.length, 30);
+  assert.equal(queue.totalEstimatedWaitMs, 1_000 + (35 * 210_123));
 });
 
 test("maps devices and lets an explicit selection override the active device", () => {

@@ -12,7 +12,12 @@ const DEFAULT_MESSAGE_ID_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS = 10_000;
 const DEFAULT_REPLY_TIMEOUT_MS = 15_000;
 const DEFAULT_CONNECTION_STATE_POLL_MS = 1_000;
+const DEFAULT_MAX_QUEUED_MESSAGES = 100;
+const DEFAULT_BUSY_REPLY_COOLDOWN_MS = 60_000;
+const DEFAULT_MAX_BUSY_REPLY_TASKS = 4;
+const OVERLOAD_LOG_SUMMARY_INTERVAL_MS = 60_000;
 const DEFAULT_FAILURE_REPLY = "这次操作失败了，请稍后再试。";
+const DEFAULT_BUSY_REPLY = "当前点歌请求较多，请稍后再试。";
 
 export type DingTalkCommandContext = CommandContext & {
   /** DingTalk conversation ID, used to isolate state between groups. */
@@ -35,6 +40,7 @@ export interface DingTalkConnectionState {
   connected: boolean;
   reconnecting: boolean;
   queuedMessages: number;
+  droppedMessages: number;
   status: DingTalkConnectionStatus;
 }
 
@@ -48,6 +54,9 @@ export type DingTalkEventCode =
   | "DINGTALK_CONNECTION_STOP_WARNING"
   | "DINGTALK_CONNECTION_STOPPED"
   | "DINGTALK_MESSAGE_DROPPED_STOPPED"
+  | "DINGTALK_MESSAGE_OVERLOAD"
+  | "DINGTALK_MESSAGE_OVERLOAD_SUMMARY"
+  | "DINGTALK_BUSY_REPLY_FAILED"
   | "DINGTALK_MESSAGE_PROCESS_UNEXPECTED_FAILURE"
   | "DINGTALK_ACK_MISSING_MESSAGE_ID"
   | "DINGTALK_ACK_FAILED"
@@ -106,6 +115,12 @@ export interface DingTalkBotOptions {
   replyTimeoutMs?: number;
   failureReply?: string;
   connectionStatePollMs?: number;
+  /** Maximum number of commands executing or waiting in the serial business queue. */
+  maxQueuedMessages?: number;
+  /** Minimum interval between overload replies in the same conversation. */
+  busyReplyCooldownMs?: number;
+  /** Caps overload webhook work independently from the business queue. */
+  maxBusyReplyTasks?: number;
   /** Primarily useful for deterministic tests. */
   fetch?: typeof globalThis.fetch;
   /** Inject an already-created client in tests or an embedding application. */
@@ -130,6 +145,13 @@ interface RobotTextMessage {
 
 interface WebhookResult {
   errcode?: unknown;
+}
+
+interface OverloadLogState {
+  startedAt: number;
+  lastLoggedAt: number;
+  totalDrops: number;
+  suppressedDrops: number;
 }
 
 const defaultLogger: DingTalkBotLogger = {
@@ -165,14 +187,21 @@ export class DingTalkBot {
   private readonly replyTimeoutMs: number;
   private readonly failureReply: string;
   private readonly connectionStatePollMs: number;
+  private readonly maxQueuedMessages: number;
+  private readonly busyReplyCooldownMs: number;
+  private readonly maxBusyReplyTasks: number;
   private readonly baseSensitiveLogValues: readonly string[];
   private readonly seenMessageIds = new Map<string, number>();
+  private readonly busyReplyNextAllowedAt = new Map<string, number>();
+  private readonly busyReplyTasks = new Set<Promise<void>>();
 
   private processingTail: Promise<void> = Promise.resolve();
   private connectPromise: Promise<void> | undefined;
   private connectionStateTimer: ReturnType<typeof setInterval> | undefined;
   private acceptingMessages = false;
   private pendingMessages = 0;
+  private droppedMessages = 0;
+  private overloadLogState: OverloadLogState | undefined;
   private lastConnectionStatus: DingTalkConnectionStatus = "stopped";
   private hasConnected = false;
   private outageStartedAt: number | undefined;
@@ -206,6 +235,21 @@ export class DingTalkBot {
       options.connectionStatePollMs,
       DEFAULT_CONNECTION_STATE_POLL_MS,
       "connectionStatePollMs",
+    );
+    this.maxQueuedMessages = positiveInteger(
+      options.maxQueuedMessages,
+      DEFAULT_MAX_QUEUED_MESSAGES,
+      "maxQueuedMessages",
+    );
+    this.busyReplyCooldownMs = positiveInteger(
+      options.busyReplyCooldownMs,
+      DEFAULT_BUSY_REPLY_COOLDOWN_MS,
+      "busyReplyCooldownMs",
+    );
+    this.maxBusyReplyTasks = positiveInteger(
+      options.maxBusyReplyTasks,
+      DEFAULT_MAX_BUSY_REPLY_TASKS,
+      "maxBusyReplyTasks",
     );
     this.failureReply = options.failureReply ?? DEFAULT_FAILURE_REPLY;
     this.baseSensitiveLogValues = [options.clientId, options.clientSecret].filter(
@@ -250,6 +294,7 @@ export class DingTalkBot {
       connected: this.connected,
       reconnecting: this.reconnecting,
       queuedMessages: this.pendingMessages,
+      droppedMessages: this.droppedMessages,
       status,
     };
   }
@@ -328,7 +373,12 @@ export class DingTalkBot {
     const connecting = this.connectPromise;
     if (connecting) await connecting.catch(() => undefined);
     await this.processingTail;
+    if (this.busyReplyTasks.size > 0) {
+      await Promise.allSettled([...this.busyReplyTasks]);
+    }
     this.seenMessageIds.clear();
+    this.busyReplyNextAllowedAt.clear();
+    this.overloadLogState = undefined;
     this.lastConnectionStatus = "stopped";
     this.outageStartedAt = undefined;
 
@@ -354,6 +404,11 @@ export class DingTalkBot {
       return;
     }
 
+    if (this.pendingMessages >= this.maxQueuedMessages) {
+      this.handleOverloadedMessage(event, streamMessageId);
+      return;
+    }
+
     this.pendingMessages += 1;
     const process = async (): Promise<void> => {
       try {
@@ -371,6 +426,7 @@ export class DingTalkBot {
         );
       } finally {
         this.pendingMessages -= 1;
+        if (this.pendingMessages === 0) this.finishOverloadLogEpisode();
       }
     };
 
@@ -378,6 +434,149 @@ export class DingTalkBot {
     // can never poison the queue or allow later commands to overtake it.
     this.processingTail = this.processingTail.then(process, process);
   };
+
+  private handleOverloadedMessage(
+    event: DWClientDownStream,
+    streamMessageId: string | undefined,
+  ): void {
+    this.droppedMessages += 1;
+
+    let message: RobotTextMessage | undefined;
+    try {
+      message = parseRobotTextMessage(event.data);
+    } catch {
+      // The callback is already ACKed and intentionally excluded from the
+      // business queue. Malformed overload traffic must not create a second
+      // per-message log stream.
+    }
+
+    const sensitiveValues = compactSensitiveValues(
+      streamMessageId,
+      message?.msgId,
+      message?.conversationId,
+      message?.senderStaffId,
+      message?.senderId,
+      message?.sessionWebhook,
+    );
+    this.recordOverloadDrop(streamMessageId, message?.conversationId, sensitiveValues);
+    if (message) this.scheduleBusyReply(message, streamMessageId, sensitiveValues);
+  }
+
+  private recordOverloadDrop(
+    streamMessageId: string | undefined,
+    conversationId: string | undefined,
+    sensitiveValues: readonly string[],
+  ): void {
+    const now = this.now();
+    const state = this.overloadLogState;
+    if (!state) {
+      this.overloadLogState = {
+        startedAt: now,
+        lastLoggedAt: now,
+        totalDrops: 1,
+        suppressedDrops: 0,
+      };
+      this.safeLog(
+        "warn",
+        "DINGTALK_MESSAGE_OVERLOAD",
+        "钉钉业务队列已满，开始丢弃新消息",
+        {
+          streamMessageId,
+          conversationId,
+          queuedMessages: this.pendingMessages,
+          maxQueuedMessages: this.maxQueuedMessages,
+          droppedMessages: this.droppedMessages,
+        },
+        sensitiveValues,
+      );
+      return;
+    }
+
+    state.totalDrops += 1;
+    state.suppressedDrops += 1;
+    if (now - state.lastLoggedAt < OVERLOAD_LOG_SUMMARY_INTERVAL_MS) return;
+    this.logOverloadSummary(false);
+  }
+
+  private finishOverloadLogEpisode(): void {
+    if (!this.overloadLogState) return;
+    this.logOverloadSummary(true);
+    this.overloadLogState = undefined;
+  }
+
+  private logOverloadSummary(recovered: boolean): void {
+    const state = this.overloadLogState;
+    if (!state) return;
+    if (state.suppressedDrops === 0) return;
+
+    const now = this.now();
+    this.safeLog(
+      "warn",
+      "DINGTALK_MESSAGE_OVERLOAD_SUMMARY",
+      recovered ? "钉钉业务队列已恢复接收" : "钉钉业务队列过载汇总",
+      {
+        recovered,
+        queuedMessages: this.pendingMessages,
+        maxQueuedMessages: this.maxQueuedMessages,
+        droppedMessages: this.droppedMessages,
+        droppedInEpisode: state.totalDrops,
+        droppedSinceLastLog: state.suppressedDrops,
+        overloadDurationMs: Math.max(0, now - state.startedAt),
+      },
+    );
+    state.lastLoggedAt = now;
+    state.suppressedDrops = 0;
+  }
+
+  private scheduleBusyReply(
+    message: RobotTextMessage,
+    streamMessageId: string | undefined,
+    sensitiveValues: readonly string[],
+  ): void {
+    const now = this.now();
+    for (const [conversationId, nextAllowedAt] of this.busyReplyNextAllowedAt) {
+      if (nextAllowedAt <= now) this.busyReplyNextAllowedAt.delete(conversationId);
+    }
+
+    const nextAllowedAt = this.busyReplyNextAllowedAt.get(message.conversationId);
+    if (nextAllowedAt !== undefined && nextAllowedAt > now) return;
+    // Busy notices must not become a second unbounded request queue when many
+    // unrelated groups overload the bot at once. The message is already ACKed.
+    if (this.busyReplyTasks.size >= this.maxBusyReplyTasks) return;
+
+    let webhook: URL;
+    try {
+      webhook = validateDingTalkSessionWebhook(message.sessionWebhook);
+    } catch {
+      return;
+    }
+
+    // Reserve the conversation's cooldown before any network work begins, so
+    // bursts cannot race multiple busy replies into flight.
+    this.busyReplyNextAllowedAt.set(
+      message.conversationId,
+      now + this.busyReplyCooldownMs,
+    );
+
+    const task = this.sendReply(webhook, DEFAULT_BUSY_REPLY, message.senderStaffId)
+      .catch((error: unknown) => {
+        this.safeLog(
+          "warn",
+          "DINGTALK_BUSY_REPLY_FAILED",
+          "发送钉钉繁忙提示失败",
+          {
+            streamMessageId,
+            conversationId: message.conversationId,
+            ...errorMetadata(error),
+          },
+          sensitiveValues,
+        );
+      })
+      .finally(() => {
+        this.busyReplyTasks.delete(task);
+      });
+    this.busyReplyTasks.add(task);
+  }
 
   private acknowledge(event: DWClientDownStream): void {
     const messageId = nonEmptyString(event.headers?.messageId);

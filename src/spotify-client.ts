@@ -27,6 +27,7 @@ import type {
   SpotifyQueue,
   SpotifyTrack,
 } from "./spotify-types.js";
+import { parseSpotifyTrackReference } from "./spotify-track-reference.js";
 import { SpotifyTokenStore, type StoredSpotifyToken } from "./token-store.js";
 
 const SPOTIFY_API = "https://api.spotify.com/v1";
@@ -561,19 +562,7 @@ export class SpotifyClient {
 }
 
 export function parseSpotifyTrackId(input: string): string | undefined {
-  const uriMatch = input.match(/(?:^|\s)spotify:track:([A-Za-z0-9]{10,32})(?:\s|$)/i);
-  if (uriMatch?.[1]) return uriMatch[1];
-
-  try {
-    const url = new URL(input);
-    if (url.hostname !== "open.spotify.com") return undefined;
-    const parts = url.pathname.split("/").filter(Boolean);
-    const trackIndex = parts.findIndex((part) => part === "track");
-    const id = trackIndex >= 0 ? parts[trackIndex + 1] : undefined;
-    return id && /^[A-Za-z0-9]{10,32}$/.test(id) ? id : undefined;
-  } catch {
-    return undefined;
-  }
+  return parseSpotifyTrackReference(input) ?? undefined;
 }
 
 function withDevice(path: string, device: SpotifyDevice): string {

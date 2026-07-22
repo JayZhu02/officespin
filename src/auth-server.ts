@@ -6,15 +6,12 @@ import { fileURLToPath } from "node:url";
 
 import type { AppConfig } from "./config.js";
 import type {
-  BotConnectionView,
   DevicesResponse,
-  JukeboxSnapshot,
   PlayerAction,
   PlayerResponse,
   QueueView,
   RuntimeInfoView,
   SpotifyRuntimeMetricsView,
-  StaleResource,
   StorageHealthView,
   SyncState,
 } from "./control-api.js";
@@ -22,8 +19,13 @@ import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { UserVisibleError } from "./errors.js";
 import { toDeviceViews, toPlaybackView, toQueueView } from "./player-view.js";
 import type { RequestLedger } from "./request-ledger.js";
+import {
+  botConnectionView,
+  JukeboxSnapshotService,
+  selectEffectiveDeviceId,
+  syncStateView,
+} from "./snapshot-service.js";
 import type { SpotifyClient } from "./spotify-client.js";
-import type { SpotifyDevice, SpotifyPlaybackState, SpotifyQueue } from "./spotify-types.js";
 
 const STATE_COOKIE = "spotify_oauth_state";
 const STATE_TTL_MS = 10 * 60 * 1_000;
@@ -92,6 +94,7 @@ export class AuthServer {
   private readonly getDingTalkState?: () => DingTalkConnectionState;
   private readonly runtime: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
   private readonly now: () => number;
+  private readonly snapshotService: JukeboxSnapshotService;
   private readonly oauthStates = new Map<string, number>();
   private server?: Server;
   private startPromise?: Promise<void>;
@@ -110,6 +113,12 @@ export class AuthServer {
     this.requestLedger = options.requestLedger;
     this.getDingTalkState = options.getDingTalkState;
     this.now = options.now ?? Date.now;
+    this.snapshotService = new JukeboxSnapshotService(spotify, {
+      configuredDeviceName: config.spotify.deviceName,
+      requestHistory: options.requestLedger,
+      getDingTalkState: options.getDingTalkState,
+      now: this.now,
+    });
     this.runtime = options.runtime ?? {
       releaseId: config.runtime?.releaseId ?? "dev",
       startedAt: new Date(this.now()).toISOString(),
@@ -264,12 +273,12 @@ export class AuthServer {
     if (url.pathname === "/health") {
       requireMethod(request, response, ["GET"]);
       const spotifyAuthorized = this.spotify.isAuthorized();
-      const spotifySync = syncStateFor(this.spotify);
-      const dingtalk = dingTalkStateFor(this.getDingTalkState);
+      const spotifySync = syncStateView(this.spotify, this.now);
+      const dingtalk = botConnectionView(this.getDingTalkState);
       const storage = storageHealthFor(this.requestLedger);
       const degraded = !spotifyAuthorized
         || syncIsDependencyDegraded(spotifySync)
-        || Boolean(dingtalk && !dingtalk.connected)
+        || Boolean(dingtalk && (!dingtalk.connected || dingtalk.reconnecting))
         || storage.status === "degraded";
       sendJson(response, 200, {
         ok: true,
@@ -327,55 +336,7 @@ export class AuthServer {
   ): Promise<void> {
     if (url.pathname === "/api/snapshot") {
       requireApiMethod(request, response, ["GET"]);
-      if (!this.spotify.isAuthorized()) {
-        const generatedAt = new Date(this.now()).toISOString();
-        const result: JukeboxSnapshot = {
-          schemaVersion: 1,
-          generatedAt,
-          authorized: false,
-          playback: null,
-          queue: toQueueView(),
-          devices: [],
-          selectedDeviceId: null,
-          sync: syncStateFor(this.spotify),
-          bot: dingTalkStateFor(this.getDingTalkState),
-        };
-        sendJson(response, 200, result);
-        return;
-      }
-
-      const [playbackResult, queueResult, devicesResult] = await Promise.allSettled([
-        this.spotify.getPlaybackState(),
-        this.spotify.getQueue(),
-        this.spotify.getDevices(),
-      ]);
-      const generatedAt = new Date(this.now()).toISOString();
-      const playback = settledValue(playbackResult);
-      const queue = settledValue(queueResult);
-      const devices = settledValue(devicesResult) ?? [];
-      const selectedDeviceId = effectiveDeviceId(
-        devices,
-        this.spotify.getSelectedDeviceId(),
-        this.config.spotify.deviceName,
-      );
-      const failedResources: StaleResource[] = [];
-      if (playbackResult.status === "rejected") failedResources.push("playback");
-      if (queueResult.status === "rejected") failedResources.push("queue");
-      if (devicesResult.status === "rejected") failedResources.push("devices");
-      const result: JukeboxSnapshot = {
-        schemaVersion: 1,
-        generatedAt,
-        authorized: true,
-        playback: playbackResult.status === "fulfilled"
-          ? toPlaybackView(playback, selectedDeviceId)
-          : null,
-        queue: queue ? this.toQueueView(queue, playback, generatedAt) : toQueueView(),
-        devices: toDeviceViews(devices, selectedDeviceId),
-        selectedDeviceId,
-        sync: syncStateWithReadFailures(syncStateFor(this.spotify), failedResources),
-        bot: dingTalkStateFor(this.getDingTalkState),
-      };
-      sendJson(response, 200, result);
+      sendJson(response, 200, await this.snapshotService.getSnapshot());
       return;
     }
 
@@ -410,7 +371,7 @@ export class AuthServer {
         return;
       }
       const queue = await this.spotify.getQueue();
-      const result: QueueView = this.toQueueView(queue);
+      const result: QueueView = this.snapshotService.queueView(queue);
       sendJson(response, 200, result);
       return;
     }
@@ -423,7 +384,7 @@ export class AuthServer {
         return;
       }
       const devices = await this.spotify.getDevices();
-      const selectedDeviceId = effectiveDeviceId(
+      const selectedDeviceId = selectEffectiveDeviceId(
         devices,
         this.spotify.getSelectedDeviceId(),
         this.config.spotify.deviceName,
@@ -504,21 +465,6 @@ export class AuthServer {
     }
 
     sendJson(response, 404, { error: "NOT_FOUND", message: "没有找到这个播放器接口。" });
-  }
-
-  private toQueueView(
-    queue: SpotifyQueue,
-    playback?: SpotifyPlaybackState,
-    estimatedAt?: string,
-  ): QueueView {
-    // Attribute against the complete upstream queue first. Slicing first can
-    // incorrectly turn a duplicate URI after item 30 into a unique match.
-    const attributions = this.requestLedger?.matchQueueRequests(queue.queue);
-    return toQueueView(queue, {
-      attributions,
-      currentRemainingMs: playbackRemainingMs(playback),
-      estimatedAt,
-    });
   }
 
   private async serveWebAsset(
@@ -819,66 +765,6 @@ function normalizeListenHost(host: string): string {
   return normalized;
 }
 
-function syncStateFor(spotify: ControlSpotifyClient): SyncState {
-  if (spotify.getSyncState) {
-    const raw = spotify.getSyncState() as ReturnType<NonNullable<ControlSpotifyClient["getSyncState"]>>
-      & Partial<SyncState>;
-    const lastSuccessfulAt = raw.lastSuccessfulAt ?? null;
-    const resourceLastSuccessfulAt = raw.resourceLastSuccessfulAt ?? {
-      playback: lastSuccessfulAt,
-      queue: lastSuccessfulAt,
-      devices: lastSuccessfulAt,
-    };
-    return {
-      status: raw.status,
-      lastSuccessfulAt,
-      resourceLastSuccessfulAt,
-      nextCheckAt: raw.nextCheckAt ?? null,
-      nextRetryAt: raw.nextRetryAt,
-      consecutiveFailures: raw.consecutiveFailures,
-      staleResources: raw.staleResources,
-    };
-  }
-  const authorized = spotify.isAuthorized();
-  const lastSuccessfulAt = authorized ? new Date().toISOString() : null;
-  return {
-    status: authorized ? "fresh" : "stale",
-    lastSuccessfulAt,
-    resourceLastSuccessfulAt: {
-      playback: lastSuccessfulAt,
-      queue: lastSuccessfulAt,
-      devices: lastSuccessfulAt,
-    },
-    nextCheckAt: null,
-    nextRetryAt: null,
-    consecutiveFailures: 0,
-    staleResources: authorized ? [] : ["playback", "queue", "devices"],
-  };
-}
-
-function dingTalkStateFor(
-  provider: (() => DingTalkConnectionState) | undefined,
-): BotConnectionView | null {
-  if (!provider) return null;
-  try {
-    const state = provider();
-    const droppedMessages = "droppedMessages" in state
-      && typeof state.droppedMessages === "number"
-      && Number.isFinite(state.droppedMessages)
-      ? Math.max(0, Math.trunc(state.droppedMessages))
-      : 0;
-    return { ...state, droppedMessages };
-  } catch {
-    return {
-      connected: false,
-      reconnecting: false,
-      queuedMessages: 0,
-      droppedMessages: 0,
-      status: "disconnected",
-    };
-  }
-}
-
 function runtimeMetricsFor(spotify: ControlSpotifyClient): SpotifyRuntimeMetricsView {
   try {
     const metrics = spotify.getRuntimeMetrics?.();
@@ -894,19 +780,6 @@ function runtimeMetricsFor(spotify: ControlSpotifyClient): SpotifyRuntimeMetrics
     circuitRejections: 0,
     connectivityChecks: 0,
     recoveryProbes: 0,
-  };
-}
-
-function syncStateWithReadFailures(
-  sync: SyncState,
-  failedResources: readonly StaleResource[],
-): SyncState {
-  if (failedResources.length === 0) return sync;
-  const staleResources = [...new Set([...sync.staleResources, ...failedResources])];
-  return {
-    ...sync,
-    status: sync.status === "fresh" ? "stale" : sync.status,
-    staleResources,
   };
 }
 
@@ -939,39 +812,6 @@ function storageHealthFor(
       consecutiveFailures: 1,
     };
   }
-}
-
-function settledValue<T>(result: PromiseSettledResult<T>): T | undefined {
-  return result.status === "fulfilled" ? result.value : undefined;
-}
-
-function playbackRemainingMs(playback?: SpotifyPlaybackState): number | null {
-  if (!playback?.item) return null;
-  const durationMs = Number.isFinite(playback.item.duration_ms)
-    ? Math.max(0, Math.trunc(playback.item.duration_ms))
-    : 0;
-  const progressMs = Number.isFinite(playback.progress_ms)
-    ? Math.max(0, Math.trunc(playback.progress_ms ?? 0))
-    : 0;
-  return Math.max(0, durationMs - progressMs);
-}
-
-function effectiveDeviceId(
-  devices: readonly SpotifyDevice[],
-  explicitlySelectedId: string | undefined,
-  configuredName: string | undefined,
-): string | null {
-  const usableDevices = devices.filter((device) => device.id && !device.is_restricted);
-  if (explicitlySelectedId) return explicitlySelectedId;
-
-  if (configuredName) {
-    return usableDevices.find(
-      (device) => device.name.localeCompare(configuredName, undefined, { sensitivity: "accent" }) === 0,
-    )?.id ?? null;
-  }
-
-  return usableDevices.find((device) => device.is_active)?.id
-    ?? (usableDevices.length === 1 ? usableDevices[0]?.id ?? null : null);
 }
 
 function assertLoopbackHost(host: string): void {

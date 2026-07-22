@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { parseCommand } from "../src/commands.js";
+import { helpText, parseCommand } from "../src/commands.js";
 
 test("parses Chinese song requests and playback commands", () => {
   assert.deepEqual(parseCommand("点歌 晴天 周杰伦"), {
@@ -60,6 +60,21 @@ test("parses bare and labelled search-result selections", () => {
   assert.deepEqual(parseCommand("1"), { kind: "select", index: 1 });
   assert.deepEqual(parseCommand("选择 2"), { kind: "select", index: 2 });
   assert.deepEqual(parseCommand("第3首"), { kind: "select", index: 3 });
+});
+
+test("parses status and search-selection cancellation without swallowing song titles", () => {
+  assert.deepEqual(parseCommand("状态"), { kind: "status" });
+  assert.deepEqual(parseCommand("status"), { kind: "status" });
+  assert.deepEqual(parseCommand("取消选择"), { kind: "cancelSelection" });
+  assert.deepEqual(parseCommand("取消"), { kind: "cancelSelection" });
+  assert.deepEqual(parseCommand("点歌 取消"), { kind: "request", query: "取消" });
+  assert.deepEqual(parseCommand("搜索 取消"), { kind: "search", query: "取消" });
+});
+
+test("lists status and cancellation in help", () => {
+  const help = helpText(false);
+  assert.match(help, /状态/);
+  assert.match(help, /取消选择/);
 });
 
 test("parses volume limits and rejects malformed or out-of-range volume", () => {
