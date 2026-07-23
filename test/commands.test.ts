@@ -20,6 +20,8 @@ test("parses Chinese song requests and playback commands", () => {
   assert.deepEqual(parseCommand("我的点歌"), { kind: "mine" });
   assert.deepEqual(parseCommand("我的"), { kind: "mine" });
   assert.deepEqual(parseCommand("额度"), { kind: "mine" });
+  assert.deepEqual(parseCommand("我的ID"), { kind: "identity" });
+  assert.deepEqual(parseCommand("用户 id"), { kind: "identity" });
 });
 
 test("strips a leading @ mention, slash, whitespace, and zero-width characters", () => {
@@ -38,6 +40,13 @@ test("treats Spotify track URLs as song requests", () => {
     kind: "request",
     query: localizedUrl,
   });
+});
+
+test("treats 网易云 and QQ music track URLs as song requests", () => {
+  const netease = "https://music.163.com/song?id=185709";
+  const qq = "https://y.qq.com/n/ryqq/songDetail/003aAYrm3GE0Ac";
+  assert.deepEqual(parseCommand(netease), { kind: "request", query: netease });
+  assert.deepEqual(parseCommand(qq), { kind: "request", query: qq });
 });
 
 test("parses search commands with song, artist, and album terms", () => {
@@ -75,6 +84,9 @@ test("lists status and cancellation in help", () => {
   const help = helpText(false);
   assert.match(help, /状态/);
   assert.match(help, /取消选择/);
+  assert.match(help, /网易云/);
+  assert.match(help, /QQ 音乐/);
+  assert.match(help, /我的ID/);
 });
 
 test("parses volume limits and rejects malformed or out-of-range volume", () => {

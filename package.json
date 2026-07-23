@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "DingBeat: a DingTalk-powered office jukebox for Spotify Connect.",
+  "description": "DingBeat: a DingTalk and Feishu jukebox with a local Web admin, multi-source music discovery, and Spotify Connect playback.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/JayZhu02/dingbeat-jukebox.git"
@@ -14,9 +14,14 @@
   "homepage": "https://github.com/JayZhu02/dingbeat-jukebox#readme",
   "keywords": [
     "dingtalk",
+    "feishu",
+    "lark",
     "spotify",
+    "netease-cloud-music",
+    "qq-music",
     "jukebox",
-    "office-music"
+    "office-music",
+    "web-admin"
   ],
   "type": "module",
   "engines": {
@@ -49,6 +54,7 @@
     "verify:release": "node scripts/verify-release.mjs"
   },
   "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.71.1",
     "axios": "^1.18.1",
     "dingtalk-stream": "2.1.6-beta.1",
     "dotenv": "^17.4.2",

@@ -25,3 +25,115 @@ export type WebJukeboxSnapshot = Omit<JukeboxSnapshot, "queue"> & {
 };
 
 export type DeviceIssue = "no-device" | "select-device" | "offline" | "restricted" | null;
+
+export type AppView = "player" | "settings";
+
+export type ChatPlatformId = "dingtalk" | "feishu";
+
+export type SecretSource = "environment" | "web" | "unset";
+
+export type AdminSecretField =
+  | "dingtalk.clientSecret"
+  | "feishu.appSecret"
+  | "spotify.clientSecret";
+
+export interface AdminSecretDescriptor {
+  configured: boolean;
+  source: SecretSource;
+  environmentConfigured?: boolean;
+}
+
+export type SecretOperation =
+  | { mode: "keep" }
+  | { mode: "replace"; value: string }
+  | { mode: "inherit" }
+  | { mode: "clear" };
+
+export interface FeishuAdminSettings {
+  appId: string;
+  requireMention: boolean;
+  allowDirectMessages: boolean;
+  adminOpenIds: string[];
+}
+
+export interface DingTalkAdminSettings {
+  clientId: string;
+  adminIds: string[];
+  queueLimit: number;
+  busyCooldownSeconds: number;
+}
+
+export interface SpotifyAdminSettings {
+  clientId: string;
+  deviceName: string;
+  proxyUrl: string;
+}
+
+export interface RequestPolicyAdminSettings {
+  allowExplicit: boolean;
+  deduplicateWindowMinutes: number;
+  searchSessionMinutes: number;
+}
+
+export interface AdminEditableSettings {
+  activeChatPlatform: ChatPlatformId;
+  feishu: FeishuAdminSettings;
+  dingtalk: DingTalkAdminSettings;
+  spotify: SpotifyAdminSettings;
+  requestPolicy: RequestPolicyAdminSettings;
+}
+
+export interface ChatPlatformStatus {
+  platform: ChatPlatformId;
+  active: boolean;
+  connected: boolean;
+  reconnecting?: boolean;
+  message?: string | null;
+}
+
+export interface AdminBootstrapView {
+  host: string;
+  port: number;
+  dataDir: string;
+  logDir: string;
+}
+
+export interface AdminRuntimeView {
+  appVersion?: string;
+  nodeVersion?: string;
+  uptimeSeconds?: number;
+  environment?: string;
+}
+
+export interface AdminSettingsResponse {
+  schemaVersion: 1;
+  revision: number;
+  settings: AdminEditableSettings;
+  secrets: Partial<Record<AdminSecretField, AdminSecretDescriptor>>;
+  platforms: ChatPlatformStatus[];
+  bootstrap: AdminBootstrapView;
+  runtime?: AdminRuntimeView;
+  runtimeApplication?: {
+    status: "applied" | "restart_required";
+    message: string | null;
+  };
+  spotifyAuthorized: boolean;
+}
+
+export type AdminSecretOperations = Partial<Record<AdminSecretField, SecretOperation>>;
+
+export interface UpdateAdminSettingsRequest {
+  revision: number;
+  settings: AdminEditableSettings;
+  secrets: AdminSecretOperations;
+}
+
+export interface TestChatPlatformRequest {
+  settings: AdminEditableSettings;
+  secrets: AdminSecretOperations;
+}
+
+export interface TestChatPlatformResponse {
+  ok: boolean;
+  message: string;
+}

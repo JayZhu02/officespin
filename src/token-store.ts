@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 
@@ -39,6 +39,15 @@ export class SpotifyTokenStore {
       mode: 0o600,
     });
     await rename(temporaryPath, this.filePath);
+  }
+
+  async clear(): Promise<void> {
+    try {
+      await unlink(this.filePath);
+    } catch (error) {
+      if (isNodeError(error) && error.code === "ENOENT") return;
+      throw new Error(`无法清除 Spotify token：${String(error)}`, { cause: error });
+    }
   }
 }
 

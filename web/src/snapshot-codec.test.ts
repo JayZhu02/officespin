@@ -20,6 +20,38 @@ describe("snapshot codec", () => {
     });
   });
 
+  it("decodes a Feishu bot platform", () => {
+    const snapshot = jukeboxSnapshot();
+    const input = {
+      ...snapshot,
+      bot: {
+        ...snapshot.bot,
+        platform: "feishu",
+      },
+    };
+
+    expect(decodeJukeboxSnapshot(input).bot).toMatchObject({
+      platform: "feishu",
+      connected: true,
+      status: "connected",
+    });
+  });
+
+  it("rejects an unknown bot platform", () => {
+    const snapshot = jukeboxSnapshot();
+    const input = {
+      ...snapshot,
+      bot: {
+        ...snapshot.bot,
+        platform: "wechat",
+      },
+    };
+
+    expect(() => decodeJukeboxSnapshot(input)).toThrowError(
+      expect.objectContaining({ code: "INVALID_SNAPSHOT" }),
+    );
+  });
+
   it("rejects a future schema version with a safe error", () => {
     const input = { ...jukeboxSnapshot(), schemaVersion: 2 };
 

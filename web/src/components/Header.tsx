@@ -6,20 +6,25 @@ import {
   MessageCircleMore,
   Monitor,
   RefreshCw,
+  Settings2,
+  ShieldCheck,
+  SlidersHorizontal,
 } from "lucide-react";
 import { syncUiLabel, type SyncUiStatus } from "../sync-presentation";
-import type { BotConnectionView, DeviceView } from "../types";
+import type { AppView, BotConnectionView, DeviceView } from "../types";
 
 interface HeaderProps {
-  authorized: boolean | null;
-  devices: DeviceView[];
-  selectedDeviceId: string | null;
-  busyDeviceId: string | null;
-  devicesLoading: boolean;
-  syncStatus: SyncUiStatus;
-  bot: BotConnectionView | null;
-  deviceControlsDisabled: boolean;
-  onSelectDevice: (deviceId: string) => void;
+  activeView?: AppView;
+  authorized?: boolean | null;
+  devices?: DeviceView[];
+  selectedDeviceId?: string | null;
+  busyDeviceId?: string | null;
+  devicesLoading?: boolean;
+  syncStatus?: SyncUiStatus;
+  bot?: BotConnectionView | null;
+  deviceControlsDisabled?: boolean;
+  onSelectDevice?: (deviceId: string) => void;
+  onNavigate?: (view: AppView) => void;
 }
 
 function deviceType(type: string): string {
@@ -36,15 +41,17 @@ function deviceType(type: string): string {
 }
 
 export function Header({
-  authorized,
-  devices,
-  selectedDeviceId,
-  busyDeviceId,
-  devicesLoading,
-  syncStatus,
-  bot,
-  deviceControlsDisabled,
-  onSelectDevice,
+  activeView = "player",
+  authorized = null,
+  devices = [],
+  selectedDeviceId = null,
+  busyDeviceId = null,
+  devicesLoading = false,
+  syncStatus = "waiting",
+  bot = null,
+  deviceControlsDisabled = false,
+  onSelectDevice = () => undefined,
+  onNavigate,
 }: HeaderProps) {
   const selectedDevice = devices.find((device) => device.id === selectedDeviceId);
   const selectedDeviceOffline = Boolean(selectedDeviceId) && !selectedDevice;
@@ -56,13 +63,14 @@ export function Header({
       : "等待 Spotify 授权";
   const spotifyHealthy = authorized === true && (syncStatus === "fresh" || syncStatus === "recovered");
   const botHealthy = bot?.connected === true && !bot.reconnecting;
+  const botPlatformName = bot?.platform === "feishu" ? "飞书" : "钉钉";
   const botStatusText = bot === null
-    ? "钉钉未启动"
+    ? "聊天平台未启动"
     : bot.reconnecting
-      ? "钉钉重连中"
+      ? `${botPlatformName}重连中`
       : bot.connected
-        ? "钉钉已连接"
-        : "钉钉未连接";
+        ? `${botPlatformName}已连接`
+        : `${botPlatformName}未连接`;
   const botDetails = [
     botStatusText,
     bot && bot.queuedMessages > 0 ? `积压 ${bot.queuedMessages}` : null,
@@ -79,11 +87,24 @@ export function Header({
           : devices.length === 0
             ? "没有可用设备"
             : "请选择播放设备";
+  const interceptNavigation = (
+    event: React.MouseEvent<HTMLAnchorElement>,
+    view: AppView,
+  ) => {
+    if (!onNavigate || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    onNavigate(view);
+  };
 
   return (
     <header className="app-header">
       <div className="header-left">
-        <a className="brand" href="/" aria-label="叮歌台首页">
+        <a
+          className="brand"
+          href="/"
+          aria-label="叮歌台首页"
+          onClick={(event) => interceptNavigation(event, "player")}
+        >
           <span className="brand-mark" aria-hidden="true">
             <img src="/dingbeat-mark.svg" alt="" width="38" height="38" />
           </span>
@@ -92,7 +113,26 @@ export function Header({
           </span>
         </a>
 
-        <div className="header-statuses">
+        <nav className="app-navigation" aria-label="主导航">
+          <a
+            href="/"
+            aria-current={activeView === "player" ? "page" : undefined}
+            onClick={(event) => interceptNavigation(event, "player")}
+          >
+            <SlidersHorizontal size={15} strokeWidth={1.8} aria-hidden="true" />
+            播放台
+          </a>
+          <a
+            href="/settings"
+            aria-current={activeView === "settings" ? "page" : undefined}
+            onClick={(event) => interceptNavigation(event, "settings")}
+          >
+            <Settings2 size={15} strokeWidth={1.8} aria-hidden="true" />
+            设置
+          </a>
+        </nav>
+
+        {activeView === "player" ? <div className="header-statuses">
           <div
             className={`connection-state ${spotifyHealthy ? "is-online" : ""} ${authorized && !spotifyHealthy ? "has-error" : ""}`}
             title={statusText}
@@ -114,10 +154,10 @@ export function Header({
             {bot && bot.queuedMessages > 0 ? <strong>积压 {bot.queuedMessages}</strong> : null}
             {bot && bot.droppedMessages > 0 ? <strong>丢弃 {bot.droppedMessages}</strong> : null}
           </div>
-        </div>
+        </div> : null}
       </div>
 
-      <div className="header-tools">
+      {activeView === "player" ? <div className="header-tools">
         <span className="device-label">播放设备</span>
         <label
           className={`device-picker ${selectedDeviceOffline ? "has-warning" : ""}`}
@@ -172,7 +212,12 @@ export function Header({
           <RefreshCw size={19} strokeWidth={1.8} aria-hidden="true" />
           <span>{authorized ? "重新连接 Spotify" : "连接 Spotify"}</span>
         </a>
-      </div>
+      </div> : (
+        <div className="settings-header-note">
+          <ShieldCheck size={15} aria-hidden="true" />
+          本机管理
+        </div>
+      )}
     </header>
   );
 }
