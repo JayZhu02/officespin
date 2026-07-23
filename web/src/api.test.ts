@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, jukeboxApi } from "./api";
+import { adminApi, ApiError, jukeboxApi } from "./api";
+import type { AdminSettingsResponse, UpdateAdminSettingsRequest } from "./types";
 import { jukeboxSnapshot, nextTrack, playback } from "./test/fixtures";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -72,5 +73,109 @@ describe("jukeboxApi", () => {
       code: "SPOTIFY_RATE_LIMITED",
       message: "Spotify 请求过于频繁，请稍后重试。",
     });
+  });
+});
+
+const adminSettings: AdminSettingsResponse = {
+  schemaVersion: 1,
+  revision: 4,
+  settings: {
+    activeChatPlatform: "dingtalk",
+    feishu: {
+      appId: "cli_feishu",
+      requireMention: true,
+      allowDirectMessages: false,
+      adminOpenIds: ["ou_admin"],
+    },
+    dingtalk: {
+      clientId: "ding-client",
+      adminIds: ["manager"],
+      queueLimit: 120,
+      busyCooldownSeconds: 15,
+    },
+    spotify: {
+      clientId: "spotify-client",
+      deviceName: "办公室音箱",
+      proxyUrl: "",
+    },
+    requestPolicy: {
+      allowExplicit: false,
+      deduplicateWindowMinutes: 30,
+      searchSessionMinutes: 10,
+    },
+  },
+  secrets: {
+    "feishu.appSecret": { configured: true, source: "web" },
+    "dingtalk.clientSecret": { configured: true, source: "environment" },
+    "spotify.clientSecret": { configured: true, source: "environment" },
+  },
+  platforms: [
+    { platform: "dingtalk", active: true, connected: true },
+    { platform: "feishu", active: false, connected: false },
+  ],
+  bootstrap: {
+    host: "127.0.0.1",
+    port: 3000,
+    dataDir: "C:\\dingbeat\\data",
+    logDir: "C:\\dingbeat\\logs",
+  },
+  spotifyAuthorized: true,
+};
+
+describe("adminApi", () => {
+  it("loads the redacted settings document", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(adminSettings)));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(adminApi.getSettings()).resolves.toEqual(adminSettings);
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/settings", expect.objectContaining({
+      credentials: "same-origin",
+    }));
+  });
+
+  it("sends revisioned settings and write-only secret operations", async () => {
+    const response = { ...adminSettings, revision: 5 };
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(response)));
+    vi.stubGlobal("fetch", fetchMock);
+    const payload: UpdateAdminSettingsRequest = {
+      revision: 4,
+      settings: adminSettings.settings,
+      secrets: {
+        "feishu.appSecret": { mode: "replace", value: "new-secret" },
+        "spotify.clientSecret": { mode: "inherit" },
+      },
+    };
+
+    await adminApi.updateSettings(payload);
+    expect(fetchMock).toHaveBeenCalledWith("/api/admin/settings", expect.objectContaining({
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }));
+  });
+
+  it("tests a candidate platform configuration without activating it", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      ok: true,
+      message: "连接成功",
+    })));
+    vi.stubGlobal("fetch", fetchMock);
+    const payload = { settings: adminSettings.settings, secrets: {} };
+
+    await adminApi.testChatPlatform("feishu", payload);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/admin/chat-platforms/feishu/test",
+      expect.objectContaining({ method: "POST", body: JSON.stringify(payload) }),
+    );
+  });
+
+  it("activates a platform against the latest revision", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify(adminSettings)));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await adminApi.activateChatPlatform("dingtalk", 9);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/admin/chat-platforms/dingtalk/activate",
+      expect.objectContaining({ method: "POST", body: JSON.stringify({ revision: 9 }) }),
+    );
   });
 });

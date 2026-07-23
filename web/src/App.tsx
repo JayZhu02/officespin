@@ -1,11 +1,13 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Header } from "./components/Header";
 import { NowPlaying } from "./components/NowPlaying";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
 import { QueueRail } from "./components/QueueRail";
+import { SettingsPage } from "./components/SettingsPage";
 import { SyncBanner } from "./components/SyncBanner";
 import { Toast } from "./components/Toast";
-import type { DeviceIssue, DeviceView, PlaybackView } from "./types";
+import type { AppView, DeviceIssue, DeviceView, PlaybackView } from "./types";
 import { useJukebox } from "./useJukebox";
 
 export function getDeviceIssue(
@@ -32,7 +34,13 @@ export function getDeviceIssue(
   return null;
 }
 
-export default function App() {
+export function resolveAppView(pathname: string): AppView {
+  return pathname === "/settings" || pathname.startsWith("/settings/")
+    ? "settings"
+    : "player";
+}
+
+function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
   const jukebox = useJukebox();
   const isAuthorized = jukebox.authorized === true;
   const hasResourceProblem = jukebox.playbackControlsDisabled
@@ -53,6 +61,7 @@ export default function App() {
   return (
     <div className="app-shell">
       <Header
+        activeView="player"
         authorized={jukebox.authorized}
         devices={jukebox.devices}
         selectedDeviceId={jukebox.selectedDeviceId}
@@ -62,6 +71,7 @@ export default function App() {
         bot={jukebox.bot}
         deviceControlsDisabled={jukebox.deviceControlsDisabled}
         onSelectDevice={(deviceId) => void jukebox.selectDevice(deviceId)}
+        onNavigate={onNavigate}
       />
 
       {showSyncBanner ? (
@@ -122,4 +132,32 @@ export default function App() {
       <Toast toast={jukebox.toast} onDismiss={jukebox.dismissToast} />
     </div>
   );
+}
+
+export default function App() {
+  const [activeView, setActiveView] = useState<AppView>(() => resolveAppView(window.location.pathname));
+
+  useEffect(() => {
+    const onPopState = () => setActiveView(resolveAppView(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const navigate = (view: AppView) => {
+    const path = view === "settings" ? "/settings" : "/";
+    if (window.location.pathname !== path) window.history.pushState(null, "", path);
+    setActiveView(view);
+    window.scrollTo({ top: 0, behavior: "instant" });
+  };
+
+  if (activeView === "settings") {
+    return (
+      <div className="app-shell settings-app-shell">
+        <Header activeView="settings" onNavigate={navigate} />
+        <SettingsPage />
+      </div>
+    );
+  }
+
+  return <PlayerPage onNavigate={navigate} />;
 }

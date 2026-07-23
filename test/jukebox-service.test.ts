@@ -4,6 +4,7 @@ import test from "node:test";
 import type { AppConfig } from "../src/config.js";
 import { UserVisibleError } from "../src/errors.js";
 import { JukeboxService, formatDuration } from "../src/jukebox-service.js";
+import type { MusicCatalogPort } from "../src/music-catalog-router.js";
 import type { RequestLedger } from "../src/request-ledger.js";
 import type { SpotifyClient } from "../src/spotify-client.js";
 import type { SpotifyDevice, SpotifyTrack } from "../src/spotify-types.js";
@@ -96,6 +97,20 @@ test("allows a regular user to skip the current track", async () => {
 
   assert.equal(skipCalls, 1);
   assert.match(reply, /下一首/);
+});
+
+test("returns the platform-scoped sender id for administrator setup", async () => {
+  const service = new JukeboxService({} as SpotifyClient, permissiveLedger(), config);
+  const reply = await service.execute(
+    { kind: "identity" },
+    {
+      platform: "feishu",
+      userId: "ou_admin_candidate",
+      userName: "Admin",
+      conversationId: "feishu:oc_chat",
+    },
+  );
+  assert.equal(reply, "飞书 Open ID：ou_admin_candidate");
 });
 
 test("reports Spotify sync and DingTalk backlog without identifiers", async () => {
@@ -609,6 +624,50 @@ test("resolves a Spotify link directly without running a keyword search", async 
 
   assert.equal(resolveCalls, 1);
   assert.equal(searchCalls, 0);
+  assert.match(reply, /已加入播放队列/);
+});
+
+test("routes 网易云 links through the catalog matcher and reports their source", async () => {
+  const requested: SpotifyTrack = {
+    ...searchTrack("matched", "晴天", "周杰伦", "叶惠美"),
+    catalog_source: {
+      provider: "netease",
+      id: "185709",
+      name: "晴天",
+      artists: ["周杰伦"],
+      externalUrl: "https://music.163.com/song?id=185709",
+    },
+  };
+  let resolveCalls = 0;
+  const catalog: MusicCatalogPort = {
+    async resolveTrack() {
+      resolveCalls += 1;
+      return requested;
+    },
+    async searchTracks() {
+      throw new Error("not expected");
+    },
+  };
+  const spotify = {
+    async addToQueue() {
+      return device;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: [requested] };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config, { catalog });
+
+  const reply = await service.execute(
+    { kind: "request", query: "https://music.163.com/song?id=185709" },
+    { userId: "user-1", userName: "Alice" },
+  );
+
+  assert.equal(resolveCalls, 1);
+  assert.match(reply, /来源：网易云音乐（已匹配到 Spotify）/);
   assert.match(reply, /已加入播放队列/);
 });
 

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import type { AdminSettingsResponse } from "../src/admin-settings-service.js";
 import { AuthServer, type AuthServerOptions } from "../src/auth-server.js";
 import type { AppConfig } from "../src/config.js";
 import type { SyncState } from "../src/control-api.js";
@@ -49,6 +50,7 @@ function queuedTrack(index: number, uri = `spotify:track:${index}`): SpotifyTrac
 
 class FakeSpotify {
   readonly actions: string[] = [];
+  configured = true;
   selectedDeviceId?: string;
   failPlayback = false;
   failQueue = false;
@@ -71,6 +73,10 @@ class FakeSpotify {
 
   isAuthorized(): boolean {
     return true;
+  }
+
+  isConfigured(): boolean {
+    return this.configured;
   }
 
   createAuthorizationUrl(state: string): string {
@@ -145,6 +151,7 @@ async function withServer(
     status: "stopped" | "connecting" | "connected" | "reconnecting" | "disconnected";
   },
   requestLedger?: AuthServerOptions["requestLedger"],
+  adminSettings?: AuthServerOptions["adminSettings"],
 ): Promise<void> {
   const webRoot = await mkdtemp(path.join(os.tmpdir(), "jukebox-web-"));
   await mkdir(path.join(webRoot, "assets"));
@@ -158,6 +165,7 @@ async function withServer(
     webRoot,
     getDingTalkState,
     requestLedger,
+    adminSettings,
   });
 
   try {
@@ -169,6 +177,120 @@ async function withServer(
     await server.stop();
     await rm(webRoot, { recursive: true, force: true });
   }
+}
+
+interface AdminSettingsCall {
+  method: "get" | "update" | "test" | "activate";
+  platform?: "dingtalk" | "feishu";
+  body?: unknown;
+}
+
+function createAdminSettingsStub(): {
+  calls: AdminSettingsCall[];
+  response: AdminSettingsResponse;
+  service: NonNullable<AuthServerOptions["adminSettings"]>;
+} {
+  const calls: AdminSettingsCall[] = [];
+  const response: AdminSettingsResponse = {
+    schemaVersion: 1,
+    revision: 7,
+    settings: {
+      activeChatPlatform: "feishu",
+      feishu: {
+        appId: "cli_saved",
+        requireMention: true,
+        allowDirectMessages: true,
+        adminOpenIds: ["ou_admin"],
+      },
+      dingtalk: {
+        clientId: "ding-saved",
+        adminIds: ["ding-admin"],
+        queueLimit: 100,
+        busyCooldownSeconds: 60,
+      },
+      spotify: {
+        clientId: "spotify-saved",
+        deviceName: "Office Desktop",
+        proxyUrl: "",
+      },
+      requestPolicy: {
+        allowExplicit: false,
+        deduplicateWindowMinutes: 180,
+        searchSessionMinutes: 10,
+      },
+    },
+    secrets: {
+      "dingtalk.clientSecret": {
+        configured: true,
+        source: "environment",
+        environmentConfigured: true,
+      },
+      "feishu.appSecret": {
+        configured: true,
+        source: "web",
+        environmentConfigured: false,
+      },
+      "spotify.clientSecret": {
+        configured: false,
+        source: "unset",
+        environmentConfigured: false,
+      },
+    },
+    platforms: [
+      {
+        platform: "dingtalk",
+        active: false,
+        connected: false,
+        reconnecting: false,
+        message: null,
+      },
+      {
+        platform: "feishu",
+        active: true,
+        connected: true,
+        reconnecting: false,
+        message: null,
+      },
+    ],
+    bootstrap: {
+      host: "127.0.0.1",
+      port: 3000,
+      dataDir: "data",
+      logDir: "logs",
+    },
+    runtime: {
+      appVersion: "test",
+      nodeVersion: process.versions.node,
+      uptimeSeconds: 1,
+      environment: "test",
+    },
+    spotifyAuthorized: false,
+  };
+  const service = {
+    async getSettings(): Promise<AdminSettingsResponse> {
+      calls.push({ method: "get" });
+      return response;
+    },
+    async updateSettings(body: unknown): Promise<AdminSettingsResponse> {
+      calls.push({ method: "update", body });
+      return response;
+    },
+    async testChatPlatform(
+      platform: "dingtalk" | "feishu",
+      body: unknown,
+    ): Promise<{ ok: true; message: string }> {
+      calls.push({ method: "test", platform, body });
+      return { ok: true, message: `${platform} ok` };
+    },
+    async activateChatPlatform(
+      platform: "dingtalk" | "feishu",
+      body: unknown,
+    ): Promise<AdminSettingsResponse> {
+      calls.push({ method: "activate", platform, body });
+      return response;
+    },
+  } satisfies NonNullable<AuthServerOptions["adminSettings"]>;
+  return { calls, response, service };
 }
 
 test("serves the production console with a CSP that permits dynamic control styles", async () => {
@@ -415,6 +537,7 @@ test("reports degraded health without changing liveness status when DingTalk is 
       ok: boolean;
       status: string;
       dingtalk: {
+        platform: string;
         connected: boolean;
         reconnecting: boolean;
         queuedMessages: number;
@@ -424,6 +547,7 @@ test("reports degraded health without changing liveness status when DingTalk is 
     assert.equal(body.ok, true);
     assert.equal(body.status, "degraded");
     assert.deepEqual(body.dingtalk, {
+      platform: "dingtalk",
       connected: false,
       reconnecting: true,
       queuedMessages: 4,
@@ -459,6 +583,105 @@ test("accepts same-origin player actions and requires an Origin header", async (
     });
     assert.equal(missingOrigin.status, 403);
     assert.deepEqual(spotify.actions, ["next"]);
+  });
+});
+
+test("serves redacted admin settings through the management API", async () => {
+  const admin = createAdminSettingsStub();
+  await withServer(async (baseUrl) => {
+    const response = await fetch(`${baseUrl}/api/admin/settings`);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), admin.response);
+    assert.deepEqual(admin.calls, [{ method: "get" }]);
+  }, undefined, undefined, admin.service);
+});
+
+test("requires Origin for settings writes and forwards same-origin updates", async () => {
+  const admin = createAdminSettingsStub();
+  const update = {
+    revision: 7,
+    settings: {
+      spotify: { deviceName: "Office Phone" },
+    },
+    secrets: {},
+  };
+  await withServer(async (baseUrl) => {
+    const missingOrigin = await fetch(`${baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(update),
+    });
+    assert.equal(missingOrigin.status, 403);
+    assert.deepEqual(admin.calls, []);
+
+    const accepted = await fetch(`${baseUrl}/api/admin/settings`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: baseUrl,
+      },
+      body: JSON.stringify(update),
+    });
+    assert.equal(accepted.status, 200);
+    assert.deepEqual(await accepted.json(), admin.response);
+    assert.deepEqual(admin.calls, [{ method: "update", body: update }]);
+  }, undefined, undefined, admin.service);
+});
+
+test("forwards chat-platform test and activate management routes", async () => {
+  const admin = createAdminSettingsStub();
+  const testBody = {
+    settings: { appId: "cli_candidate" },
+    secrets: { appSecret: { mode: "keep" } },
+  };
+  const activateBody = { revision: 7 };
+  await withServer(async (baseUrl) => {
+    const tested = await fetch(
+      `${baseUrl}/api/admin/chat-platforms/feishu/test`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: baseUrl,
+        },
+        body: JSON.stringify(testBody),
+      },
+    );
+    assert.equal(tested.status, 200);
+    assert.deepEqual(await tested.json(), {
+      ok: true,
+      message: "feishu ok",
+    });
+
+    const activated = await fetch(
+      `${baseUrl}/api/admin/chat-platforms/dingtalk/activate`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: baseUrl,
+        },
+        body: JSON.stringify(activateBody),
+      },
+    );
+    assert.equal(activated.status, 200);
+    assert.deepEqual(await activated.json(), admin.response);
+    assert.deepEqual(admin.calls, [
+      { method: "test", platform: "feishu", body: testBody },
+      { method: "activate", platform: "dingtalk", body: activateBody },
+    ]);
+  }, undefined, undefined, admin.service);
+});
+
+test("shows the settings prompt when Spotify credentials are not configured", async () => {
+  await withServer(async (baseUrl, spotify) => {
+    spotify.configured = false;
+    const response = await fetch(`${baseUrl}/auth/spotify`);
+    assert.equal(response.status, 409);
+    const body = await response.text();
+    assert.match(body, /请先配置 Spotify/);
+    assert.match(body, /Client ID 和 Client Secret/);
+    assert.match(body, /href="\/settings"/);
   });
 });
 

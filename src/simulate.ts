@@ -2,6 +2,7 @@ import { parseCommand } from "./commands.js";
 import { loadConfig } from "./config.js";
 import { userMessage } from "./errors.js";
 import { JukeboxService } from "./jukebox-service.js";
+import { MusicCatalogRouter } from "./music-catalog-router.js";
 import { RequestLedger } from "./request-ledger.js";
 import { SpotifyClient } from "./spotify-client.js";
 import { SpotifyTokenStore } from "./token-store.js";
@@ -19,7 +20,9 @@ async function main(): Promise<void> {
   const ledger = new RequestLedger(config.dataDir, config.policy);
   await Promise.all([spotify.initialize(), ledger.initialize()]);
 
-  const jukebox = new JukeboxService(spotify, ledger, config);
+  const jukebox = new JukeboxService(spotify, ledger, config, {
+    catalog: new MusicCatalogRouter(spotify),
+  });
   const response = await jukebox.execute(parseCommand(rawCommand), {
     userId: "local-simulator",
     userName: "本地测试",

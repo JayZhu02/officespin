@@ -242,6 +242,33 @@ describe("device picker", () => {
     expect(screen.queryByText("钉钉重连中")).not.toBeInTheDocument();
   });
 
+  it("shows the active Feishu connection status", () => {
+    render(
+      <Header
+        authorized
+        devices={[activeDevice]}
+        selectedDeviceId={activeDevice.id}
+        busyDeviceId={null}
+        devicesLoading={false}
+        syncStatus="fresh"
+        bot={{
+          platform: "feishu",
+          connected: true,
+          reconnecting: false,
+          queuedMessages: 0,
+          droppedMessages: 0,
+          status: "connected",
+        }}
+        deviceControlsDisabled={false}
+        onSelectDevice={vi.fn()}
+      />,
+    );
+
+    const botStatus = screen.getByLabelText("飞书已连接");
+    expect(botStatus).toHaveClass("bot-connection-state", "is-online");
+    expect(screen.queryByText("钉钉已连接")).not.toBeInTheDocument();
+  });
+
   it("shows DingTalk reconnection, backlog, and dropped-message counts", () => {
     render(
       <Header

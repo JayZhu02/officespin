@@ -1,7 +1,14 @@
 import type { AppConfig } from "./config.js";
 import { type BotCommand, helpText } from "./commands.js";
+import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { UserVisibleError } from "./errors.js";
+import {
+  parseCatalogScopedQuery,
+  providerLabel,
+  type MusicCatalogPort,
+} from "./music-catalog-router.js";
+import { isMusicTrackReference } from "./music-track-reference.js";
 import type { RecentRequest, RequestLedger } from "./request-ledger.js";
 import {
   findUniqueQueueItem,
@@ -14,7 +21,6 @@ import {
   rankTracks,
   shouldAutoSelectTrack,
 } from "./track-ranking.js";
-import { isSpotifyTrackReference } from "./spotify-track-reference.js";
 import type {
   SpotifyPlayableItem,
   SpotifyPlaybackState,
@@ -27,13 +33,21 @@ export interface CommandContext {
   userName: string;
   conversationId?: string;
   isLocalAdmin?: boolean;
+  platform?: ChatPlatform;
 }
 
 export interface JukeboxServiceOptions {
   /** Read lazily so the status command reflects the SDK-owned live state. */
   getDingTalkState?: () => DingTalkConnectionState | undefined;
+  /** Active chat entrypoint; supersedes getDingTalkState when provided. */
+  getChatState?: () => {
+    platform: ChatPlatform;
+    state: ChatConnectionState;
+  } | undefined;
   /** Primarily useful for deterministic status, history, and session tests. */
   now?: () => number;
+  /** Catalog router for Spotify plus optional 网易云/QQ discovery. */
+  catalog?: MusicCatalogPort;
 }
 
 export type SpotifyCatalogPort = Pick<
@@ -59,13 +73,18 @@ export type RequestHistoryPort = Pick<
 >;
 export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
   dingtalk: Pick<AppConfig["dingtalk"], "adminUserIds">;
+  feishu?: {
+    adminUserIds: ReadonlySet<string>;
+  };
 };
 
 export class JukeboxService {
   private requestChain: Promise<void> = Promise.resolve();
   private readonly searches: SearchSessionStore;
   private readonly getDingTalkState?: JukeboxServiceOptions["getDingTalkState"];
+  private readonly getChatState?: JukeboxServiceOptions["getChatState"];
   private readonly now: () => number;
+  private readonly catalog: MusicCatalogPort;
 
   constructor(
     private readonly spotify: JukeboxSpotifyPort,
@@ -75,11 +94,16 @@ export class JukeboxService {
   ) {
     this.now = options.now ?? Date.now;
     this.getDingTalkState = options.getDingTalkState;
+    this.getChatState = options.getChatState;
+    this.catalog = options.catalog ?? spotify;
     this.searches = new SearchSessionStore(config.policy.searchResultMinutes, { now: this.now });
   }
 
   async execute(command: BotCommand, context: CommandContext): Promise<string> {
-    const isAdmin = Boolean(context.isLocalAdmin || this.config.dingtalk.adminUserIds.has(context.userId));
+    const adminUserIds = context.platform === "feishu"
+      ? this.config.feishu?.adminUserIds
+      : this.config.dingtalk.adminUserIds;
+    const isAdmin = Boolean(context.isLocalAdmin || adminUserIds?.has(context.userId));
 
     switch (command.kind) {
       case "request":
@@ -94,6 +118,8 @@ export class JukeboxService {
         return this.queue();
       case "mine":
         return this.mine(context);
+      case "identity":
+        return `${context.platform === "feishu" ? "飞书 Open ID" : "钉钉用户 ID"}：${context.userId}`;
       case "status":
         return this.status();
       case "cancelSelection":
@@ -122,9 +148,13 @@ export class JukeboxService {
     }
   }
 
+  refreshConfiguration(): void {
+    this.searches.updateTtlMinutes(this.config.policy.searchResultMinutes);
+  }
+
   private async requestSong(query: string, context: CommandContext): Promise<string> {
-    if (isSpotifyTrackReference(query)) {
-      const track = await this.spotify.resolveTrack(query, this.config.policy.allowExplicit);
+    if (isMusicTrackReference(query)) {
+      const track = await this.catalog.resolveTrack(query, this.config.policy.allowExplicit);
       return this.queueTrack(track, context);
     }
 
@@ -147,8 +177,8 @@ export class JukeboxService {
   }
 
   private async findRankedTracks(query: string): Promise<SpotifyTrack[]> {
-    const tracks = await this.spotify.searchTracks(query, this.config.policy.allowExplicit, 10);
-    const ranked = rankTracks(query, tracks);
+    const tracks = await this.catalog.searchTracks(query, this.config.policy.allowExplicit, 10);
+    const ranked = rankTracks(parseCatalogScopedQuery(query)?.query ?? query, tracks);
     if (ranked.length > 0) return ranked;
     throw new UserVisibleError(
       `没有搜到“${query}”，可以换成“歌名 歌手”或“歌名 专辑名”再试。`,
@@ -184,6 +214,13 @@ export class JukeboxService {
       `🔈 ${device.name}`,
       queueEstimate,
     ];
+    if (track.catalog_source) {
+      lines.splice(
+        3,
+        0,
+        `🔗 来源：${providerLabel(track.catalog_source.provider)}（已匹配到 Spotify）`,
+      );
+    }
     if (recordResult?.persisted === false) {
       lines.push("⚠️ 已入队，但本地点歌记录暂未保存，请勿重复提交。管理员请检查 data 目录。");
     }
@@ -337,7 +374,9 @@ export class JukeboxService {
   private status(): string {
     const now = this.now();
     const sync = this.spotify.getSyncState();
-    const bot = this.getDingTalkState?.();
+    const activeChat = this.getChatState?.();
+    const bot = activeChat?.state ?? this.getDingTalkState?.();
+    const platformLabel = activeChat?.platform === "feishu" ? "飞书" : "钉钉";
     const syncLabel = {
       fresh: "已同步",
       stale: "等待刷新",
@@ -358,12 +397,12 @@ export class JukeboxService {
     }
 
     if (!bot) {
-      lines.push("钉钉：状态暂不可用");
+      lines.push("聊天机器人：状态暂不可用");
     } else {
       const botLabel = bot.connected
         ? (bot.reconnecting ? "重连中" : "已连接")
         : bot.reconnecting ? "重连中" : "未连接";
-      lines.push(`钉钉：${botLabel} · 积压 ${bot.queuedMessages} · 已丢弃 ${bot.droppedMessages}`);
+      lines.push(`${platformLabel}：${botLabel} · 积压 ${bot.queuedMessages} · 已丢弃 ${bot.droppedMessages}`);
     }
     return lines.join("\n");
   }
@@ -415,8 +454,11 @@ function formatSearchResults(
   const lines = [heading];
   tracks.forEach((track, index) => {
     const artists = track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+    const source = track.catalog_source
+      ? ` · ${providerLabel(track.catalog_source.provider)}来源`
+      : "";
     lines.push(
-      `${index + 1}. ${track.name} — ${artists} — ${track.album?.name ?? "未知专辑"} · ${formatDuration(track.duration_ms)}`,
+      `${index + 1}. ${track.name} — ${artists} — ${track.album?.name ?? "未知专辑"} · ${formatDuration(track.duration_ms)}${source}`,
     );
   });
   lines.push("", `请在 ${expiresInMinutes} 分钟内回复序号，例如“1”或“选择 1”。`);

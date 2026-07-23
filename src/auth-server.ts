@@ -4,6 +4,14 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import {
+  AdminSettingsRequestError,
+  type AdminSettingsService,
+} from "./admin-settings-service.js";
+import type {
+  ActiveChatPlatformState,
+  ChatPlatformStatusView,
+} from "./chat-platform-runtime.js";
 import type { AppConfig } from "./config.js";
 import type {
   DevicesResponse,
@@ -16,6 +24,10 @@ import type {
   SyncState,
 } from "./control-api.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
+import {
+  SecretProtectionError,
+  SecretStoreError,
+} from "./dpapi-secret-store.js";
 import { UserVisibleError } from "./errors.js";
 import { toDeviceViews, toPlaybackView, toQueueView } from "./player-view.js";
 import type { RequestLedger } from "./request-ledger.js";
@@ -26,6 +38,11 @@ import {
   syncStateView,
 } from "./snapshot-service.js";
 import type { SpotifyClient } from "./spotify-client.js";
+import {
+  SettingsRevisionConflictError,
+  SettingsStoreError,
+} from "./settings-store.js";
+import { RuntimeSettingsValidationError } from "./runtime-settings.js";
 
 const STATE_COOKIE = "spotify_oauth_state";
 const STATE_TTL_MS = 10 * 60 * 1_000;
@@ -47,7 +64,9 @@ export type ControlSpotifyClient = Pick<
   | "skipToPrevious"
   | "setVolume"
   | "selectDevice"
-> & Partial<Pick<SpotifyClient, "getRuntimeMetrics" | "getSyncState">>;
+> & Partial<Pick<SpotifyClient, "getRuntimeMetrics" | "getSyncState">> & {
+  isConfigured?(): boolean;
+};
 
 export interface AuthServerOptions {
   /** Override the build output directory, primarily for integration tests. */
@@ -60,6 +79,12 @@ export interface AuthServerOptions {
     & Partial<Pick<RequestLedger, "getStorageHealth">>;
   /** Read lazily so health reflects the live SDK-owned reconnect state. */
   getDingTalkState?: () => DingTalkConnectionState;
+  getChatState?: () => ActiveChatPlatformState | undefined;
+  getChatPlatformStates?: () => ChatPlatformStatusView[];
+  adminSettings?: Pick<
+    AdminSettingsService,
+    "getSettings" | "updateSettings" | "testChatPlatform" | "activateChatPlatform"
+  >;
   /** Stable process metadata for health and local release diagnostics. */
   runtime?: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
   /** Primarily useful for deterministic health and snapshot tests. */
@@ -92,6 +117,9 @@ export class AuthServer {
   private readonly trustedHostnames: ReadonlySet<string>;
   private readonly requestLedger?: AuthServerOptions["requestLedger"];
   private readonly getDingTalkState?: () => DingTalkConnectionState;
+  private readonly getChatState?: () => ActiveChatPlatformState | undefined;
+  private readonly getChatPlatformStates?: () => ChatPlatformStatusView[];
+  private readonly adminSettings?: AuthServerOptions["adminSettings"];
   private readonly runtime: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
   private readonly now: () => number;
   private readonly snapshotService: JukeboxSnapshotService;
@@ -112,11 +140,15 @@ export class AuthServer {
     this.port = options.port ?? config.server.port;
     this.requestLedger = options.requestLedger;
     this.getDingTalkState = options.getDingTalkState;
+    this.getChatState = options.getChatState;
+    this.getChatPlatformStates = options.getChatPlatformStates;
+    this.adminSettings = options.adminSettings;
     this.now = options.now ?? Date.now;
     this.snapshotService = new JukeboxSnapshotService(spotify, {
       configuredDeviceName: config.spotify.deviceName,
       requestHistory: options.requestLedger,
       getDingTalkState: options.getDingTalkState,
+      getChatState: options.getChatState,
       now: this.now,
     });
     this.runtime = options.runtime ?? {
@@ -178,7 +210,7 @@ export class AuthServer {
           return;
         }
 
-        console.error("本地 HTTP 服务处理请求失败", error);
+        console.error("本地 HTTP 服务处理请求失败", safeServerErrorCode(error));
         sendHtml(response, 500, page("服务出错", "本地控制台暂时无法处理请求，请稍后重试。"));
       });
     });
@@ -274,11 +306,35 @@ export class AuthServer {
       requireMethod(request, response, ["GET"]);
       const spotifyAuthorized = this.spotify.isAuthorized();
       const spotifySync = syncStateView(this.spotify, this.now);
-      const dingtalk = botConnectionView(this.getDingTalkState);
+      const activeChat = this.getChatState?.();
+      const dingtalk = activeChat?.platform === "dingtalk"
+        ? botConnectionView(() => activeChat.state, "dingtalk")
+        : botConnectionView(this.getDingTalkState, "dingtalk");
+      const feishu = activeChat?.platform === "feishu"
+        ? botConnectionView(() => activeChat.state, "feishu")
+        : null;
+      const runtimeChatPlatforms = this.getChatPlatformStates?.();
+      const chatPlatforms = runtimeChatPlatforms?.map((entry) => ({
+        platform: entry.platform,
+        connected: entry.connected,
+        reconnecting: entry.reconnecting,
+        queuedMessages: entry.queuedMessages,
+        droppedMessages: entry.droppedMessages,
+        status: entry.status,
+      })) ?? [dingtalk, feishu].filter((entry) => entry !== null);
       const storage = storageHealthFor(this.requestLedger);
       const degraded = !spotifyAuthorized
         || syncIsDependencyDegraded(spotifySync)
-        || Boolean(dingtalk && (!dingtalk.connected || dingtalk.reconnecting))
+        || Boolean(
+          runtimeChatPlatforms
+            ? (
+                !runtimeChatPlatforms.some((entry) => entry.active)
+                || runtimeChatPlatforms.some(
+                  (entry) => entry.active && (!entry.connected || entry.reconnecting),
+                )
+              )
+            : chatPlatforms.some((entry) => !entry.connected || entry.reconnecting)
+        )
         || storage.status === "degraded";
       sendJson(response, 200, {
         ok: true,
@@ -295,6 +351,8 @@ export class AuthServer {
           metrics: runtimeMetricsFor(this.spotify),
         },
         dingtalk,
+        feishu,
+        chatPlatforms,
         storage,
         runtime: {
           ...this.runtime,
@@ -310,6 +368,18 @@ export class AuthServer {
 
     if (url.pathname === "/auth/spotify") {
       requireMethod(request, response, ["GET"]);
+      if (this.spotify.isConfigured?.() === false) {
+        sendHtml(
+          response,
+          409,
+          page(
+            "请先配置 Spotify",
+            "请先在本机设置页填写 Spotify Client ID 和 Client Secret，再发起授权。",
+            '<p><a class="button" href="/settings">打开设置</a></p>',
+          ),
+        );
+        return;
+      }
       this.beginSpotifyAuthorization(response);
       return;
     }
@@ -334,6 +404,35 @@ export class AuthServer {
     response: ServerResponse,
     url: URL,
   ): Promise<void> {
+    if (url.pathname === "/api/admin/settings" && this.adminSettings) {
+      requireApiMethod(request, response, ["GET", "PUT"]);
+      if (request.method === "GET") {
+        sendJson(response, 200, await this.adminSettings.getSettings());
+        return;
+      }
+      assertSameOrigin(request);
+      const body = await readJsonObject(request);
+      sendJson(response, 200, await this.adminSettings.updateSettings(body));
+      return;
+    }
+
+    const chatAdminRoute = /^\/api\/admin\/chat-platforms\/(dingtalk|feishu)\/(test|activate)$/.exec(
+      url.pathname,
+    );
+    if (chatAdminRoute && this.adminSettings) {
+      requireApiMethod(request, response, ["POST"]);
+      assertSameOrigin(request);
+      const platform = chatAdminRoute[1] as "dingtalk" | "feishu";
+      const action = chatAdminRoute[2];
+      const body = await readJsonObject(request);
+      if (action === "test") {
+        sendJson(response, 200, await this.adminSettings.testChatPlatform(platform, body));
+      } else {
+        sendJson(response, 200, await this.adminSettings.activateChatPlatform(platform, body));
+      }
+      return;
+    }
+
     if (url.pathname === "/api/snapshot") {
       requireApiMethod(request, response, ["GET"]);
       sendJson(response, 200, await this.snapshotService.getSnapshot());
@@ -472,7 +571,13 @@ export class AuthServer {
     response: ServerResponse,
     pathname: string,
   ): Promise<void> {
-    const relativePath = pathname === "/" ? "index.html" : safeRelativePath(pathname);
+    const relativePath = (
+      pathname === "/"
+      || pathname === "/settings"
+      || pathname.startsWith("/settings/")
+    )
+      ? "index.html"
+      : safeRelativePath(pathname);
     const noBody = request.method === "HEAD";
     let filePath: string | undefined;
     let body: Buffer | undefined;
@@ -605,7 +710,7 @@ export class AuthServer {
     try {
       await this.spotify.exchangeAuthorizationCode(code);
     } catch (error) {
-      console.error("Spotify 授权码交换失败", error);
+      console.error("Spotify 授权码交换失败", safeServerErrorCode(error));
       sendHtml(
         response,
         502,
@@ -1050,7 +1155,41 @@ function sendApiError(response: ServerResponse, error: unknown): void {
     return;
   }
 
-  console.error("播放器 API 请求失败", error);
+  if (error instanceof AdminSettingsRequestError) {
+    sendJson(response, error.status, { error: error.code, message: error.message });
+    return;
+  }
+
+  if (error instanceof SettingsRevisionConflictError) {
+    sendJson(response, 409, {
+      error: error.code,
+      message: "设置已被其他页面更新，请刷新后重新提交。",
+    });
+    return;
+  }
+
+  if (error instanceof RuntimeSettingsValidationError) {
+    sendJson(response, 400, {
+      error: error.code,
+      message: error.message,
+    });
+    return;
+  }
+
+  if (
+    error instanceof SettingsStoreError
+    || error instanceof SecretStoreError
+    || error instanceof SecretProtectionError
+  ) {
+    console.error("管理设置存储操作失败", safeServerErrorCode(error));
+    sendJson(response, 500, {
+      error: error.code,
+      message: error.message,
+    });
+    return;
+  }
+
+  console.error("播放器 API 请求失败", safeServerErrorCode(error));
   sendJson(response, 500, {
     error: "INTERNAL_ERROR",
     message: "播放器服务暂时出错，请稍后重试。",
@@ -1087,4 +1226,11 @@ function spotifyErrorStatus(code: string): number {
     return 502;
   }
   return 400;
+}
+
+function safeServerErrorCode(error: unknown): string {
+  if (error instanceof Error && "code" in error && typeof error.code === "string") {
+    return error.code;
+  }
+  return error instanceof Error && error.name ? error.name : "UNKNOWN";
 }

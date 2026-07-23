@@ -9,6 +9,17 @@ export interface SpotifyImage {
   width?: number | null;
 }
 
+export type ExternalMusicProvider = "netease" | "qq";
+
+/** Records the catalog entry that was conservatively matched to this Spotify track. */
+export interface ExternalMusicSource {
+  provider: ExternalMusicProvider;
+  id: string;
+  name: string;
+  artists: string[];
+  externalUrl: string;
+}
+
 export interface SpotifyTrack {
   id: string;
   uri: string;
@@ -24,6 +35,7 @@ export interface SpotifyTrack {
   external_urls?: {
     spotify?: string;
   };
+  catalog_source?: ExternalMusicSource;
 }
 
 export interface SpotifyEpisode {

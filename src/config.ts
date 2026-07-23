@@ -38,6 +38,7 @@ export interface AppConfig {
 
 export interface LoadConfigOptions {
   requireDingTalk?: boolean;
+  requireSpotify?: boolean;
 }
 
 function required(name: string): string {
@@ -99,11 +100,15 @@ function validateProxyUrl(value: string | undefined): string | undefined {
   if (!new Set(["http:", "https:"]).has(url.protocol) || !url.hostname) {
     throw new Error("SPOTIFY_PROXY_URL 必须是 http:// 或 https:// 代理地址。");
   }
+  if (url.username || url.password) {
+    throw new Error("SPOTIFY_PROXY_URL 不能在地址中包含账号或密码。");
+  }
   return url.toString();
 }
 
 export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
-  const requireDingTalk = options.requireDingTalk ?? true;
+  const requireDingTalk = options.requireDingTalk ?? false;
+  const requireSpotify = options.requireSpotify ?? false;
   const clientId = requireDingTalk ? required("DINGTALK_CLIENT_ID") : optional("DINGTALK_CLIENT_ID") ?? "local-simulator";
   const clientSecret = requireDingTalk
     ? required("DINGTALK_CLIENT_SECRET")
@@ -130,8 +135,10 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       ) * 1_000,
     },
     spotify: {
-      clientId: required("SPOTIFY_CLIENT_ID"),
-      clientSecret: required("SPOTIFY_CLIENT_SECRET"),
+      clientId: requireSpotify ? required("SPOTIFY_CLIENT_ID") : optional("SPOTIFY_CLIENT_ID") ?? "",
+      clientSecret: requireSpotify
+        ? required("SPOTIFY_CLIENT_SECRET")
+        : optional("SPOTIFY_CLIENT_SECRET") ?? "",
       redirectUri: validateRedirectUri(
         optional("SPOTIFY_REDIRECT_URI") ?? "http://127.0.0.1:3000/auth/spotify/callback",
       ),

@@ -197,7 +197,11 @@ function syncState(value: unknown): SyncState {
 function nullableBot(value: unknown): BotConnectionView | null {
   if (value === null) return null;
   const source = record(value);
+  const platform = source.platform === undefined
+    ? undefined
+    : oneOf<"dingtalk" | "feishu">(source.platform, ["dingtalk", "feishu"]);
   return {
+    ...(platform ? { platform } : {}),
     connected: boolean(source.connected),
     reconnecting: boolean(source.reconnecting),
     queuedMessages: nonNegativeInteger(source.queuedMessages),

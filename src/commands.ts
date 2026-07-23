@@ -1,4 +1,4 @@
-import { isSpotifyTrackReference } from "./spotify-track-reference.js";
+import { isMusicTrackReference } from "./music-track-reference.js";
 
 export type BotCommand =
   | { kind: "request"; query: string }
@@ -7,6 +7,7 @@ export type BotCommand =
   | { kind: "current" }
   | { kind: "queue" }
   | { kind: "mine" }
+  | { kind: "identity" }
   | { kind: "status" }
   | { kind: "cancelSelection" }
   | { kind: "devices" }
@@ -22,7 +23,7 @@ export function parseCommand(raw: string): BotCommand {
   const text = stripLeadingMention(original).replace(/^\//, "").trim();
 
   if (!text) return { kind: "help" };
-  if (isSpotifyTrackReference(text)) return { kind: "request", query: text };
+  if (isMusicTrackReference(text)) return { kind: "request", query: text };
 
   const searchMatch = text.match(/^搜索\s*[+＋:：]?\s*(.+)$/i);
   if (searchMatch?.[1]?.trim()) {
@@ -39,6 +40,9 @@ export function parseCommand(raw: string): BotCommand {
   if (/^(?:当前|正在播放|现在放的|now)$/i.test(text)) return { kind: "current" };
   if (/^(?:队列|歌单|下一首是什么|queue)$/i.test(text)) return { kind: "queue" };
   if (/^(?:我的点歌|我的|额度)$/i.test(text)) return { kind: "mine" };
+  if (/^(?:我的\s*(?:id|ID)|用户\s*(?:id|ID)|whoami)$/i.test(text)) {
+    return { kind: "identity" };
+  }
   if (/^(?:状态|status)$/i.test(text)) return { kind: "status" };
   if (/^(?:取消选择|取消)$/i.test(text)) return { kind: "cancelSelection" };
   if (/^(?:设备|播放器|devices?)$/i.test(text)) return { kind: "devices" };
@@ -61,8 +65,9 @@ export function helpText(isAdmin: boolean): string {
     "🎧 群点歌命令",
     "• 搜索+歌名/歌手/专辑，然后回复序号",
     "• 点歌 歌名 歌手",
-    "• 点歌 Spotify曲目链接",
-    "• 当前 / 队列 / 我的点歌 / 状态 / 设备 / 帮助",
+    "• 点歌 网易云 歌名 / 点歌 QQ音乐 歌名",
+    "• 直接发送 Spotify、网易云或 QQ 音乐单曲链接",
+    "• 当前 / 队列 / 我的点歌 / 我的ID / 状态 / 设备 / 帮助",
     "• 取消选择",
   ];
   lines.push("• 切歌");

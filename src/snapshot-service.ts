@@ -5,6 +5,8 @@ import type {
   StaleResource,
   SyncState,
 } from "./control-api.js";
+import type { ActiveChatPlatformState } from "./chat-platform-runtime.js";
+import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { toDeviceViews, toPlaybackView, toQueueView } from "./player-view.js";
 import { playbackRemainingMs } from "./queue-projection.js";
@@ -36,6 +38,7 @@ export interface JukeboxSnapshotServiceOptions {
   configuredDeviceName?: string;
   requestHistory?: SnapshotRequestHistoryPort;
   getDingTalkState?: () => DingTalkConnectionState;
+  getChatState?: () => ActiveChatPlatformState | undefined;
   now?: () => number;
 }
 
@@ -62,7 +65,7 @@ export class JukeboxSnapshotService {
         devices: [],
         selectedDeviceId: null,
         sync: syncStateView(this.spotify, this.now),
-        bot: botConnectionView(this.options.getDingTalkState),
+        bot: activeBotConnectionView(this.options),
       };
     }
 
@@ -96,7 +99,7 @@ export class JukeboxSnapshotService {
       devices: toDeviceViews(devices, selectedDeviceId),
       selectedDeviceId,
       sync: syncStateWithReadFailures(syncStateView(this.spotify, this.now), failedResources),
-      bot: botConnectionView(this.options.getDingTalkState),
+      bot: activeBotConnectionView(this.options),
     };
   }
 
@@ -171,18 +174,21 @@ function unavailableSyncState(authorized: boolean): SyncState {
 }
 
 export function botConnectionView(
-  provider: (() => DingTalkConnectionState) | undefined,
+  provider: (() => ChatConnectionState) | undefined,
+  platform?: ChatPlatform,
 ): BotConnectionView | null {
   if (!provider) return null;
   try {
     const state = provider();
     return {
       ...state,
+      ...(platform ? { platform } : {}),
       queuedMessages: nonNegativeInteger(state.queuedMessages),
       droppedMessages: nonNegativeInteger(state.droppedMessages),
     };
   } catch {
     return {
+      ...(platform ? { platform } : {}),
       connected: false,
       reconnecting: false,
       queuedMessages: 0,
@@ -190,6 +196,22 @@ export function botConnectionView(
       status: "disconnected",
     };
   }
+}
+
+function activeBotConnectionView(
+  options: Pick<JukeboxSnapshotServiceOptions, "getChatState" | "getDingTalkState">,
+): BotConnectionView | null {
+  if (options.getChatState) {
+    let active: ActiveChatPlatformState | undefined;
+    try {
+      active = options.getChatState();
+    } catch {
+      return null;
+    }
+    if (!active) return null;
+    return botConnectionView(() => active!.state, active.platform);
+  }
+  return botConnectionView(options.getDingTalkState, "dingtalk");
 }
 
 export function selectEffectiveDeviceId(

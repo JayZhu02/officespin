@@ -1,0 +1,272 @@
+import { UserVisibleError } from "./errors.js";
+import {
+  NeteaseMusicCatalog,
+  QqMusicCatalog,
+  type ExternalCatalogTrack,
+  type ExternalMusicCatalog,
+} from "./external-music-catalog.js";
+import { parseMusicTrackReference } from "./music-track-reference.js";
+import type {
+  ExternalMusicProvider,
+  SpotifyTrack,
+} from "./spotify-types.js";
+
+const SOURCE_SEARCH_LIMIT = 5;
+const MATCH_CONCURRENCY = 2;
+
+export interface SpotifyCatalogPort {
+  searchTracks(query: string, allowExplicit: boolean, limit?: number): Promise<SpotifyTrack[]>;
+  resolveTrack(input: string, allowExplicit: boolean): Promise<SpotifyTrack>;
+}
+
+export type MusicCatalogPort = SpotifyCatalogPort;
+
+export interface CatalogScopedQuery {
+  provider: ExternalMusicProvider;
+  query: string;
+}
+
+export interface MusicCatalogRouterOptions {
+  catalogs?: Partial<Record<ExternalMusicProvider, ExternalMusicCatalog>>;
+}
+
+/**
+ * Adds catalog discovery for 网易云/QQ while keeping Spotify Connect as the
+ * playback authority. Only high-confidence title-and-artist matches are queued.
+ */
+export class MusicCatalogRouter implements MusicCatalogPort {
+  private readonly catalogs: Record<ExternalMusicProvider, ExternalMusicCatalog>;
+
+  constructor(
+    private readonly spotify: SpotifyCatalogPort,
+    options: MusicCatalogRouterOptions = {},
+  ) {
+    this.catalogs = {
+      netease: options.catalogs?.netease ?? new NeteaseMusicCatalog(),
+      qq: options.catalogs?.qq ?? new QqMusicCatalog(),
+    };
+  }
+
+  async searchTracks(
+    query: string,
+    allowExplicit: boolean,
+    limit = 5,
+  ): Promise<SpotifyTrack[]> {
+    const reference = parseMusicTrackReference(query);
+    if (reference) return [await this.resolveTrack(query, allowExplicit)];
+
+    const scoped = parseCatalogScopedQuery(query);
+    if (!scoped) return this.spotify.searchTracks(query, allowExplicit, limit);
+
+    const safeLimit = clampLimit(limit);
+    const catalog = this.catalogs[scoped.provider];
+    const sourceTracks = await catalog.searchTracks(
+      scoped.query,
+      Math.min(SOURCE_SEARCH_LIMIT, safeLimit),
+    );
+    if (sourceTracks.length === 0) {
+      throw new UserVisibleError(
+        `${providerLabel(scoped.provider)}没有搜到“${scoped.query}”，请补充歌手或专辑名后再试。`,
+        "CATALOG_TRACK_NOT_FOUND",
+      );
+    }
+
+    const mapped = await mapWithConcurrency(
+      sourceTracks,
+      MATCH_CONCURRENCY,
+      (track) => this.matchSpotifyTrack(track, allowExplicit),
+    );
+    const unique = uniqueTracks(mapped.filter((track): track is SpotifyTrack => Boolean(track)));
+    if (unique.length === 0) throw unavailableOnSpotify(scoped.provider);
+    return unique.slice(0, safeLimit);
+  }
+
+  async resolveTrack(input: string, allowExplicit: boolean): Promise<SpotifyTrack> {
+    const reference = parseMusicTrackReference(input);
+    if (!reference || reference.provider === "spotify") {
+      return this.spotify.resolveTrack(input, allowExplicit);
+    }
+
+    const sourceTrack = await this.catalogs[reference.provider].getTrack(reference.id);
+    if (!sourceTrack) {
+      throw new UserVisibleError(
+        `没有找到这首${providerLabel(reference.provider)}歌曲，链接可能已失效。`,
+        "CATALOG_TRACK_NOT_FOUND",
+      );
+    }
+    const mapped = await this.matchSpotifyTrack(sourceTrack, allowExplicit);
+    if (!mapped) throw unavailableOnSpotify(reference.provider, sourceTrack.name);
+    return mapped;
+  }
+
+  private async matchSpotifyTrack(
+    source: ExternalCatalogTrack,
+    allowExplicit: boolean,
+  ): Promise<SpotifyTrack | null> {
+    const query = [source.name, ...source.artists.slice(0, 2)].join(" ");
+    let candidates: SpotifyTrack[];
+    try {
+      candidates = await this.spotify.searchTracks(query, allowExplicit, 10);
+    } catch (error) {
+      if (
+        error instanceof UserVisibleError
+        && new Set(["TRACK_NOT_FOUND", "EXPLICIT_ONLY"]).has(error.code)
+      ) return null;
+      throw error;
+    }
+
+    const candidate = selectBestMatch(source, candidates);
+    if (!candidate) return null;
+    return cloneWithSource(candidate, source);
+  }
+}
+
+export function parseCatalogScopedQuery(value: string): CatalogScopedQuery | null {
+  const input = value.trim();
+  const netease = input.match(
+    /^(?:\[?(?:网易云音乐|网易云|网易|163|netease)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+  );
+  if (netease?.[1]?.trim()) return { provider: "netease", query: netease[1].trim() };
+
+  const qq = input.match(
+    /^(?:\[?(?:QQ\s*音乐|QQ|qqmusic)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+  );
+  return qq?.[1]?.trim() ? { provider: "qq", query: qq[1].trim() } : null;
+}
+
+export function providerLabel(provider: ExternalMusicProvider): string {
+  return provider === "netease" ? "网易云音乐" : "QQ 音乐";
+}
+
+function selectBestMatch(
+  source: ExternalCatalogTrack,
+  candidates: readonly SpotifyTrack[],
+): SpotifyTrack | null {
+  let best: { track: SpotifyTrack; score: number } | undefined;
+  for (const candidate of candidates) {
+    const score = matchScore(source, candidate);
+    if (score < 100) continue;
+    if (!best || score > best.score) best = { track: candidate, score };
+  }
+  return best?.track ?? null;
+}
+
+function matchScore(source: ExternalCatalogTrack, candidate: SpotifyTrack): number {
+  const sourceTitle = normalize(source.name);
+  const candidateTitle = normalize(candidate.name);
+  if (!sourceTitle || !candidateTitle) return Number.NEGATIVE_INFINITY;
+
+  const exactTitle = sourceTitle === candidateTitle;
+  let score: number;
+  if (exactTitle) score = 80;
+  else if (baseTitle(source.name) === baseTitle(candidate.name)) score = 45;
+  else return Number.NEGATIVE_INFINITY;
+
+  const sourceArtists = source.artists.map(normalize).filter(Boolean);
+  const candidateArtists = candidate.artists.map((artist) => normalize(artist.name)).filter(Boolean);
+  const artistScore = bestArtistScore(sourceArtists, candidateArtists);
+  if (sourceArtists.length > 0 && artistScore === 0) return Number.NEGATIVE_INFINITY;
+  score += artistScore;
+
+  if (source.album && candidate.album?.name && normalize(source.album) === normalize(candidate.album.name)) {
+    score += 15;
+  }
+
+  let durationScore = 0;
+  if (source.durationMs > 0 && candidate.duration_ms > 0) {
+    const difference = Math.abs(source.durationMs - candidate.duration_ms);
+    if (difference <= 4_000) durationScore = 25;
+    else if (difference <= 12_000) durationScore = 10;
+  }
+  if (!exactTitle && durationScore < 25) return Number.NEGATIVE_INFINITY;
+  score += durationScore;
+  return score;
+}
+
+function bestArtistScore(source: readonly string[], candidate: readonly string[]): number {
+  let best = 0;
+  for (const left of source) {
+    for (const right of candidate) {
+      if (left === right) best = Math.max(best, 60);
+      else if (left.length >= 2 && right.length >= 2 && (left.includes(right) || right.includes(left))) {
+        best = Math.max(best, 45);
+      }
+    }
+  }
+  return best;
+}
+
+function normalize(value: string): string {
+  return value
+    .normalize("NFKC")
+    .toLocaleLowerCase("zh-CN")
+    .replace(/[\p{P}\p{S}\s]+/gu, "");
+}
+
+function baseTitle(value: string): string {
+  return normalize(value.replace(/[（(\[【].*?[）)\]】]/gu, ""));
+}
+
+function cloneWithSource(track: SpotifyTrack, source: ExternalCatalogTrack): SpotifyTrack {
+  return {
+    ...track,
+    artists: track.artists.map((artist) => ({ ...artist })),
+    album: track.album
+      ? { ...track.album, images: track.album.images?.map((image) => ({ ...image })) }
+      : undefined,
+    external_urls: track.external_urls ? { ...track.external_urls } : undefined,
+    catalog_source: {
+      provider: source.provider,
+      id: source.id,
+      name: source.name,
+      artists: [...source.artists],
+      externalUrl: source.externalUrl,
+    },
+  };
+}
+
+function uniqueTracks(tracks: readonly SpotifyTrack[]): SpotifyTrack[] {
+  const seen = new Set<string>();
+  return tracks.filter((track) => {
+    const key = track.uri || track.id;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  concurrency: number,
+  mapper: (value: T) => Promise<R>,
+): Promise<Array<R | undefined>> {
+  const results = new Array<R | undefined>(values.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < values.length) {
+      const index = cursor;
+      cursor += 1;
+      const value = values[index];
+      if (value !== undefined) results[index] = await mapper(value);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(Math.max(1, concurrency), values.length) }, () => worker()),
+  );
+  return results;
+}
+
+function clampLimit(value: number): number {
+  return Math.max(1, Math.min(10, Math.trunc(Number.isFinite(value) ? value : 5)));
+}
+
+function unavailableOnSpotify(
+  provider: ExternalMusicProvider,
+  trackName?: string,
+): UserVisibleError {
+  const subject = trackName ? `“${trackName}”` : "这些结果";
+  return new UserVisibleError(
+    `${providerLabel(provider)}中找到了${subject}，但 Spotify 中没有可靠匹配的可播放版本。`,
+    "CATALOG_TRACK_UNAVAILABLE_ON_SPOTIFY",
+  );
+}

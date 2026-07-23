@@ -186,6 +186,11 @@ test("serves the built player with safe headers, cache policy, HEAD, and travers
     assert.equal(indexResponse.headers.get("access-control-allow-origin"), null);
     assert.match(await indexResponse.text(), /Player/);
 
+    const settingsResponse = await fetch(`${url}/settings`);
+    assert.equal(settingsResponse.status, 200);
+    assert.equal(settingsResponse.headers.get("cache-control"), "no-store");
+    assert.match(await settingsResponse.text(), /Player/);
+
     const assetResponse = await fetch(`${url}/assets/index-AbCdEf12.js`);
     assert.equal(assetResponse.status, 200);
     assert.equal(assetResponse.headers.get("content-type"), "text/javascript; charset=utf-8");

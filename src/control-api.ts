@@ -87,6 +87,7 @@ export type BotConnectionStatus =
   | "disconnected";
 
 export interface BotConnectionView {
+  platform?: "dingtalk" | "feishu";
   connected: boolean;
   reconnecting: boolean;
   queuedMessages: number;
@@ -145,6 +146,8 @@ export interface HealthResponse {
     metrics: SpotifyRuntimeMetricsView;
   };
   dingtalk: BotConnectionView | null;
+  feishu?: BotConnectionView | null;
+  chatPlatforms?: BotConnectionView[];
   storage: StorageHealthView;
   runtime: RuntimeInfoView;
   timestamp: string;

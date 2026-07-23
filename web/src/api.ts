@@ -1,9 +1,14 @@
 import type {
+  AdminSettingsResponse,
+  ChatPlatformId,
   ApiErrorResponse,
   DevicesResponse,
   PlayerAction,
   PlayerResponse,
   QueueView,
+  TestChatPlatformRequest,
+  TestChatPlatformResponse,
+  UpdateAdminSettingsRequest,
 } from "./types";
 import { decodeJukeboxSnapshot } from "./snapshot-codec";
 
@@ -98,5 +103,38 @@ export const jukeboxApi = {
       method: "PUT",
       body: JSON.stringify({ deviceId, play }),
     });
+  },
+};
+
+export const adminApi = {
+  getSettings(signal?: AbortSignal) {
+    return request<AdminSettingsResponse>("/api/admin/settings", { signal });
+  },
+
+  updateSettings(payload: UpdateAdminSettingsRequest) {
+    return request<AdminSettingsResponse>("/api/admin/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  testChatPlatform(platform: ChatPlatformId, payload: TestChatPlatformRequest) {
+    return request<TestChatPlatformResponse>(
+      `/api/admin/chat-platforms/${platform}/test`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    );
+  },
+
+  activateChatPlatform(platform: ChatPlatformId, revision: number) {
+    return request<AdminSettingsResponse>(
+      `/api/admin/chat-platforms/${platform}/activate`,
+      {
+        method: "POST",
+        body: JSON.stringify({ revision }),
+      },
+    );
   },
 };

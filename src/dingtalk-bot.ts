@@ -5,8 +5,14 @@ import {
   type DWClientDownStream,
 } from "dingtalk-stream";
 
+import {
+  type ChatCommandContext,
+  type ChatConnectionState,
+  type ChatConnectionStatus,
+  type ChatMessageHandler,
+  type ChatPlatformBot,
+} from "./chat-platform.js";
 import { redactProcessIdentifier } from "./id-redaction.js";
-import type { CommandContext } from "./jukebox-service.js";
 
 const DEFAULT_MESSAGE_ID_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS = 10_000;
@@ -19,30 +25,15 @@ const OVERLOAD_LOG_SUMMARY_INTERVAL_MS = 60_000;
 const DEFAULT_FAILURE_REPLY = "这次操作失败了，请稍后再试。";
 const DEFAULT_BUSY_REPLY = "当前点歌请求较多，请稍后再试。";
 
-export type DingTalkCommandContext = CommandContext & {
-  /** DingTalk conversation ID, used to isolate state between groups. */
-  conversationId: string;
+export type DingTalkCommandContext = ChatCommandContext & {
+  platform: "dingtalk";
 };
 
-export type DingTalkMessageHandler = (
-  rawText: string,
-  context: DingTalkCommandContext,
-) => string | Promise<string>;
+export type DingTalkMessageHandler = ChatMessageHandler;
 
-export type DingTalkConnectionStatus =
-  | "stopped"
-  | "connecting"
-  | "connected"
-  | "reconnecting"
-  | "disconnected";
+export type DingTalkConnectionStatus = ChatConnectionStatus;
 
-export interface DingTalkConnectionState {
-  connected: boolean;
-  reconnecting: boolean;
-  queuedMessages: number;
-  droppedMessages: number;
-  status: DingTalkConnectionStatus;
-}
+export type DingTalkConnectionState = ChatConnectionState;
 
 export type DingTalkEventCode =
   | "DINGTALK_CONNECTION_STARTING"
@@ -183,7 +174,8 @@ const defaultClientFactory: DingTalkStreamClientFactory = (options) => new DWCli
  * The Stream callback itself only ACKs and enqueues work. It never waits for
  * Spotify or an outbound webhook request.
  */
-export class DingTalkBot {
+export class DingTalkBot implements ChatPlatformBot {
+  readonly platform = "dingtalk" as const;
   private readonly client: DingTalkStreamClient;
   private readonly handler: DingTalkMessageHandler;
   private readonly logger: DingTalkBotLogger;
@@ -694,11 +686,12 @@ export class DingTalkBot {
     }
 
     const context: DingTalkCommandContext = {
+      platform: "dingtalk",
       userId,
       // Quotas still use userId, but an absent nickname must never turn that
       // private identifier into a display name persisted by the ledger.
       userName: message.senderNick ?? "",
-      conversationId: message.conversationId,
+      conversationId: `dingtalk:${message.conversationId}`,
     };
 
     this.safeLog(

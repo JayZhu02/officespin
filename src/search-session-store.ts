@@ -27,15 +27,13 @@ const DEFAULT_CAPACITY = 1_000;
  * Keeps short-lived search results isolated by conversation and requesting user.
  */
 export class SearchSessionStore {
-  private readonly ttlMilliseconds: number;
+  private ttlMilliseconds: number;
   private readonly capacity: number;
   private readonly now: () => number;
   private readonly sessions = new Map<string, SearchSession>();
 
   constructor(ttlMinutes: number, options: SearchSessionStoreOptions = {}) {
-    if (!Number.isFinite(ttlMinutes) || ttlMinutes < 0) {
-      throw new RangeError("ttlMinutes must be a non-negative finite number");
-    }
+    assertTtlMinutes(ttlMinutes);
 
     const capacity = options.capacity ?? DEFAULT_CAPACITY;
     if (!Number.isSafeInteger(capacity) || capacity <= 0) {
@@ -45,6 +43,15 @@ export class SearchSessionStore {
     this.ttlMilliseconds = ttlMinutes * 60_000;
     this.capacity = capacity;
     this.now = options.now ?? Date.now;
+  }
+
+  updateTtlMinutes(ttlMinutes: number): void {
+    assertTtlMinutes(ttlMinutes);
+    this.ttlMilliseconds = ttlMinutes * 60_000;
+    for (const session of this.sessions.values()) {
+      session.expiresAt = session.updatedAt + this.ttlMilliseconds;
+    }
+    this.pruneExpired(this.readNow());
   }
 
   save(context: SearchSessionContext, query: string, tracks: SpotifyTrack[]): void {
@@ -144,6 +151,12 @@ export class SearchSessionStore {
   }
 }
 
+function assertTtlMinutes(ttlMinutes: number): void {
+  if (!Number.isFinite(ttlMinutes) || ttlMinutes < 0) {
+    throw new RangeError("ttlMinutes must be a non-negative finite number");
+  }
+}
+
 function compareEvictionOrder(
   leftKey: string,
   left: SearchSession,
@@ -166,5 +179,11 @@ function cloneTrack(track: SpotifyTrack): SpotifyTrack {
         }
       : undefined,
     external_urls: track.external_urls ? { ...track.external_urls } : undefined,
+    catalog_source: track.catalog_source
+      ? {
+          ...track.catalog_source,
+          artists: [...track.catalog_source.artists],
+        }
+      : undefined,
   };
 }
