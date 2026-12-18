@@ -80,6 +80,74 @@ test("cancel and clear report existence while keeping users and conversations is
   assert.equal(store.clear(otherGroup), false);
 });
 
+test("looks up, consumes, and cancels search sessions by sessionId across multiple cards", () => {
+  let now = 1_000;
+  let seq = 0;
+  const store = new SearchSessionStore(5, {
+    now: () => now,
+    createSessionId: () => `sess_${++seq}`,
+  });
+  const owner = session("user-1", "group-1");
+  const first = store.save(owner, "first query", [track("first-1"), track("first-2")]);
+  now += 10;
+  const second = store.save(owner, "second query", [track("second-1")]);
+
+  assert.equal(first.sessionId, "sess_1");
+  assert.equal(second.sessionId, "sess_2");
+
+  // Plain-text numeric lookup still resolves the latest session.
+  assert.equal(store.get(owner, 1).id, "second-1");
+
+  // Older card remains clickable by sessionId until consumed or expired.
+  assert.equal(store.getBySessionId("sess_1", 2).track.id, "first-2");
+  assert.equal(store.consumeBySessionId("sess_1"), true);
+  assert.equal(store.consumeBySessionId("sess_1"), false);
+  assert.throws(
+    () => store.getBySessionId("sess_1", 1),
+    (error: unknown) => isSearchError(error, "SEARCH_SESSION_NOT_FOUND"),
+  );
+
+  // Consuming an older card does not disturb the newer active session.
+  assert.equal(store.get(owner, 1).id, "second-1");
+  assert.equal(store.cancelBySessionId("sess_2"), true);
+  assert.equal(store.cancelBySessionId("sess_2"), false);
+  assert.throws(
+    () => store.get(owner, 1),
+    (error: unknown) => isSearchError(error, "SEARCH_SESSION_NOT_FOUND"),
+  );
+});
+
+test("expires and evicts sessionId entries cleanly", () => {
+  let now = 1_000;
+  let seq = 0;
+  const store = new SearchSessionStore(1, {
+    capacity: 2,
+    now: () => now,
+    createSessionId: () => `sess_${++seq}`,
+  });
+  const user = session("user-1");
+
+  store.save(user, "q1", [track("t1")]);
+  now += 1;
+  store.save(user, "q2", [track("t2")]);
+  now += 1;
+  store.save(user, "q3", [track("t3")]);
+
+  // sess_1 was evicted by sessionsById capacity=2.
+  assert.throws(
+    () => store.getBySessionId("sess_1", 1),
+    (error: unknown) => isSearchError(error, "SEARCH_SESSION_NOT_FOUND"),
+  );
+  assert.equal(store.getBySessionId("sess_2", 1).track.id, "t2");
+  assert.equal(store.getBySessionId("sess_3", 1).track.id, "t3");
+
+  now = 61_002;
+  assert.throws(
+    () => store.getBySessionId("sess_3", 1),
+    (error: unknown) => isSearchError(error, "SEARCH_SESSION_EXPIRED"),
+  );
+});
+
 function session(userId: string, conversationId = "group"): SearchSessionContext {
   return { userId, conversationId };
 }

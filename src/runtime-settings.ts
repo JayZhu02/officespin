@@ -1050,8 +1050,8 @@ function readActivePlatform(
 ): ChatPlatform | undefined {
   const value = optionalString(raw)?.toLowerCase();
   if (value !== undefined) return parseChatPlatform(value);
-  if (hasDingTalkCredentials) return "dingtalk";
   if (hasFeishuCredentials) return "feishu";
+  if (hasDingTalkCredentials) return "dingtalk";
   return undefined;
 }
 

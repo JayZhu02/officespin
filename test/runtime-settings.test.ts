@@ -175,3 +175,13 @@ test("normalizes IDs and validates runtime bounds at the persistence boundary", 
       && error.field === "SPOTIFY_PROXY_URL",
   );
 });
+
+test("prefers Feishu when both Feishu and DingTalk credentials exist without ACTIVE_CHAT_PLATFORM", () => {
+  const environment = runtimeSettingsEnvironmentFromProcessEnv({
+    DINGTALK_CLIENT_ID: "ding-client",
+    DINGTALK_CLIENT_SECRET: "ding-secret",
+    FEISHU_APP_ID: "cli_feishu",
+    FEISHU_APP_SECRET: "feishu-secret",
+  });
+  assert.equal(environment.activeChatPlatform, "feishu");
+});

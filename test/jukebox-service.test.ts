@@ -792,3 +792,120 @@ test("reports recent songs and a conservatively matched queue ETA without quota 
   assert.match(reply, /第 2 首 · Requested — Artist · 约 5 分钟后/);
   assert.doesNotMatch(reply, /user-1/);
 });
+
+test("executeRich with preferSearchCard always returns search_results for keyword requests and queues via sessionId", async () => {
+  const exact = searchTrack("exact-1", "稻香", "周杰伦", "魔杰座");
+  const current = searchTrack("current-1", "晴天", "周杰伦", "叶惠美");
+  const queued: SpotifyTrack[] = [];
+  const spotify = {
+    async searchTracks() {
+      return [exact];
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 60_000, item: current, device };
+    },
+    async getQueue() {
+      return { currently_playing: current, queue: [exact] };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const context = {
+    platform: "feishu" as const,
+    userId: "ou_alice",
+    userName: "Alice",
+    conversationId: "feishu:oc_group",
+  };
+
+  const searchReply = await service.executeRich(
+    { kind: "request", query: "稻香" },
+    context,
+    { preferSearchCard: true },
+  );
+  assert.equal(searchReply.kind, "search_results");
+  assert.equal(queued.length, 0);
+  assert.equal(searchReply.tracks.length, 1);
+  assert.ok(searchReply.sessionId);
+
+  const queuedReply = await service.selectSearchCandidateBySession(
+    searchReply.sessionId,
+    1,
+    context,
+  );
+  assert.equal(queuedReply.kind, "queued");
+  assert.equal(queuedReply.alreadyQueued, false);
+  assert.equal(queuedReply.deviceName, "办公室音箱");
+  assert.equal(queuedReply.position, 1);
+  assert.deepEqual(queued.map((item) => item.id), ["exact-1"]);
+
+  // Consumed session cannot be clicked a second time.
+  await assert.rejects(
+    service.selectSearchCandidateBySession(searchReply.sessionId, 1, context),
+    (error: unknown) =>
+      error instanceof UserVisibleError && error.code === "SEARCH_SESSION_NOT_FOUND",
+  );
+});
+
+test("selectSearchCandidateBySession returns alreadyQueued when track is already in queue and supports cancelSearchBySession", async () => {
+  const candidate = searchTrack("dup-1", "夜曲", "周杰伦", "十一月的萧邦");
+  const current = searchTrack("cur-1", "七里香", "周杰伦", "七里香");
+  let duplicate = false;
+  const spotify = {
+    async searchTracks() {
+      return [candidate];
+    },
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 30_000, item: current, device };
+    },
+    async getQueue() {
+      return { currently_playing: current, queue: [candidate] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    assertTrackNotDuplicate() {
+      if (duplicate) {
+        throw new UserVisibleError("近期已点过", "DUPLICATE_TRACK");
+      }
+    },
+    matchQueueRequests() {
+      return [{ requestedByName: "Bob", requestedAt: 1_000 }];
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+  const context = {
+    platform: "feishu" as const,
+    userId: "ou_alice",
+    userName: "Alice",
+    conversationId: "feishu:oc_group",
+  };
+
+  const first = await service.executeRich(
+    { kind: "request", query: "夜曲" },
+    context,
+    { preferSearchCard: true },
+  );
+  assert.equal(first.kind, "search_results");
+
+  duplicate = true;
+  const existingReply = await service.selectSearchCandidateBySession(first.sessionId, 1, context);
+  assert.equal(existingReply.kind, "queued");
+  assert.equal(existingReply.alreadyQueued, true);
+  assert.equal(existingReply.requestedByName, "Bob");
+  assert.equal(existingReply.position, 1);
+
+  const second = await service.executeRich(
+    { kind: "search", query: "夜曲" },
+    context,
+  );
+  assert.equal(second.kind, "search_results");
+  const cancelReply = service.cancelSearchBySession(second.sessionId);
+  assert.equal(cancelReply.kind, "cancelled");
+  assert.equal(cancelReply.cancelled, true);
+
+  const repeatCancel = service.cancelSearchBySession(second.sessionId);
+  assert.equal(repeatCancel.kind, "cancelled");
+  assert.equal(repeatCancel.cancelled, false);
+});

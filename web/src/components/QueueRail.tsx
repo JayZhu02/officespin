@@ -118,7 +118,7 @@ export function QueueRail({
           <strong>{authorized ? "队列还是空的" : "连接 Spotify 后查看队列"}</strong>
           <p>
             {authorized
-              ? "在钉钉群发送“搜索+歌曲名”，选好序号后歌曲会出现在这里。"
+              ? "在群里发送“点歌/搜歌 歌曲名”，选好曲目后歌曲会出现在这里。"
               : "完成 Spotify 授权后，这里会显示接下来播放的歌曲。"}
           </p>
         </div>

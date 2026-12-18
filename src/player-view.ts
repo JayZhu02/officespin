@@ -65,6 +65,7 @@ export function toPlayerItemView(item: SpotifyPlayableItem): PlayerItemView {
 export function toPlaybackView(
   state?: SpotifyPlaybackState | null,
   selectedDeviceId?: string | null,
+  attribution?: QueueItemAttribution | null,
 ): PlaybackView {
   if (!state) {
     return {
@@ -75,11 +76,14 @@ export function toPlaybackView(
     };
   }
 
+  const item = state.item ? toPlayerItemView(state.item) : null;
+  const requestedByName = item ? (attribution?.requestedByName.trim() || null) : null;
   return {
     isPlaying: state.is_playing,
     progressMs: nonNegativeInteger(state.progress_ms ?? 0),
-    item: state.item ? toPlayerItemView(state.item) : null,
+    item,
     device: state.device ? toDeviceView(state.device, selectedDeviceId) : null,
+    ...(attribution !== undefined ? { requestedByName } : {}),
   };
 }
 

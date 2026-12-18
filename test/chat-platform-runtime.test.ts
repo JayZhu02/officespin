@@ -152,3 +152,13 @@ test("reports configured inactive platforms without creating connections", () =>
     ],
   );
 });
+
+test("supports optional Feishu rich message and card action handlers in ChatPlatformRuntimeOptions", () => {
+  const runtime = new ChatPlatformRuntime({
+    handler: () => "plain",
+    feishuMessageHandler: () => ({ kind: "text", text: "rich" }),
+    feishuCardActionHandler: () => ({ toast: { type: "success", content: "ok" } }),
+    botFactory: (platform) => new FakeBot(platform),
+  });
+  assert.equal(runtime.activePlatform, null);
+});

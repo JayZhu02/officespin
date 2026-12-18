@@ -32,6 +32,9 @@ export interface SnapshotRequestHistoryPort {
   matchQueueRequests(
     queueItems: readonly { uri?: string }[],
   ): Array<{ requestedByName: string; requestedAt: number } | null>;
+  matchTrackRequest?(
+    item: { uri?: string } | null | undefined,
+  ): { requestedByName: string; requestedAt: number } | null;
 }
 
 export interface JukeboxSnapshotServiceOptions {
@@ -93,7 +96,13 @@ export class JukeboxSnapshotService {
       generatedAt,
       authorized: true,
       playback: playbackResult.status === "fulfilled"
-        ? toPlaybackView(playback, selectedDeviceId)
+        ? toPlaybackView(
+            playback,
+            selectedDeviceId,
+            playback?.item
+              ? this.options.requestHistory?.matchTrackRequest?.(playback.item) ?? null
+              : null,
+          )
         : null,
       queue: queue ? this.queueView(queue, playback, generatedAt) : toQueueView(),
       devices: toDeviceViews(devices, selectedDeviceId),

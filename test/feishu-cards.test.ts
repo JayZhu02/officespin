@@ -1,0 +1,209 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import {
+  buildCancelledCard,
+  buildCurrentCard,
+  buildNoticeCard,
+  buildProcessingCard,
+  buildQueueCard,
+  buildQueuedCard,
+  buildSearchResultsCard,
+  parseFeishuCardAction,
+  toFeishuOutboundReply,
+  type FeishuCard2,
+} from "../src/feishu-cards.js";
+import type { JukeboxReply } from "../src/jukebox-reply.js";
+import type { SpotifyTrack } from "../src/spotify-types.js";
+
+function sampleTrack(id: string, name: string, artist = "周杰伦"): SpotifyTrack {
+  return {
+    id,
+    uri: `spotify:track:${id}`,
+    name,
+    duration_ms: 225_000,
+    explicit: false,
+    artists: [{ id: `artist-${id}`, name: artist }],
+    album: { name: "叶惠美" },
+  };
+}
+
+function collectButtons(card: FeishuCard2): Array<Record<string, unknown>> {
+  const buttons: Array<Record<string, unknown>> = [];
+  const visit = (node: unknown): void => {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      node.forEach(visit);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (obj.tag === "button") buttons.push(obj);
+    for (const value of Object.values(obj)) {
+      visit(value);
+    }
+  };
+  visit(card.body);
+  return buttons;
+}
+
+function assertValidCardButtons(card: FeishuCard2): void {
+  assert.equal(card.schema, "2.0");
+  assert.equal(card.config.update_multi, true);
+  const buttons = collectButtons(card);
+  const seenIds = new Set<string>();
+  for (const button of buttons) {
+    assert.equal(typeof button.element_id, "string");
+    const elementId = button.element_id as string;
+    assert.match(elementId, /^[A-Za-z0-9_]{1,20}$/);
+    assert.equal(seenIds.has(elementId), false, `duplicate element_id: ${elementId}`);
+    seenIds.add(elementId);
+
+    assert.ok(Array.isArray(button.behaviors));
+    const behavior = (button.behaviors as Array<Record<string, unknown>>)[0]!;
+    assert.equal(behavior.type, "callback");
+    assert.ok(behavior.value && typeof behavior.value === "object");
+    for (const fieldValue of Object.values(behavior.value as Record<string, unknown>)) {
+      assert.equal(typeof fieldValue, "string");
+    }
+  }
+}
+
+test("builds valid Card JSON 2.0 search cards with unique element_ids and string callback payloads", () => {
+  const reply: Extract<JukeboxReply, { kind: "search_results" }> = {
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_abc123",
+    query: "晴天",
+    tracks: [
+      sampleTrack("t1", "晴天"),
+      {
+        ...sampleTrack("t2", "晴天 (Live)"),
+        catalog_source: {
+          provider: "netease",
+          id: "123",
+          name: "晴天",
+          artists: ["周杰伦"],
+          externalUrl: "https://music.163.com/song?id=123",
+        },
+      },
+    ],
+    expiresInMinutes: 10,
+    needsChoice: true,
+  };
+
+  const card = buildSearchResultsCard(reply);
+  assertValidCardButtons(card);
+
+  const serialized = JSON.stringify(card);
+  assert.ok(serialized.includes("晴天 (Live)"), "parentheses should not be backslash-escaped");
+
+  const buttons = collectButtons(card);
+  assert.equal(buttons.length, 3);
+  const firstAction = parseFeishuCardAction(
+    ((buttons[0]!.behaviors as Array<Record<string, unknown>>)[0]!).value,
+  );
+  assert.deepEqual(firstAction, {
+    action: "select_track",
+    sessionId: "sess_abc123",
+    index: 1,
+  });
+
+  const cancelAction = parseFeishuCardAction(
+    ((buttons[2]!.behaviors as Array<Record<string, unknown>>)[0]!).value,
+  );
+  assert.deepEqual(cancelAction, {
+    action: "cancel_search",
+    sessionId: "sess_abc123",
+  });
+});
+
+test("builds valid queued, queue, current, and notice cards", () => {
+  const queuedCard = buildQueuedCard({
+    kind: "queued",
+    text: "queued",
+    track: sampleTrack("t1", "稻香"),
+    deviceName: "办公室音箱",
+    queueEstimate: "⏳ 预计第 2 首轮到，约 4 分钟后播放。",
+    position: 2,
+    estimatedWaitMs: 240_000,
+    alreadyQueued: false,
+    requestedByName: "Alice",
+    persisted: true,
+  });
+  assertValidCardButtons(queuedCard);
+  assert.equal(queuedCard.header.template, "green");
+
+  const queueCard = buildQueueCard({
+    kind: "queue",
+    text: "queue",
+    currentlyPlaying: sampleTrack("cur", "七里香"),
+    upcoming: [
+      {
+        position: 1,
+        item: sampleTrack("next", "稻香"),
+        requestedByName: "Alice",
+        estimatedWaitMs: 120_000,
+      },
+    ],
+    totalUpcoming: 3,
+  });
+  assertValidCardButtons(queueCard);
+  assert.equal(queueCard.header.template, "indigo");
+
+  const currentCard = buildCurrentCard({
+    kind: "current",
+    text: "current",
+    playback: {
+      is_playing: true,
+      progress_ms: 45_000,
+      item: sampleTrack("cur", "七里香"),
+      device: {
+        id: "dev1",
+        is_active: true,
+        is_private_session: false,
+        is_restricted: false,
+        name: "办公室音箱",
+        type: "Computer",
+        volume_percent: 40,
+      },
+    },
+  });
+  assertValidCardButtons(currentCard);
+  assert.equal(currentCard.header.template, "turquoise");
+
+  assertValidCardButtons(buildCancelledCard("已取消"));
+  assertValidCardButtons(buildProcessingCard());
+  assertValidCardButtons(buildNoticeCard("提示", "内容", "orange"));
+});
+
+test("parseFeishuCardAction rejects malformed payloads and supports JSON strings", () => {
+  assert.deepEqual(
+    parseFeishuCardAction(JSON.stringify({ action: "select_track", sessionId: "s1", index: "2" })),
+    { action: "select_track", sessionId: "s1", index: 2 },
+  );
+  assert.deepEqual(parseFeishuCardAction({ action: "skip_track" }), { action: "skip_track" });
+  assert.equal(parseFeishuCardAction(null), null);
+  assert.equal(parseFeishuCardAction({ action: "select_track", sessionId: "", index: "1" }), null);
+  assert.equal(parseFeishuCardAction({ action: "select_track", sessionId: "s1", index: "0" }), null);
+  assert.equal(parseFeishuCardAction({ action: "unknown_action" }), null);
+});
+
+test("toFeishuOutboundReply maps interactive replies to cards and utility replies to text", () => {
+  const cardReply = toFeishuOutboundReply({
+    kind: "search_results",
+    text: "plain",
+    sessionId: "s1",
+    query: "稻香",
+    tracks: [sampleTrack("t1", "稻香")],
+    expiresInMinutes: 10,
+    needsChoice: true,
+  });
+  assert.equal(cardReply.kind, "card");
+  if (cardReply.kind === "card") {
+    assert.equal(cardReply.fallbackText, "plain");
+    assert.equal(cardReply.card.schema, "2.0");
+  }
+
+  const textReply = toFeishuOutboundReply({ kind: "text", text: "帮助文本" });
+  assert.deepEqual(textReply, { kind: "text", text: "帮助文本" });
+});

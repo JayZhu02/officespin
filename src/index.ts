@@ -7,8 +7,22 @@ import { ChatPlatformRuntime, type ChatPlatformRuntimeLogger } from "./chat-plat
 import { parseCommand } from "./commands.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { type DingTalkBotLogger, type DingTalkLogMetadata } from "./dingtalk-bot.js";
-import { userMessage } from "./errors.js";
-import { type FeishuBotLogger, type FeishuLogMetadata } from "./feishu-bot.js";
+import { UserVisibleError, userMessage } from "./errors.js";
+import {
+  type FeishuBotLogger,
+  type FeishuCardActionContext,
+  type FeishuLogMetadata,
+} from "./feishu-bot.js";
+import {
+  buildCancelledCard,
+  buildCurrentCard,
+  buildNoticeCard,
+  buildQueueCard,
+  buildQueuedCard,
+  parseFeishuCardAction,
+  toFeishuOutboundReply,
+  type FeishuCardCallbackResponse,
+} from "./feishu-cards.js";
 import { JukeboxService } from "./jukebox-service.js";
 import { MusicCatalogRouter } from "./music-catalog-router.js";
 import { RequestLedger } from "./request-ledger.js";
@@ -94,6 +108,18 @@ async function main(): Promise<void> {
         return userMessage(error);
       }
     },
+    feishuMessageHandler: async (rawText, context) => {
+      try {
+        const reply = await jukebox.executeRich(parseCommand(rawText), context, {
+          preferSearchCard: true,
+        });
+        return toFeishuOutboundReply(reply);
+      } catch (error) {
+        return userMessage(error);
+      }
+    },
+    feishuCardActionHandler: (cardContext) =>
+      handleFeishuCardAction(jukebox, cardContext),
   });
   const adminSettings = new AdminSettingsService({
     settingsStore,
@@ -279,4 +305,130 @@ function safeErrorCode(error: unknown): string {
     return error.code;
   }
   return error instanceof Error && error.name ? error.name : "UNKNOWN";
+}
+
+async function handleFeishuCardAction(
+  jukebox: JukeboxService,
+  cardContext: FeishuCardActionContext,
+): Promise<FeishuCardCallbackResponse> {
+  const action = parseFeishuCardAction(cardContext.actionValue);
+  if (!action) {
+    return {
+      toast: {
+        type: "warning",
+        content: "不支持或已失效的卡片操作。",
+      },
+    };
+  }
+
+  const commandContext = {
+    platform: "feishu" as const,
+    userId: cardContext.userId,
+    userName: cardContext.userName,
+    conversationId: cardContext.conversationId,
+  };
+
+  try {
+    switch (action.action) {
+      case "select_track": {
+        try {
+          const reply = await jukebox.selectSearchCandidateBySession(
+            action.sessionId,
+            action.index,
+            commandContext,
+          );
+          if (reply.kind === "queued") {
+            return {
+              toast: {
+                type: reply.alreadyQueued ? "info" : "success",
+                content: reply.alreadyQueued
+                  ? `歌曲已在队列中：${reply.track.name}`
+                  : `已加入队列：${reply.track.name}`,
+              },
+              card: {
+                type: "raw",
+                data: buildQueuedCard(reply, cardContext.userName),
+              },
+            };
+          }
+          return {
+            toast: { type: "info", content: reply.text },
+          };
+        } catch (error) {
+          if (
+            error instanceof UserVisibleError
+            && (error.code === "SEARCH_SESSION_NOT_FOUND" || error.code === "SEARCH_SESSION_EXPIRED")
+          ) {
+            return {
+              toast: { type: "warning", content: error.message },
+              card: {
+                type: "raw",
+                data: buildNoticeCard("搜索卡片已失效", error.message, "orange"),
+              },
+            };
+          }
+          return {
+            toast: { type: "error", content: userMessage(error) },
+          };
+        }
+      }
+      case "cancel_search": {
+        const reply = jukebox.cancelSearchBySession(action.sessionId);
+        return {
+          toast: { type: "info", content: reply.text },
+          card: {
+            type: "raw",
+            data: buildCancelledCard(reply.text),
+          },
+        };
+      }
+      case "show_queue":
+      case "refresh_queue": {
+        const reply = await jukebox.executeRich({ kind: "queue" }, commandContext);
+        if (reply.kind === "queue") {
+          return {
+            toast: { type: "info", content: "队列已刷新" },
+            card: { type: "raw", data: buildQueueCard(reply) },
+          };
+        }
+        return { toast: { type: "info", content: reply.text } };
+      }
+      case "show_current":
+      case "refresh_current": {
+        const reply = await jukebox.executeRich({ kind: "current" }, commandContext);
+        if (reply.kind === "current") {
+          return {
+            toast: { type: "info", content: "已刷新当前播放" },
+            card: { type: "raw", data: buildCurrentCard(reply) },
+          };
+        }
+        return { toast: { type: "info", content: reply.text } };
+      }
+      case "skip_track": {
+        await jukebox.executeRich({ kind: "skip" }, commandContext);
+        try {
+          const queueReply = await jukebox.executeRich({ kind: "queue" }, commandContext);
+          if (queueReply.kind === "queue") {
+            return {
+              toast: { type: "success", content: "⏭️ 已切到下一首" },
+              card: { type: "raw", data: buildQueueCard(queueReply) },
+            };
+          }
+        } catch {
+          // Skip already succeeded; avoid failing the whole action if queue refresh fails.
+        }
+        return {
+          toast: { type: "success", content: "⏭️ 已切到下一首" },
+          card: {
+            type: "raw",
+            data: buildNoticeCard("⏭️ 已切到下一首", "已切到下一首，队列刷新暂不可用。", "green"),
+          },
+        };
+      }
+    }
+  } catch (error) {
+    return {
+      toast: { type: "error", content: userMessage(error) },
+    };
+  }
 }

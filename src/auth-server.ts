@@ -76,7 +76,7 @@ export interface AuthServerOptions {
   host?: string;
   /** Optional local request history used for conservative queue attribution. */
   requestLedger?: Pick<RequestLedger, "matchQueueRequests">
-    & Partial<Pick<RequestLedger, "getStorageHealth">>;
+    & Partial<Pick<RequestLedger, "getStorageHealth" | "matchTrackRequest">>;
   /** Read lazily so health reflects the live SDK-owned reconnect state. */
   getDingTalkState?: () => DingTalkConnectionState;
   getChatState?: () => ActiveChatPlatformState | undefined;
@@ -453,9 +453,12 @@ export class AuthServer {
 
       const selectedDeviceId = this.spotify.getSelectedDeviceId() ?? null;
       const playback = await this.spotify.getPlaybackState();
+      const attribution = playback?.item
+        ? this.requestLedger?.matchTrackRequest?.(playback.item) ?? null
+        : null;
       const result: PlayerResponse = {
         authorized: true,
-        playback: toPlaybackView(playback, selectedDeviceId),
+        playback: toPlaybackView(playback, selectedDeviceId, attribution),
         selectedDeviceId,
       };
       sendJson(response, 200, result);

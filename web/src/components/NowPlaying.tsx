@@ -107,7 +107,7 @@ export function NowPlaying({
                 : loading
                   ? "正在读取 Spotify Connect 状态。"
                   : authorized
-                    ? "从钉钉群点一首歌，队列会自动同步到这里。"
+                    ? "在群里点一首歌，队列会自动同步到这里。"
                     : "完成一次授权，即可控制办公室的播放设备。"}
             </span>
           </p>
@@ -116,6 +116,9 @@ export function NowPlaying({
               <Disc3 size={23} strokeWidth={1.55} aria-hidden="true" />
               <span>{itemAlbum(item)}</span>
             </p>
+          ) : null}
+          {item && playback?.requestedByName ? (
+            <p className="track-requester">由 {playback.requestedByName} 点播</p>
           ) : null}
 
           {!loading && authorized && deviceMessage ? (

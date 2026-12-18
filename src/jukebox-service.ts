@@ -3,6 +3,7 @@ import { type BotCommand, helpText } from "./commands.js";
 import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { UserVisibleError } from "./errors.js";
+import type { JukeboxReply, QueueCardEntry } from "./jukebox-reply.js";
 import {
   parseCatalogScopedQuery,
   providerLabel,
@@ -70,13 +71,18 @@ export type RequestHistoryPort = Pick<
   | "getUserSummary"
   | "findUserQueueRequests"
   | "matchQueueRequests"
->;
+> & Partial<Pick<RequestLedger, "matchTrackRequest">>;
 export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
   dingtalk: Pick<AppConfig["dingtalk"], "adminUserIds">;
   feishu?: {
     adminUserIds: ReadonlySet<string>;
   };
 };
+
+export interface ExecuteRichOptions {
+  /** When true, keyword song requests always return candidate choices for cards. */
+  preferSearchCard?: boolean;
+}
 
 export class JukeboxService {
   private requestChain: Promise<void> = Promise.resolve();
@@ -100,80 +106,148 @@ export class JukeboxService {
   }
 
   async execute(command: BotCommand, context: CommandContext): Promise<string> {
+    const reply = await this.executeRich(command, context, { preferSearchCard: false });
+    return reply.text;
+  }
+
+  async executeRich(
+    command: BotCommand,
+    context: CommandContext,
+    options: ExecuteRichOptions = {},
+  ): Promise<JukeboxReply> {
     const adminUserIds = context.platform === "feishu"
       ? this.config.feishu?.adminUserIds
       : this.config.dingtalk.adminUserIds;
     const isAdmin = Boolean(context.isLocalAdmin || adminUserIds?.has(context.userId));
+    const preferSearchCard = options.preferSearchCard ?? false;
 
     switch (command.kind) {
       case "request":
-        return this.serializeRequest(() => this.requestSong(command.query, context));
+        return this.serializeRequest(() =>
+          this.requestSongRich(command.query, context, preferSearchCard));
       case "search":
-        return this.search(command.query, context);
+        return this.searchRich(command.query, context);
       case "select":
-        return this.serializeRequest(() => this.selectSearchResult(command.index, context));
+        return this.serializeRequest(() => this.selectSearchResultRich(command.index, context));
       case "current":
-        return this.currentSong();
+        return this.currentSongRich();
       case "queue":
-        return this.queue();
+        return this.queueRich();
       case "mine":
-        return this.mine(context);
+        return { kind: "text", text: await this.mine(context) };
       case "identity":
-        return `${context.platform === "feishu" ? "飞书 Open ID" : "钉钉用户 ID"}：${context.userId}`;
+        return {
+          kind: "text",
+          text: `${context.platform === "feishu" ? "飞书 Open ID" : "钉钉用户 ID"}：${context.userId}`,
+        };
       case "status":
-        return this.status();
+        return { kind: "text", text: this.status() };
       case "cancelSelection":
-        return this.cancelSelection(context);
+        return this.cancelSelectionRich(context);
       case "devices":
-        return this.devices();
+        return { kind: "text", text: await this.devices() };
       case "skip":
         await this.spotify.skipToNext();
-        return "⏭️ 已切到下一首。";
+        return { kind: "skipped", text: "⏭️ 已切到下一首。" };
       case "pause":
         this.assertAdmin(isAdmin);
         await this.spotify.pause();
-        return "⏸️ 已暂停播放。";
+        return { kind: "text", text: "⏸️ 已暂停播放。" };
       case "resume":
         this.assertAdmin(isAdmin);
         await this.spotify.resume();
-        return "▶️ 已继续播放。";
+        return { kind: "text", text: "▶️ 已继续播放。" };
       case "volume":
         this.assertAdmin(isAdmin);
         await this.spotify.setVolume(command.percent);
-        return `🔊 音量已设为 ${command.percent}%。`;
+        return { kind: "text", text: `🔊 音量已设为 ${command.percent}%。` };
       case "help":
-        return helpText(isAdmin);
+        return { kind: "text", text: helpText(isAdmin) };
       case "unknown":
-        return `没看懂“${command.original}”。\n\n${helpText(isAdmin)}`;
+        return { kind: "text", text: `没看懂“${command.original}”。\n\n${helpText(isAdmin)}` };
     }
+  }
+
+  async selectSearchCandidateBySession(
+    sessionId: string,
+    index: number,
+    context: CommandContext,
+  ): Promise<JukeboxReply> {
+    return this.serializeRequest(async () => {
+      const { track } = this.searches.getBySessionId(sessionId, index);
+      const reply = await this.queueTrackRich(track, context);
+      this.searches.consumeBySessionId(sessionId);
+      return reply;
+    });
+  }
+
+  cancelSearchBySession(sessionId: string): JukeboxReply {
+    const cancelled = this.searches.cancelBySessionId(sessionId);
+    return {
+      kind: "cancelled",
+      cancelled,
+      text: cancelled ? "✅ 已取消本次搜索选歌。" : "该搜索卡片已失效或已处理。",
+    };
   }
 
   refreshConfiguration(): void {
     this.searches.updateTtlMinutes(this.config.policy.searchResultMinutes);
   }
 
-  private async requestSong(query: string, context: CommandContext): Promise<string> {
+  private async requestSongRich(
+    query: string,
+    context: CommandContext,
+    preferSearchCard: boolean,
+  ): Promise<JukeboxReply> {
     if (isMusicTrackReference(query)) {
       const track = await this.catalog.resolveTrack(query, this.config.policy.allowExplicit);
-      return this.queueTrack(track, context);
+      return this.queueTrackRich(track, context);
     }
 
     const tracks = await this.findRankedTracks(query);
     const first = tracks[0];
-    if (first && shouldAutoSelectTrack(query, tracks)) return this.queueTrack(first, context);
+    if (!preferSearchCard && first && shouldAutoSelectTrack(query, tracks)) {
+      return this.queueTrackRich(first, context);
+    }
 
     const candidates = tracks.slice(0, 5);
-    this.searches.save(context, query, candidates);
-    return formatSearchResults(query, candidates, this.config.policy.searchResultMinutes, true);
+    const session = this.searches.save(context, query, candidates);
+    return {
+      kind: "search_results",
+      text: formatSearchResults(
+        query,
+        session.tracks,
+        this.config.policy.searchResultMinutes,
+        true,
+      ),
+      sessionId: session.sessionId,
+      query,
+      tracks: session.tracks,
+      expiresInMinutes: this.config.policy.searchResultMinutes,
+      needsChoice: true,
+    };
   }
 
-  private async search(query: string, context: CommandContext): Promise<string> {
+  private async searchRich(query: string, context: CommandContext): Promise<JukeboxReply> {
     // A new explicit search invalidates the old selection immediately, even if
     // the upstream search later fails, so a stale numeric reply cannot queue it.
     this.searches.clear(context);
     const tracks = (await this.findRankedTracks(query)).slice(0, 5);
-    this.searches.save(context, query, tracks);
-    return formatSearchResults(query, tracks, this.config.policy.searchResultMinutes, false);
+    const session = this.searches.save(context, query, tracks);
+    return {
+      kind: "search_results",
+      text: formatSearchResults(
+        query,
+        session.tracks,
+        this.config.policy.searchResultMinutes,
+        false,
+      ),
+      sessionId: session.sessionId,
+      query,
+      tracks: session.tracks,
+      expiresInMinutes: this.config.policy.searchResultMinutes,
+      needsChoice: false,
+    };
   }
 
   private async findRankedTracks(query: string): Promise<SpotifyTrack[]> {
@@ -186,14 +260,20 @@ export class JukeboxService {
     );
   }
 
-  private async selectSearchResult(index: number, context: CommandContext): Promise<string> {
+  private async selectSearchResultRich(
+    index: number,
+    context: CommandContext,
+  ): Promise<JukeboxReply> {
     const track = this.searches.get(context, index);
-    const response = await this.queueTrack(track, context);
+    const response = await this.queueTrackRich(track, context);
     this.searches.consume(context);
     return response;
   }
 
-  private async queueTrack(track: SpotifyTrack, context: CommandContext): Promise<string> {
+  private async queueTrackRich(
+    track: SpotifyTrack,
+    context: CommandContext,
+  ): Promise<JukeboxReply> {
     try {
       this.ledger.assertTrackNotDuplicate(track, this.now());
     } catch (error) {
@@ -205,14 +285,15 @@ export class JukeboxService {
     }
     const device = await this.spotify.addToQueue(track);
     const recordResult = await this.ledger.record(context.userId, context.userName, track, this.now());
-    const queueEstimate = await this.getQueueEstimate(track);
+    const estimate = await this.getQueueEstimateDetails(track);
+    const persisted = recordResult?.persisted !== false;
 
     const lines = [
       "✅ 已加入播放队列",
       `🎵 ${trackLabel(track)}`,
       `💿 ${track.album?.name ?? "未知专辑"} · ${formatDuration(track.duration_ms)}`,
       `🔈 ${device.name}`,
-      queueEstimate,
+      estimate.text,
     ];
     if (track.catalog_source) {
       lines.splice(
@@ -221,26 +302,47 @@ export class JukeboxService {
         `🔗 来源：${providerLabel(track.catalog_source.provider)}（已匹配到 Spotify）`,
       );
     }
-    if (recordResult?.persisted === false) {
+    if (!persisted) {
       lines.push("⚠️ 已入队，但本地点歌记录暂未保存，请勿重复提交。管理员请检查 data 目录。");
     }
-    return lines.join("\n");
+    return {
+      kind: "queued",
+      text: lines.join("\n"),
+      track,
+      deviceName: device.name,
+      queueEstimate: estimate.text,
+      position: estimate.position,
+      estimatedWaitMs: estimate.estimatedWaitMs,
+      alreadyQueued: false,
+      requestedByName: context.userName || undefined,
+      persisted,
+    };
   }
 
-  private async getQueueEstimate(track: SpotifyTrack): Promise<string> {
+  private async getQueueEstimateDetails(track: SpotifyTrack): Promise<{
+    text: string;
+    position: number | null;
+    estimatedWaitMs: number | null;
+  }> {
     try {
       const [playback, queue] = await Promise.all([
         this.spotify.getPlaybackState(),
         this.spotify.getQueue(),
       ]);
-      return formatQueueEstimate(track, playback, queue);
+      return buildQueueEstimate(track, playback, queue);
     } catch {
       // SpotifyClient owns structured failure logging; avoid duplicating errors here.
-      return "ℹ️ 排队信息暂不可用。";
+      return {
+        text: "ℹ️ 排队信息暂不可用。",
+        position: null,
+        estimatedWaitMs: null,
+      };
     }
   }
 
-  private async findExistingQueuedTrack(track: SpotifyTrack): Promise<string | null> {
+  private async findExistingQueuedTrack(
+    track: SpotifyTrack,
+  ): Promise<Extract<JukeboxReply, { kind: "queued" }> | null> {
     try {
       const [playback, queue] = await Promise.all([
         this.spotify.getPlaybackState(),
@@ -258,10 +360,22 @@ export class JukeboxService {
       const wait = target.estimatedWaitMs === null
         ? "等待时间暂不可用。"
         : `${formatRelativeWait(target.estimatedWaitMs)}后播放。`;
-      return [
-        `ℹ️ “${track.name}”已经在队列中，由 ${attribution.requestedByName} 点播。`,
-        `⏳ 当前第 ${target.position} 首，${wait}`,
-      ].join("\n");
+      const estimateLine = `⏳ 当前第 ${target.position} 首，${wait}`;
+      return {
+        kind: "queued",
+        text: [
+          `ℹ️ “${track.name}”已经在队列中，由 ${attribution.requestedByName} 点播。`,
+          estimateLine,
+        ].join("\n"),
+        track,
+        deviceName: playback?.device?.name ?? null,
+        queueEstimate: estimateLine,
+        position: target.position,
+        estimatedWaitMs: target.estimatedWaitMs,
+        alreadyQueued: true,
+        requestedByName: attribution.requestedByName,
+        persisted: true,
+      };
     } catch {
       // The original conservative duplicate message remains the fallback.
       return null;
@@ -277,34 +391,69 @@ export class JukeboxService {
     return result;
   }
 
-  private async currentSong(): Promise<string> {
+  private async currentSongRich(): Promise<Extract<JukeboxReply, { kind: "current" }>> {
     const playback = await this.spotify.getPlaybackState();
-    if (!playback?.item) return "当前没有检测到正在播放的曲目。";
+    if (!playback?.item) {
+      return {
+        kind: "current",
+        playback: playback ?? null,
+        requestedByName: null,
+        text: "当前没有检测到正在播放的曲目。",
+      };
+    }
 
     const status = playback.is_playing ? "▶️ 正在播放" : "⏸️ 已暂停";
     const progress = `${formatDuration(playback.progress_ms ?? 0)} / ${formatDuration(playback.item.duration_ms)}`;
-    return [status, `🎵 ${trackLabel(playback.item)}`, `⏱️ ${progress}`, `🔈 ${playback.device?.name ?? "未知设备"}`].join("\n");
+    const requestedByName =
+      this.ledger.matchTrackRequest?.(playback.item, this.now())?.requestedByName ?? null;
+    const lines = [
+      status,
+      `🎵 ${trackLabel(playback.item)}`,
+      `⏱️ ${progress}`,
+      `🔈 ${playback.device?.name ?? "未知设备"}`,
+    ];
+    if (requestedByName) {
+      lines.push(`🙋 点歌人：${requestedByName}`);
+    }
+    return {
+      kind: "current",
+      playback,
+      requestedByName,
+      text: lines.join("\n"),
+    };
   }
 
-  private async queue(): Promise<string> {
+  private async queueRich(): Promise<Extract<JukeboxReply, { kind: "queue" }>> {
+    const now = this.now();
     const [queue, playback] = await Promise.all([
       this.spotify.getQueue(),
       this.spotify.getPlaybackState().catch(() => undefined),
     ]);
     const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
-    const attributions = this.ledger.matchQueueRequests(queue.queue, this.now());
-    const upcoming = projection.items.slice(0, 8);
+    const attributions = this.ledger.matchQueueRequests(queue.queue, now);
+    const currentlyPlayingRequestedByName = queue.currently_playing
+      ? this.ledger.matchTrackRequest?.(queue.currently_playing, now)?.requestedByName ?? null
+      : null;
+    const upcomingProjection = projection.items.slice(0, 8);
+    const upcoming: QueueCardEntry[] = upcomingProjection.map((entry) => ({
+      position: entry.position,
+      item: entry.item,
+      requestedByName: attributions[entry.index]?.requestedByName ?? null,
+      estimatedWaitMs: entry.estimatedWaitMs,
+    }));
+    const currentLine = queue.currently_playing
+      ? `正在播放：${trackLabel(queue.currently_playing)}${currentlyPlayingRequestedByName ? ` · 由 ${currentlyPlayingRequestedByName} 点` : ""}`
+      : "当前没有播放曲目";
     const lines = [
-      queue.currently_playing ? `正在播放：${trackLabel(queue.currently_playing)}` : "当前没有播放曲目",
+      currentLine,
       "",
       "接下来：",
     ];
 
     if (upcoming.length === 0) lines.push("（队列为空）");
     else upcoming.forEach((entry) => {
-      const attribution = attributions[entry.index];
       const details = [
-        attribution ? `由 ${attribution.requestedByName} 点` : null,
+        entry.requestedByName ? `由 ${entry.requestedByName} 点` : null,
         entry.estimatedWaitMs === null ? null : `${formatRelativeWait(entry.estimatedWaitMs)}后`,
       ].filter((value): value is string => Boolean(value));
       const suffix = details.length > 0 ? ` · ${details.join(" · ")}` : "";
@@ -313,7 +462,14 @@ export class JukeboxService {
     if (projection.items.length > upcoming.length) {
       lines.push(`…另有 ${projection.items.length - upcoming.length} 首`);
     }
-    return lines.join("\n");
+    return {
+      kind: "queue",
+      text: lines.join("\n"),
+      currentlyPlaying: queue.currently_playing ?? null,
+      currentlyPlayingRequestedByName,
+      upcoming,
+      totalUpcoming: projection.items.length,
+    };
   }
 
   private async mine(context: CommandContext): Promise<string> {
@@ -407,10 +563,17 @@ export class JukeboxService {
     return lines.join("\n");
   }
 
-  private cancelSelection(context: CommandContext): string {
-    return this.searches.cancel(context)
-      ? "✅ 已取消本次候选选择。"
-      : "当前没有待选择的搜索结果。";
+  private cancelSelectionRich(
+    context: CommandContext,
+  ): Extract<JukeboxReply, { kind: "cancelled" }> {
+    const cancelled = this.searches.cancel(context);
+    return {
+      kind: "cancelled",
+      cancelled,
+      text: cancelled
+        ? "✅ 已取消本次候选选择。"
+        : "当前没有待选择的搜索结果。",
+    };
   }
 
   private assertAdmin(isAdmin: boolean): void {
@@ -420,26 +583,40 @@ export class JukeboxService {
   }
 }
 
-function formatQueueEstimate(
+function buildQueueEstimate(
   requestedTrack: SpotifyTrack,
   playback: SpotifyPlaybackState | undefined,
   queue: SpotifyQueue,
-): string {
+): { text: string; position: number | null; estimatedWaitMs: number | null } {
   const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
   const target = findUniqueQueueItem(
     projection,
     (item) => sameSpotifyItem(item, requestedTrack),
   );
-  if (!target) return "ℹ️ 排队信息暂不可用。";
+  if (!target) {
+    return {
+      text: "ℹ️ 排队信息暂不可用。",
+      position: null,
+      estimatedWaitMs: null,
+    };
+  }
   const waitingMilliseconds = target.estimatedWaitMs;
   if (waitingMilliseconds === null) {
-    return `⏳ 预计第 ${target.position} 首轮到，等待时间暂不可用。`;
+    return {
+      text: `⏳ 预计第 ${target.position} 首轮到，等待时间暂不可用。`,
+      position: target.position,
+      estimatedWaitMs: null,
+    };
   }
 
   const waitingTime = waitingMilliseconds < 60_000
     ? "不到 1 分钟"
     : `约 ${Math.ceil(waitingMilliseconds / 60_000)} 分钟`;
-  return `⏳ 预计第 ${target.position} 首轮到，${waitingTime}后播放。`;
+  return {
+    text: `⏳ 预计第 ${target.position} 首轮到，${waitingTime}后播放。`,
+    position: target.position,
+    estimatedWaitMs: waitingMilliseconds,
+  };
 }
 
 function formatSearchResults(

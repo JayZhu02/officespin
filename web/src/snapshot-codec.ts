@@ -134,6 +134,9 @@ function playback(value: unknown): PlaybackView {
     progressMs: nonNegativeInteger(source.progressMs),
     item: nullablePlayerItem(source.item),
     device: nullableDevice(source.device),
+    ...(source.requestedByName === undefined
+      ? {}
+      : { requestedByName: nullableString(source.requestedByName) }),
   };
 }
 

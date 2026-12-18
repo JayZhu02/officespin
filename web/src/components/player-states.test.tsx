@@ -103,6 +103,22 @@ describe("player states", () => {
     expect(screen.getByText("由 小林 点 · 约 3 分钟后")).toBeInTheDocument();
   });
 
+  it("shows the requester attribution on the currently playing track when available", () => {
+    render(
+      <NowPlaying
+        authorized
+        loading={false}
+        playback={{ ...playback, requestedByName: "Alice" }}
+        deviceIssue={null}
+        busyAction={null}
+        controlsDisabled={false}
+        onAction={vi.fn()}
+        onVolume={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("由 Alice 点播")).toBeInTheDocument();
+  });
+
   it("keeps the player mounted when the queue panel throws", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     function BrokenQueue(): ReactElement {

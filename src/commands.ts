@@ -25,7 +25,7 @@ export function parseCommand(raw: string): BotCommand {
   if (!text) return { kind: "help" };
   if (isMusicTrackReference(text)) return { kind: "request", query: text };
 
-  const searchMatch = text.match(/^搜索\s*[+＋:：]?\s*(.+)$/i);
+  const searchMatch = text.match(/^(?:搜索|搜歌)\s*[+＋:：]?\s*(.+)$/i);
   if (searchMatch?.[1]?.trim()) {
     const query = searchMatch[1].replace(/[+＋]+/g, " ").replace(/\s+/g, " ").trim();
     if (query) return { kind: "search", query };
@@ -63,7 +63,7 @@ export function parseCommand(raw: string): BotCommand {
 export function helpText(isAdmin: boolean): string {
   const lines = [
     "🎧 群点歌命令",
-    "• 搜索+歌名/歌手/专辑，然后回复序号",
+    "• 搜索/搜歌+歌名/歌手/专辑（可点击卡片按钮或回复序号入队）",
     "• 点歌 歌名 歌手",
     "• 点歌 网易云 歌名 / 点歌 QQ音乐 歌名",
     "• 直接发送 Spotify、网易云或 QQ 音乐单曲链接",

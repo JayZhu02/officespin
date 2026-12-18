@@ -28,8 +28,8 @@
 
 ## 已实现
 
-- `搜索+<歌名/歌手/专辑>`：返回 5 个候选结果，回复序号后加入队列
-- `点歌 <歌名/歌手/Spotify 链接>`：Spotify 链接直接入队；关键词一次搜索 10 条并按歌名、歌手、专辑和版本确定性排序，歧义结果转为 5 个候选
+- `搜索+<歌名/歌手/专辑>` / `搜歌 <关键词>`：返回 5 个候选结果；飞书默认弹出可点击「加入队列」的交互卡片（同时兼容回复序号入队）
+- `点歌 <歌名/歌手/Spotify 链接>`：Spotify/网易云/QQ 单曲链接直接入队排到当前歌曲之后；飞书群关键词点歌会先弹出搜索结果卡片供选择（钉钉保持高置信自动入队，歧义结果转为 5 个候选）
 - `点歌 网易云 <关键词>`、`点歌 QQ音乐 <关键词>`：限定来源平台搜索；也支持直接发送网易云、QQ 音乐的标准单曲链接
 - 网易云/QQ 结果会按歌名、歌手、专辑和时长保守匹配 Spotify；找不到可信对应版本时明确拒绝，不会把同名歌曲误加入队列
 - 入队成功后反馈预计第几首轮到，以及按当前曲目剩余时长和前方队列估算的等待分钟数
@@ -86,13 +86,23 @@ Spotify Development Mode 对应用所有者、Premium 状态及授权用户数�
 
 项目精确锁定 `dingtalk-stream@2.1.6-beta.1`。官方仓库虽有 `v2.1.6` 标签，但 npm 尚未发布可安装的稳定 `2.1.6` 包；当前 npm 版本包含重连风暴的指数退避与并发保护修复。应用只观察 SDK 的连接状态，不叠加第二套重连器。
 
-### 飞书
+### 飞书（默认）
 
 1. 在[飞书开放平台](https://open.feishu.cn/)创建企业自建应用，并启用机器人能力。
-2. 在“事件与回调”中选择 **使用长连接接收事件**，订阅 `im.message.receive_v1`。
-3. 为应用开通接收消息和以机器人身份发送消息所需权限，并发布应用。
-4. 记下 App ID 和 App Secret，把机器人加入目标群。
+2. 在 **事件与回调**：
+   - **事件配置**：订阅方式选择 **使用长连接接收事件**，添加事件 `im.message.receive_v1`（接收消息）。
+   - **回调配置**：订阅方式选择 **使用长连接接收回调**，添加回调 `card.action.trigger`（卡片回传交互，搜索卡片选歌、刷新队列、卡片切歌按钮必需）。
+3. 在 **权限管理** 开通以下应用权限并发布应用：
+   - `im:message`（获取与发送单聊、群组消息）
+   - `im:message:send_as_bot`（以机器人身份发送消息）
+   - `im:message.group_at_msg:readonly`（读取群聊中 `@机器人` 的消息）
+   - `im:message.p2p_msg:readonly`（读取单聊消息）
+   - `im:message:update`（更新已发送的交互卡片，用于慢响应超过 2.2 秒时的异步卡片刷新）
+   - `contact:user.base:readonly`（可选但推荐：获取点歌人真实姓名，也可改用 `im:chat.members:read` 读取群成员昵称；未开通时将显示为“飞书群友”）
+4. 记下 App ID 和 App Secret，发布应用版本并把机器人加入目标群。
 5. 群聊默认只有 `@机器人` 的文本消息会触发命令；私聊默认可直接发送。两项策略都可在 Web 设置页调整。
+
+> 交互卡片行为：在飞书群里发送 `@机器人 点歌 晴天` 或 `@机器人 搜歌 稻香`，机器人会回复搜索结果卡片；点击任意一首右侧的「加入队列」按钮，就会把歌曲添加到 Spotify 当前播放曲目的下一顺位（队列末尾/当前排队后），并原地更新卡片显示排位和预计等待时间；`队列` 与 `当前` 也会返回带「刷新」「切歌」按钮的卡片。
 
 飞书接入使用官方 [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk)；长连接配置可参考[飞书官方长连接模式说明](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode)。
 
@@ -111,12 +121,12 @@ npm.cmd ci
 2. **环境变量**：在 `.env` 中填写 Spotify 凭证，以及钉钉或飞书中的一组凭证。例如：
 
 ```dotenv
-ACTIVE_CHAT_PLATFORM=dingtalk
-DINGTALK_CLIENT_ID=
-DINGTALK_CLIENT_SECRET=
-# 若使用飞书，则改为 ACTIVE_CHAT_PLATFORM=feishu 并填写：
-# FEISHU_APP_ID=
-# FEISHU_APP_SECRET=
+ACTIVE_CHAT_PLATFORM=feishu
+FEISHU_APP_ID=
+FEISHU_APP_SECRET=
+# 若改用钉钉，则改为 ACTIVE_CHAT_PLATFORM=dingtalk 并填写：
+# DINGTALK_CLIENT_ID=
+# DINGTALK_CLIENT_SECRET=
 SPOTIFY_CLIENT_ID=
 SPOTIFY_CLIENT_SECRET=
 SPOTIFY_REDIRECT_URI=http://127.0.0.1:3000/auth/spotify/callback
@@ -155,9 +165,10 @@ npm.cmd run dev
 浏览器打开 `http://127.0.0.1:3000/settings` 完成配置，再回到 `http://127.0.0.1:3000/` 点击“连接 Spotify”完成授权。随后可在已启用的钉钉或飞书群测试：
 
 ```text
+@点歌机器人 点歌 晴天 周杰伦
+@点歌机器人 搜歌 稻香 周杰伦
 @点歌机器人 搜索+晴天 周杰伦
 @点歌机器人 1
-@点歌机器人 点歌 晴天 周杰伦
 @点歌机器人 我的点歌
 @点歌机器人 我的ID
 @点歌机器人 状态

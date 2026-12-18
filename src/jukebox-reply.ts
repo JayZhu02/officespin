@@ -1,0 +1,67 @@
+import type {
+  SpotifyPlayableItem,
+  SpotifyPlaybackState,
+  SpotifyTrack,
+} from "./spotify-types.js";
+
+export interface QueueCardEntry {
+  position: number;
+  item: SpotifyPlayableItem;
+  requestedByName: string | null;
+  estimatedWaitMs: number | null;
+}
+
+export type JukeboxReply =
+  | {
+      kind: "text";
+      text: string;
+    }
+  | {
+      kind: "search_results";
+      text: string;
+      sessionId: string;
+      query: string;
+      tracks: readonly SpotifyTrack[];
+      expiresInMinutes: number;
+      needsChoice: boolean;
+    }
+  | {
+      kind: "queued";
+      text: string;
+      track: SpotifyTrack;
+      deviceName: string | null;
+      queueEstimate: string;
+      position: number | null;
+      estimatedWaitMs: number | null;
+      alreadyQueued: boolean;
+      requestedByName?: string;
+      persisted: boolean;
+    }
+  | {
+      kind: "queue";
+      text: string;
+      currentlyPlaying: SpotifyPlayableItem | null;
+      currentlyPlayingRequestedByName?: string | null;
+      upcoming: readonly QueueCardEntry[];
+      totalUpcoming: number;
+    }
+  | {
+      kind: "current";
+      text: string;
+      playback: SpotifyPlaybackState | null;
+      requestedByName?: string | null;
+    }
+  | {
+      kind: "skipped";
+      text: string;
+    }
+  | {
+      kind: "cancelled";
+      text: string;
+      cancelled: boolean;
+    }
+  | {
+      kind: "error";
+      text: string;
+      code?: string;
+    };

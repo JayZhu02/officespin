@@ -326,3 +326,21 @@ test("keeps an in-memory record and emits a structured event when persistence fa
   });
   assert.doesNotMatch(JSON.stringify(events), /private-user-id|Alice/);
 });
+
+test("matches the most recent requester attribution for a currently playing track", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const played = track("track000000000000000060");
+  const ledger = new RequestLedger(directory, { duplicateWindowMinutes: 30 });
+
+  await ledger.record("user-1", "Alice", played, now - 40 * 60_000);
+  await ledger.record("user-2", "Bob", played, now - 10 * 60_000);
+
+  assert.deepEqual(ledger.matchTrackRequest(played, now), {
+    requestedByName: "Bob",
+    requestedAt: now - 10 * 60_000,
+  });
+  assert.equal(ledger.matchTrackRequest(played, now + 60 * 60_000), null);
+  assert.equal(ledger.matchTrackRequest(null, now), null);
+});

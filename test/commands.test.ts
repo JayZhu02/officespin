@@ -63,6 +63,14 @@ test("parses search commands with song, artist, and album terms", () => {
     kind: "search",
     query: "晴天 周杰伦",
   });
+  assert.deepEqual(parseCommand("搜歌 稻香 周杰伦"), {
+    kind: "search",
+    query: "稻香 周杰伦",
+  });
+  assert.deepEqual(parseCommand("搜歌+晴天"), {
+    kind: "search",
+    query: "晴天",
+  });
 });
 
 test("parses bare and labelled search-result selections", () => {

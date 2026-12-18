@@ -32,6 +32,7 @@ export interface PlaybackView {
   progressMs: number;
   item: PlayerItemView | null;
   device: DeviceView | null;
+  requestedByName?: string | null;
 }
 
 export interface PlayerResponse {

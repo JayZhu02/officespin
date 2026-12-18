@@ -12,6 +12,8 @@ import {
 import {
   FeishuBot,
   type FeishuBotLogger,
+  type FeishuCardActionHandler,
+  type FeishuMessageHandler,
 } from "./feishu-bot.js";
 
 export interface ChatPlatformRuntimeConfiguration {
@@ -51,6 +53,8 @@ export interface ChatPlatformRuntimeLogger {
 
 export interface ChatPlatformRuntimeOptions {
   handler: ChatMessageHandler;
+  feishuMessageHandler?: FeishuMessageHandler;
+  feishuCardActionHandler?: FeishuCardActionHandler;
   dingtalkLogger?: DingTalkBotLogger;
   feishuLogger?: FeishuBotLogger;
   logger?: ChatPlatformRuntimeLogger;
@@ -85,6 +89,7 @@ export class ChatPlatformRuntime {
         });
       }
       const settings = configuration.feishu;
+      const isProductionHandler = handler === options.handler;
       return new FeishuBot({
         appId: settings.appId ?? "",
         appSecret: settings.appSecret ?? "",
@@ -92,7 +97,10 @@ export class ChatPlatformRuntime {
         busyReplyCooldownMs: settings.busyReplyCooldownMs,
         requireMention: settings.requireMention,
         allowDirectMessages: settings.allowDirectMessages,
-        handler,
+        handler: isProductionHandler && options.feishuMessageHandler
+          ? options.feishuMessageHandler
+          : handler,
+        cardActionHandler: isProductionHandler ? options.feishuCardActionHandler : undefined,
         logger: options.feishuLogger,
       });
     });

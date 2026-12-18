@@ -1,7 +1,16 @@
 import {
-  createLarkChannel,
+  Client,
+  Domain,
+  EventDispatcher,
   LoggerLevel,
+  normalize,
+  normalizeCardAction,
+  WSClient,
+  type BotIdentity,
+  type CardActionEvent,
   type NormalizedMessage,
+  type RawCardActionEvent,
+  type RawMessageEvent,
   type SendInput,
   type SendOptions,
   type SendResult,
@@ -14,15 +23,29 @@ import {
   type ChatConnectionStatus,
   type ChatPlatformBot,
 } from "./chat-platform.js";
+import { UserVisibleError } from "./errors.js";
+import {
+  buildNoticeCard,
+  buildProcessingCard,
+  type FeishuCard2,
+  type FeishuCardCallbackResponse,
+  type FeishuOutboundReply,
+} from "./feishu-cards.js";
 import { redactProcessIdentifier } from "./id-redaction.js";
 
 const DEFAULT_MESSAGE_ID_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS = 10_000;
+const DEFAULT_MAX_REMEMBERED_USER_NAMES = 2_000;
 const DEFAULT_CONNECTION_STATE_POLL_MS = 1_000;
 const DEFAULT_MAX_QUEUED_MESSAGES = 100;
 const DEFAULT_BUSY_REPLY_COOLDOWN_MS = 60_000;
 const DEFAULT_MAX_BUSY_REPLY_TASKS = 4;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 15_000;
+const DEFAULT_CARD_ACTION_INLINE_TIMEOUT_MS = 2_200;
+const DEFAULT_USER_NAME_LOOKUP_TIMEOUT_MS = 800;
+const USER_NAME_CACHE_TTL_MS = 6 * 60 * 60 * 1_000;
+const USER_NAME_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1_000;
+const MAX_CHAT_MEMBER_PAGES = 5;
 const OVERLOAD_LOG_SUMMARY_INTERVAL_MS = 60_000;
 const DEFAULT_FAILURE_REPLY = "这次操作失败了，请稍后再试。";
 const DEFAULT_BUSY_REPLY = "当前点歌请求较多，请稍后再试。";
@@ -33,10 +56,29 @@ export type FeishuCommandContext = ChatCommandContext & {
   platform: "feishu";
 };
 
+export type FeishuMessageResult = string | FeishuOutboundReply;
+
 export type FeishuMessageHandler = (
   rawText: string,
   context: FeishuCommandContext,
-) => string | Promise<string>;
+) => FeishuMessageResult | Promise<FeishuMessageResult>;
+
+export interface FeishuCardActionContext {
+  platform: "feishu";
+  userId: string;
+  userName: string;
+  conversationId: string;
+  chatId: string;
+  messageId: string;
+  actionTag: string;
+  actionValue: unknown;
+  actionName?: string;
+  actionOption?: string;
+}
+
+export type FeishuCardActionHandler = (
+  context: FeishuCardActionContext,
+) => FeishuCardCallbackResponse | Promise<FeishuCardCallbackResponse>;
 
 export interface FeishuLogMetadata {
   readonly [key: string]: unknown;
@@ -52,7 +94,7 @@ type FeishuUnsubscribe = () => void;
 
 /**
  * Narrow Channel surface owned by this adapter. Keeping this port small makes
- * connection, event, overload, and reply behavior deterministic in tests.
+ * connection, event, overload, card action, and reply behavior deterministic in tests.
  */
 export interface FeishuChannel {
   connect(): Promise<void>;
@@ -69,11 +111,18 @@ export interface FeishuChannel {
     name: "reconnecting" | "reconnected",
     handler: () => void,
   ): FeishuUnsubscribe;
+  onCardAction?(
+    handler: (
+      event: CardActionEvent,
+    ) => FeishuCardCallbackResponse | void | Promise<FeishuCardCallbackResponse | void>,
+  ): FeishuUnsubscribe;
   send(
     to: string,
     input: SendInput,
     options?: SendOptions,
   ): Promise<SendResult>;
+  patchCard?(messageId: string, card: FeishuCard2): Promise<void>;
+  resolveUserName?(openId: string, chatId?: string): Promise<string | undefined>;
 }
 
 export interface FeishuChannelFactoryOptions {
@@ -93,6 +142,8 @@ export interface FeishuBotOptions {
   appId: string;
   appSecret: string;
   handler: FeishuMessageHandler;
+  cardActionHandler?: FeishuCardActionHandler;
+  cardActionInlineTimeoutMs?: number;
   logger?: FeishuBotLogger;
   messageIdTtlMs?: number;
   maxRememberedMessageIds?: number;
@@ -139,6 +190,12 @@ export type FeishuEventCode =
   | "FEISHU_MESSAGE_PROCESSING"
   | "FEISHU_COMMAND_FAILED"
   | "FEISHU_COMMAND_EMPTY_REPLY"
+  | "FEISHU_CARD_SEND_FALLBACK"
+  | "FEISHU_CARD_ACTION_DROPPED_STOPPED"
+  | "FEISHU_CARD_ACTION_PROCESSING"
+  | "FEISHU_CARD_ACTION_FAILED"
+  | "FEISHU_CARD_ACTION_DEFERRED"
+  | "FEISHU_CARD_PATCH_FAILED"
   | "FEISHU_REPLY_SENT"
   | "FEISHU_REPLY_FAILED";
 
@@ -161,42 +218,361 @@ const defaultLogger: FeishuBotLogger = {
   },
 };
 
-const defaultChannelFactory: FeishuChannelFactory = (options) => {
-  const channel = createLarkChannel({
-    appId: options.appId,
-    appSecret: options.appSecret,
-    transport: options.transport,
-    handshakeTimeoutMs: options.handshakeTimeoutMs,
-    loggerLevel: LoggerLevel.error,
-    source: "office-jukebox",
-    policy: {
-      requireMention: options.requireMention,
-      dmMode: options.dmMode,
-      respondToMentionAll: false,
-    },
-    // The jukebox owns one global bounded queue; an additional per-chat queue
-    // would hide the true backlog and allow cross-chat concurrency.
-    safety: {
-      chatQueue: { enabled: false },
-    },
-  });
-  return Object.assign(channel, {
-    forceDisconnect(): void {
-      channel.rawWsClient?.close({ force: true });
-    },
-  });
-};
+/**
+ * Single-WebSocket Feishu transport over official SDK primitives (`Client` +
+ * `WSClient` + `EventDispatcher`), keeping IM events and interactive card
+ * callback responses (`card.action.trigger`) on one connection.
+ */
+class SdkFeishuChannel implements FeishuChannel {
+  private readonly rawClient: Client;
+  private rawWsClient: WSClient | undefined;
+  private botIdentity: BotIdentity | undefined;
+  private readonly userNameCache = new Map<
+    string,
+    { name: string | undefined; expiresAt: number }
+  >();
+  private readonly messageHandlers = new Set<(message: NormalizedMessage) => void | Promise<void>>();
+  private readonly errorHandlers = new Set<(error: Error) => void>();
+  private readonly reconnectingHandlers = new Set<() => void>();
+  private readonly reconnectedHandlers = new Set<() => void>();
+  private cardActionHandler:
+    | ((
+        event: CardActionEvent,
+      ) => FeishuCardCallbackResponse | void | Promise<FeishuCardCallbackResponse | void>)
+    | undefined;
+
+  constructor(private readonly options: FeishuChannelFactoryOptions) {
+    this.rawClient = new Client({
+      appId: options.appId,
+      appSecret: options.appSecret,
+      domain: Domain.Feishu,
+      loggerLevel: LoggerLevel.error,
+    });
+  }
+
+  async connect(): Promise<void> {
+    const botIdentity = await this.fetchBotIdentity();
+    this.botIdentity = botIdentity;
+    const dispatcher = new EventDispatcher({
+      loggerLevel: LoggerLevel.error,
+    }).register({
+      "im.message.receive_v1": async (raw: unknown) => {
+        try {
+          const message = await normalize(raw as RawMessageEvent, {
+            botIdentity,
+            stripBotMentions: true,
+          });
+          for (const handler of this.messageHandlers) {
+            await handler(message);
+          }
+        } catch (error) {
+          this.emitError(error instanceof Error ? error : new Error(String(error)));
+        }
+      },
+      "card.action.trigger": async (raw: unknown) => {
+        const event = normalizeCardAction(raw as RawCardActionEvent);
+        if (!event || !this.cardActionHandler) return undefined;
+        return await this.cardActionHandler(event);
+      },
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(
+          new Error(
+            `Feishu WebSocket handshake did not complete within ${this.options.handshakeTimeoutMs}ms`,
+          ),
+        );
+      }, this.options.handshakeTimeoutMs);
+
+      const wsClient = new WSClient({
+        appId: this.options.appId,
+        appSecret: this.options.appSecret,
+        domain: Domain.Feishu,
+        loggerLevel: LoggerLevel.error,
+        autoReconnect: true,
+        handshakeTimeoutMs: this.options.handshakeTimeoutMs,
+        onReady: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        },
+        onError: (error) => {
+          if (settled) {
+            this.emitError(error);
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(error);
+        },
+        onReconnecting: () => {
+          for (const handler of this.reconnectingHandlers) handler();
+        },
+        onReconnected: () => {
+          for (const handler of this.reconnectedHandlers) handler();
+        },
+      });
+      this.rawWsClient = wsClient;
+      wsClient.start({ eventDispatcher: dispatcher });
+    });
+  }
+
+  disconnect(): void {
+    this.rawWsClient?.close({});
+    this.rawWsClient = undefined;
+  }
+
+  forceDisconnect(): void {
+    this.rawWsClient?.close({ force: true });
+    this.rawWsClient = undefined;
+  }
+
+  getConnectionStatus(): WSConnectionStatus | undefined {
+    return this.rawWsClient?.getConnectionStatus();
+  }
+
+  on(
+    name: "message",
+    handler: (message: NormalizedMessage) => void | Promise<void>,
+  ): FeishuUnsubscribe;
+  on(name: "error", handler: (error: Error) => void): FeishuUnsubscribe;
+  on(
+    name: "reconnecting" | "reconnected",
+    handler: () => void,
+  ): FeishuUnsubscribe;
+  on(
+    name: "message" | "error" | "reconnecting" | "reconnected",
+    handler:
+      | ((message: NormalizedMessage) => void | Promise<void>)
+      | ((error: Error) => void)
+      | (() => void),
+  ): FeishuUnsubscribe {
+    if (name === "message") {
+      const typed = handler as (message: NormalizedMessage) => void | Promise<void>;
+      this.messageHandlers.add(typed);
+      return () => {
+        this.messageHandlers.delete(typed);
+      };
+    }
+    if (name === "error") {
+      const typed = handler as (error: Error) => void;
+      this.errorHandlers.add(typed);
+      return () => {
+        this.errorHandlers.delete(typed);
+      };
+    }
+    const set = name === "reconnecting" ? this.reconnectingHandlers : this.reconnectedHandlers;
+    const typed = handler as () => void;
+    set.add(typed);
+    return () => {
+      set.delete(typed);
+    };
+  }
+
+  onCardAction(
+    handler: (
+      event: CardActionEvent,
+    ) => FeishuCardCallbackResponse | void | Promise<FeishuCardCallbackResponse | void>,
+  ): FeishuUnsubscribe {
+    this.cardActionHandler = handler;
+    return () => {
+      if (this.cardActionHandler === handler) {
+        this.cardActionHandler = undefined;
+      }
+    };
+  }
+
+  async send(
+    to: string,
+    input: SendInput,
+    options: SendOptions = {},
+  ): Promise<SendResult> {
+    const { msgType, content } = serializeSendInput(input);
+    const serializedContent = JSON.stringify(content);
+
+    if (options.replyTo) {
+      try {
+        const replyResponse = await this.rawClient.im.v1.message.reply({
+          path: { message_id: options.replyTo },
+          data: {
+            msg_type: msgType,
+            content: serializedContent,
+            reply_in_thread: options.replyInThread,
+          },
+        });
+        const messageId = replyResponse?.data?.message_id;
+        if (!messageId) {
+          throw new Error("Feishu reply response missing message_id");
+        }
+        return { messageId };
+      } catch (error) {
+        if (!isReplyTargetGoneError(error)) {
+          throw error;
+        }
+      }
+    }
+
+    const createResponse = await this.rawClient.im.v1.message.create({
+      params: { receive_id_type: "chat_id" },
+      data: {
+        receive_id: to,
+        msg_type: msgType,
+        content: serializedContent,
+      },
+    });
+    const messageId = createResponse?.data?.message_id;
+    if (!messageId) {
+      throw new Error("Feishu create response missing message_id");
+    }
+    return { messageId };
+  }
+
+  async patchCard(messageId: string, card: FeishuCard2): Promise<void> {
+    await this.rawClient.im.v1.message.patch({
+      path: { message_id: messageId },
+      data: {
+        content: JSON.stringify(card),
+      },
+    });
+  }
+
+  async resolveUserName(openId: string, chatId?: string): Promise<string | undefined> {
+    const normalizedOpenId = nonEmptyString(openId);
+    if (!normalizedOpenId) return undefined;
+
+    const now = Date.now();
+    const cached = this.readCachedUserName(normalizedOpenId, now);
+    if (cached.hit) return cached.name;
+
+    try {
+      const response = await this.rawClient.contact.v3.user.get({
+        path: { user_id: normalizedOpenId },
+        params: { user_id_type: "open_id" },
+      });
+      const user = response?.data?.user;
+      const resolved = nonEmptyString(user?.name)
+        ?? nonEmptyString(user?.nickname)
+        ?? nonEmptyString(user?.en_name);
+      if (resolved) {
+        this.writeCachedUserName(normalizedOpenId, resolved, now + USER_NAME_CACHE_TTL_MS);
+        return resolved;
+      }
+    } catch {
+      // Missing contact:user.base:readonly or external tenant restriction; fall back below.
+    }
+
+    const normalizedChatId = nonEmptyString(chatId);
+    if (normalizedChatId) {
+      try {
+        let pageToken: string | undefined;
+        let matchedName: string | undefined;
+        for (let page = 0; page < MAX_CHAT_MEMBER_PAGES; page += 1) {
+          const membersResponse = await this.rawClient.im.v1.chatMembers.get({
+            path: { chat_id: normalizedChatId },
+            params: {
+              member_id_type: "open_id",
+              page_size: 100,
+              ...(pageToken ? { page_token: pageToken } : {}),
+            },
+          });
+          const items = membersResponse?.data?.items ?? [];
+          for (const member of items) {
+            const memberId = nonEmptyString(member.member_id);
+            const memberName = nonEmptyString(member.name);
+            if (!memberId || !memberName) continue;
+            this.writeCachedUserName(memberId, memberName, now + USER_NAME_CACHE_TTL_MS);
+            if (memberId === normalizedOpenId) {
+              matchedName = memberName;
+            }
+          }
+          if (matchedName || !membersResponse?.data?.has_more || !membersResponse?.data?.page_token) {
+            break;
+          }
+          pageToken = membersResponse.data.page_token;
+        }
+        if (matchedName) return matchedName;
+      } catch {
+        // Missing im:chat.members:read or im:chat:readonly; fall back to negative cache.
+      }
+    }
+
+    this.writeCachedUserName(
+      normalizedOpenId,
+      undefined,
+      now + USER_NAME_NEGATIVE_CACHE_TTL_MS,
+    );
+    return undefined;
+  }
+
+  private readCachedUserName(
+    openId: string,
+    now: number,
+  ): { hit: true; name: string | undefined } | { hit: false } {
+    const entry = this.userNameCache.get(openId);
+    if (!entry) return { hit: false };
+    if (entry.expiresAt <= now) {
+      this.userNameCache.delete(openId);
+      return { hit: false };
+    }
+    return { hit: true, name: entry.name };
+  }
+
+  private writeCachedUserName(
+    openId: string,
+    name: string | undefined,
+    expiresAt: number,
+  ): void {
+    this.userNameCache.delete(openId);
+    this.userNameCache.set(openId, { name, expiresAt });
+    while (this.userNameCache.size > DEFAULT_MAX_REMEMBERED_USER_NAMES) {
+      const oldest = this.userNameCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.userNameCache.delete(oldest);
+    }
+  }
+
+  private async fetchBotIdentity(): Promise<BotIdentity> {
+    const response = (await this.rawClient.request({
+      url: "/open-apis/bot/v3/info",
+      method: "GET",
+    })) as { bot?: { open_id?: string; app_name?: string } };
+    const openId = response?.bot?.open_id;
+    if (!openId) {
+      throw new Error("Could not resolve Feishu bot identity via /open-apis/bot/v3/info");
+    }
+    return {
+      openId,
+      name: response.bot?.app_name ?? "bot",
+    };
+  }
+
+  private emitError(error: Error): void {
+    for (const handler of this.errorHandlers) handler(error);
+  }
+}
+
+const defaultChannelFactory: FeishuChannelFactory = (options) =>
+  new SdkFeishuChannel(options);
 
 /**
- * Feishu self-built application adapter using the official WebSocket Channel.
- * Event callbacks only validate, deduplicate, and enqueue work, so the SDK can
- * acknowledge inbound events without waiting on Spotify or outbound replies.
+ * Feishu self-built application adapter using WebSocket long connection.
+ * Event callbacks validate, deduplicate, and enqueue work so the SDK can
+ * acknowledge inbound events without waiting on Spotify or outbound replies,
+ * while interactive card callbacks race a 2.2s inline deadline and fall back
+ * to async `im.v1.message.patch` updates.
  */
 export class FeishuBot implements ChatPlatformBot {
   readonly platform = "feishu" as const;
 
   private readonly channel: FeishuChannel;
   private readonly handler: FeishuMessageHandler;
+  private readonly cardActionHandler?: FeishuCardActionHandler;
+  private readonly cardActionInlineTimeoutMs: number;
   private readonly logger: FeishuBotLogger;
   private readonly now: () => number;
   private readonly messageIdTtlMs: number;
@@ -211,8 +587,10 @@ export class FeishuBot implements ChatPlatformBot {
   private readonly allowDirectMessages: boolean;
   private readonly baseSensitiveLogValues: readonly string[];
   private readonly seenMessageIds = new Map<string, number>();
+  private readonly userNames = new Map<string, string>();
   private readonly busyReplyNextAllowedAt = new Map<string, number>();
   private readonly busyReplyTasks = new Set<Promise<void>>();
+  private readonly inFlightCardTasks = new Set<Promise<void>>();
 
   private processingTail: Promise<void> = Promise.resolve();
   private connectPromise: Promise<void> | undefined;
@@ -234,6 +612,12 @@ export class FeishuBot implements ChatPlatformBot {
     if (!options.appSecret.trim()) throw new Error("appSecret must not be empty");
 
     this.handler = options.handler;
+    this.cardActionHandler = options.cardActionHandler;
+    this.cardActionInlineTimeoutMs = positiveInteger(
+      options.cardActionInlineTimeoutMs,
+      DEFAULT_CARD_ACTION_INLINE_TIMEOUT_MS,
+      "cardActionInlineTimeoutMs",
+    );
     this.logger = options.logger ?? defaultLogger;
     this.now = options.now ?? Date.now;
     this.messageIdTtlMs = positiveInteger(
@@ -291,6 +675,7 @@ export class FeishuBot implements ChatPlatformBot {
     this.channel.on("reconnecting", this.onReconnecting);
     this.channel.on("reconnected", this.onReconnected);
     this.channel.on("error", this.onChannelError);
+    this.channel.onCardAction?.(this.onCardAction);
   }
 
   get isRunning(): boolean {
@@ -399,8 +784,12 @@ export class FeishuBot implements ChatPlatformBot {
     if (this.busyReplyTasks.size > 0) {
       await Promise.allSettled([...this.busyReplyTasks]);
     }
+    if (this.inFlightCardTasks.size > 0) {
+      await Promise.allSettled([...this.inFlightCardTasks]);
+    }
 
     this.seenMessageIds.clear();
+    this.userNames.clear();
     this.busyReplyNextAllowedAt.clear();
     this.overloadLogState = undefined;
     this.lastConnectionStatus = "stopped";
@@ -448,6 +837,8 @@ export class FeishuBot implements ChatPlatformBot {
       );
       return;
     }
+
+    this.rememberUserName(message.senderId, message.senderName);
 
     if (message.rawContentType !== "text") {
       this.safeLog(
@@ -523,14 +914,196 @@ export class FeishuBot implements ChatPlatformBot {
     this.processingTail = this.processingTail.then(process, process);
   };
 
+  private readonly onCardAction = async (
+    event: CardActionEvent,
+  ): Promise<FeishuCardCallbackResponse | void> => {
+    const sensitiveValues = compactSensitiveValues(
+      event.messageId,
+      event.chatId,
+      event.operator?.openId,
+      event.operator?.userId,
+      event.operator?.name,
+    );
+
+    if (!this.acceptingMessages) {
+      this.safeLog(
+        "warn",
+        "FEISHU_CARD_ACTION_DROPPED_STOPPED",
+        "忽略停止期间收到的飞书卡片交互",
+        { messageId: event?.messageId },
+        sensitiveValues,
+      );
+      return undefined;
+    }
+
+    if (!this.cardActionHandler) {
+      return undefined;
+    }
+
+    const operatorName = nonEmptyString(event.operator.name);
+    if (operatorName) {
+      this.rememberUserName(event.operator.openId, operatorName);
+    }
+
+    this.safeLog(
+      "info",
+      "FEISHU_CARD_ACTION_PROCESSING",
+      "开始处理飞书卡片交互",
+      {
+        messageId: event.messageId,
+        chatId: event.chatId,
+        openId: event.operator.openId,
+        actionTag: event.action.tag,
+      },
+      sensitiveValues,
+    );
+
+    const workPromise = (async () => {
+      const resolvedName = await this.resolveDisplayName(
+        event.operator.openId,
+        event.chatId,
+        operatorName,
+      );
+      const context: FeishuCardActionContext = {
+        platform: "feishu",
+        userId: event.operator.openId,
+        userName: resolvedName,
+        conversationId: qualifyFeishuConversationId(event.chatId),
+        chatId: event.chatId,
+        messageId: event.messageId,
+        actionTag: event.action.tag,
+        actionValue: event.action.value,
+        actionName: event.action.name,
+        actionOption: event.action.option,
+      };
+      return await this.cardActionHandler!(context);
+    })();
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    const raceResult = await Promise.race([
+      workPromise.then(
+        (response) => ({ settled: true as const, ok: true as const, response }),
+        (error: unknown) => ({ settled: true as const, ok: false as const, error }),
+      ),
+      new Promise<{ settled: false }>((resolve) => {
+        timeoutHandle = setTimeout(() => {
+          resolve({ settled: false });
+        }, this.cardActionInlineTimeoutMs);
+        timeoutHandle.unref?.();
+      }),
+    ]);
+    if (timeoutHandle !== undefined) {
+      clearTimeout(timeoutHandle);
+    }
+
+    if (raceResult.settled) {
+      if (raceResult.ok) {
+        return raceResult.response;
+      }
+      this.safeLog(
+        "error",
+        "FEISHU_CARD_ACTION_FAILED",
+        "飞书卡片交互处理失败",
+        {
+          messageId: event.messageId,
+          chatId: event.chatId,
+          openId: event.operator.openId,
+          ...errorMetadata(raceResult.error),
+        },
+        sensitiveValues,
+      );
+      return {
+        toast: {
+          type: "error",
+          content: toSafeCardErrorMessage(raceResult.error, this.failureReply),
+        },
+      };
+    }
+
+    this.safeLog(
+      "info",
+      "FEISHU_CARD_ACTION_DEFERRED",
+      "飞书卡片交互超过内联响应窗口，转为异步更新卡片",
+      {
+        messageId: event.messageId,
+        chatId: event.chatId,
+        openId: event.operator.openId,
+      },
+      sensitiveValues,
+    );
+
+    const backgroundTask = workPromise
+      .then(async (response) => {
+        const nextCard = response.card?.data;
+        if (!nextCard || !this.channel.patchCard) return;
+        await this.channel.patchCard(event.messageId, nextCard);
+      })
+      .catch(async (error: unknown) => {
+        this.safeLog(
+          "error",
+          "FEISHU_CARD_ACTION_FAILED",
+          "异步飞书卡片交互失败",
+          {
+            messageId: event.messageId,
+            chatId: event.chatId,
+            openId: event.operator.openId,
+            ...errorMetadata(error),
+          },
+          sensitiveValues,
+        );
+        if (!this.channel.patchCard) return;
+        try {
+          await this.channel.patchCard(
+            event.messageId,
+            buildNoticeCard(
+              "操作失败",
+              toSafeCardErrorMessage(error, this.failureReply),
+              "red",
+            ),
+          );
+        } catch (patchError) {
+          this.safeLog(
+            "warn",
+            "FEISHU_CARD_PATCH_FAILED",
+            "异步更新飞书卡片失败",
+            {
+              messageId: event.messageId,
+              chatId: event.chatId,
+              ...errorMetadata(patchError),
+            },
+            sensitiveValues,
+          );
+        }
+      })
+      .finally(() => {
+        this.inFlightCardTasks.delete(backgroundTask);
+      });
+    this.inFlightCardTasks.add(backgroundTask);
+
+    return {
+      toast: {
+        type: "info",
+        content: "正在处理，请稍候...",
+      },
+      card: {
+        type: "raw",
+        data: buildProcessingCard("正在处理请求，请稍候..."),
+      },
+    };
+  };
+
   private async processMessage(
     message: NormalizedMessage,
     sensitiveValues: readonly string[],
   ): Promise<void> {
+    const resolvedName = await this.resolveDisplayName(
+      message.senderId,
+      message.chatId,
+      message.senderName,
+    );
     const context: FeishuCommandContext = {
       platform: "feishu",
       userId: message.senderId,
-      userName: message.senderName ?? "",
+      userName: resolvedName,
       conversationId: qualifyFeishuConversationId(message.chatId),
     };
 
@@ -547,9 +1120,10 @@ export class FeishuBot implements ChatPlatformBot {
       sensitiveValues,
     );
 
-    let reply: string;
+    let reply: FeishuOutboundReply;
     try {
-      reply = await this.handler(message.content.trim(), context);
+      const result = await this.handler(message.content.trim(), context);
+      reply = normalizeOutboundReply(result);
     } catch (error) {
       this.safeLog(
         "error",
@@ -563,10 +1137,10 @@ export class FeishuBot implements ChatPlatformBot {
         },
         sensitiveValues,
       );
-      reply = this.failureReply;
+      reply = { kind: "text", text: this.failureReply };
     }
 
-    if (typeof reply !== "string" || reply.trim().length === 0) {
+    if (reply.kind === "text" && reply.text.trim().length === 0) {
       this.safeLog(
         "warn",
         "FEISHU_COMMAND_EMPTY_REPLY",
@@ -578,12 +1152,12 @@ export class FeishuBot implements ChatPlatformBot {
     }
 
     try {
-      await this.sendReply(message, reply);
+      await this.sendOutboundReply(message, reply, sensitiveValues);
       this.safeLog(
         "info",
         "FEISHU_REPLY_SENT",
         "飞书机器人回复已发送",
-        { messageId: message.messageId },
+        { messageId: message.messageId, replyKind: reply.kind },
         sensitiveValues,
       );
     } catch (error) {
@@ -600,6 +1174,40 @@ export class FeishuBot implements ChatPlatformBot {
     }
   }
 
+  private async sendOutboundReply(
+    message: Pick<NormalizedMessage, "chatId" | "messageId">,
+    reply: FeishuOutboundReply,
+    sensitiveValues: readonly string[],
+  ): Promise<void> {
+    if (reply.kind === "text") {
+      await this.sendReply(message, reply.text);
+      return;
+    }
+
+    try {
+      await this.channel.send(
+        message.chatId,
+        { card: reply.card },
+        { replyTo: message.messageId },
+      );
+    } catch (error) {
+      this.safeLog(
+        "warn",
+        "FEISHU_CARD_SEND_FALLBACK",
+        "发送飞书卡片失败，降级为纯文本回复",
+        {
+          messageId: message.messageId,
+          chatId: message.chatId,
+          ...errorMetadata(error),
+        },
+        sensitiveValues,
+      );
+      if (reply.fallbackText.trim().length > 0) {
+        await this.sendReply(message, reply.fallbackText);
+      }
+    }
+  }
+
   private async sendReply(
     message: Pick<NormalizedMessage, "chatId" | "messageId">,
     text: string,
@@ -609,6 +1217,63 @@ export class FeishuBot implements ChatPlatformBot {
       { text },
       { replyTo: message.messageId },
     );
+  }
+
+  private rememberUserName(userId: string, userName: string | undefined): void {
+    const normalizedId = nonEmptyString(userId);
+    const normalizedName = nonEmptyString(userName);
+    if (!normalizedId || !normalizedName) return;
+
+    this.userNames.delete(normalizedId);
+    this.userNames.set(normalizedId, normalizedName);
+    while (this.userNames.size > DEFAULT_MAX_REMEMBERED_USER_NAMES) {
+      const oldest = this.userNames.keys().next().value;
+      if (oldest === undefined) break;
+      this.userNames.delete(oldest);
+    }
+  }
+
+  private async resolveDisplayName(
+    openId: string,
+    chatId: string,
+    providedName?: string,
+  ): Promise<string> {
+    const direct = nonEmptyString(providedName);
+    if (direct) {
+      this.rememberUserName(openId, direct);
+      return direct;
+    }
+
+    const cached = this.userNames.get(openId);
+    if (cached) return cached;
+
+    if (this.channel.resolveUserName) {
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const lookup = Promise.resolve()
+          .then(() => this.channel.resolveUserName!(openId, chatId))
+          .catch(() => undefined);
+        const resolved = await Promise.race([
+          lookup,
+          new Promise<undefined>((resolve) => {
+            timeoutHandle = setTimeout(
+              () => resolve(undefined),
+              DEFAULT_USER_NAME_LOOKUP_TIMEOUT_MS,
+            );
+            timeoutHandle.unref?.();
+          }),
+        ]);
+        const normalized = nonEmptyString(resolved);
+        if (normalized) {
+          this.rememberUserName(openId, normalized);
+          return normalized;
+        }
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+      }
+    }
+
+    return "飞书群友";
   }
 
   private handleOverloadedMessage(
@@ -906,6 +1571,47 @@ export async function startFeishuBot(
 
 export function qualifyFeishuConversationId(chatId: string): string {
   return `feishu:${chatId}`;
+}
+
+function normalizeOutboundReply(result: FeishuMessageResult): FeishuOutboundReply {
+  if (typeof result === "string") {
+    return { kind: "text", text: result };
+  }
+  return result;
+}
+
+function serializeSendInput(input: SendInput): { msgType: string; content: unknown } {
+  if ("card" in input) {
+    return { msgType: "interactive", content: input.card };
+  }
+  if ("text" in input) {
+    return { msgType: "text", content: { text: input.text } };
+  }
+  if ("markdown" in input) {
+    return { msgType: "text", content: { text: input.markdown } };
+  }
+  if ("post" in input) {
+    return { msgType: "post", content: input.post };
+  }
+  throw new Error("Unsupported Feishu SendInput shape");
+}
+
+function isReplyTargetGoneError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const raw = error as {
+    status?: unknown;
+    code?: unknown;
+    response?: { status?: unknown; data?: { code?: unknown } };
+    data?: { code?: unknown };
+  };
+  const status = raw.response?.status ?? raw.status;
+  const code = raw.response?.data?.code ?? raw.data?.code ?? raw.code;
+  return status === 404 || code === 230020 || code === 230017;
+}
+
+function toSafeCardErrorMessage(error: unknown, fallback: string): string {
+  if (error instanceof UserVisibleError) return error.message;
+  return fallback;
 }
 
 function isValidNormalizedMessage(

@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 
 import type {
+  CardActionEvent,
   NormalizedMessage,
   SendInput,
   SendOptions,
@@ -10,16 +11,26 @@ import type {
   WSConnectionStatus,
 } from "@larksuiteoapi/node-sdk";
 
+import { UserVisibleError } from "../src/errors.js";
 import {
   FeishuBot,
   type FeishuBotLogger,
+  type FeishuCardActionContext,
   type FeishuChannel,
   type FeishuLogMetadata,
 } from "../src/feishu-bot.js";
+import {
+  buildNoticeCard,
+  type FeishuCard2,
+  type FeishuCardCallbackResponse,
+} from "../src/feishu-cards.js";
 
 type MessageHandler = (message: NormalizedMessage) => void | Promise<void>;
 type ErrorHandler = (error: Error) => void;
 type LifecycleHandler = () => void;
+type CardActionHandler = (
+  event: CardActionEvent,
+) => FeishuCardCallbackResponse | void | Promise<FeishuCardCallbackResponse | void>;
 
 interface SentMessage {
   to: string;
@@ -31,15 +42,19 @@ class FakeChannel implements FeishuChannel {
   connectCalls = 0;
   disconnectCalls = 0;
   forceDisconnectCalls = 0;
+  failCardSends = false;
   status: WSConnectionStatus | undefined = {
     state: "idle",
     reconnectAttempts: 0,
   };
   readonly sent: SentMessage[] = [];
+  readonly patchedCards: Array<{ messageId: string; card: FeishuCard2 }> = [];
+  resolveUserNameImpl?: (openId: string, chatId?: string) => Promise<string | undefined>;
   private readonly messageHandlers = new Set<MessageHandler>();
   private readonly errorHandlers = new Set<ErrorHandler>();
   private readonly reconnectingHandlers = new Set<LifecycleHandler>();
   private readonly reconnectedHandlers = new Set<LifecycleHandler>();
+  private cardActionHandler: CardActionHandler | undefined;
 
   async connect(): Promise<void> {
     this.connectCalls += 1;
@@ -94,13 +109,40 @@ class FakeChannel implements FeishuChannel {
     };
   }
 
+  onCardAction(handler: CardActionHandler): () => void {
+    this.cardActionHandler = handler;
+    return () => {
+      if (this.cardActionHandler === handler) {
+        this.cardActionHandler = undefined;
+      }
+    };
+  }
+
   async send(
     to: string,
     input: SendInput,
     options?: SendOptions,
   ): Promise<SendResult> {
+    if ("card" in input && this.failCardSends) {
+      throw new Error("card rejected");
+    }
     this.sent.push({ to, input, options });
     return { messageId: `reply-${this.sent.length}` };
+  }
+
+  async patchCard(messageId: string, card: FeishuCard2): Promise<void> {
+    this.patchedCards.push({ messageId, card });
+  }
+
+  async resolveUserName(openId: string, chatId?: string): Promise<string | undefined> {
+    return this.resolveUserNameImpl?.(openId, chatId);
+  }
+
+  async emitCardAction(
+    event: CardActionEvent,
+  ): Promise<FeishuCardCallbackResponse | void> {
+    if (!this.cardActionHandler) return undefined;
+    return this.cardActionHandler(event);
   }
 
   emitMessage(message: NormalizedMessage): void {
@@ -468,6 +510,221 @@ test("hashes identifiers and redacts credentials and URLs from logs", async () =
       /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
     );
   }
+});
+
+test("sends interactive cards and falls back to plain text if card send fails", async () => {
+  const channel = new FakeChannel();
+  const logger = new CapturingLogger();
+  const card = buildNoticeCard("搜索结果", "1. 晴天");
+  const bot = new FeishuBot({
+    appId: "cli_card",
+    appSecret: "card-secret",
+    connectionStatePollMs: 60_000,
+    logger,
+    channel,
+    handler: () => ({
+      kind: "card",
+      card,
+      fallbackText: "1. 晴天",
+    }),
+  });
+
+  await bot.start();
+  channel.emitMessage(message("msg-card-1", "点歌 晴天"));
+  await waitFor(() => channel.sent.length === 1);
+  assert.deepEqual(channel.sent[0], {
+    to: "chat-default",
+    input: { card },
+    options: { replyTo: "msg-card-1" },
+  });
+
+  channel.failCardSends = true;
+  channel.emitMessage(message("msg-card-2", "点歌 晴天"));
+  await waitFor(() => channel.sent.length === 2);
+  assert.deepEqual(channel.sent[1], {
+    to: "chat-default",
+    input: { text: "1. 晴天" },
+    options: { replyTo: "msg-card-2" },
+  });
+  assert.equal(eventCount(logger, "FEISHU_CARD_SEND_FALLBACK"), 1);
+
+  await bot.stop();
+});
+
+test("handles inline card.action.trigger responses and remembers sender display names", async () => {
+  const channel = new FakeChannel();
+  const captured: FeishuCardActionContext[] = [];
+  const updatedCard = buildNoticeCard("✅ 已加入队列", "晴天");
+  const bot = new FeishuBot({
+    appId: "cli_action",
+    appSecret: "action-secret",
+    connectionStatePollMs: 60_000,
+    channel,
+    handler: () => "ok",
+    cardActionHandler: (context) => {
+      captured.push(context);
+      return {
+        toast: { type: "success", content: "已加入队列" },
+        card: { type: "raw", data: updatedCard },
+      };
+    },
+  });
+
+  await bot.start();
+  channel.emitMessage(message("msg-name-1", "点歌 晴天", {
+    senderId: "ou_alice",
+    senderName: "Alice",
+  }));
+  await waitFor(() => channel.sent.length === 1);
+
+  const response = await channel.emitCardAction({
+    messageId: "om_card_1",
+    chatId: "oc_group_1",
+    operator: { openId: "ou_alice" },
+    action: {
+      tag: "button",
+      value: { action: "select_track", sessionId: "s1", index: "1" },
+    },
+  });
+
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0]!.userName, "Alice");
+  assert.equal(captured[0]!.conversationId, "feishu:oc_group_1");
+  assert.deepEqual(response, {
+    toast: { type: "success", content: "已加入队列" },
+    card: { type: "raw", data: updatedCard },
+  });
+  await bot.stop();
+});
+
+test("returns processing card on slow card actions and patches final card asynchronously on stop", async () => {
+  const channel = new FakeChannel();
+  const logger = new CapturingLogger();
+  let mode: "success" | "failure" = "success";
+  let releaseSlowAction!: () => void;
+
+  const bot = new FeishuBot({
+    appId: "cli_slow_card",
+    appSecret: "slow-secret",
+    connectionStatePollMs: 60_000,
+    cardActionInlineTimeoutMs: 25,
+    logger,
+    channel,
+    handler: () => "ok",
+    cardActionHandler: async () => {
+      await new Promise<void>((resolve) => {
+        releaseSlowAction = resolve;
+      });
+      if (mode === "failure") {
+        throw new UserVisibleError("该歌曲在当前地区不可播", "TRACK_UNPLAYABLE");
+      }
+      return {
+        toast: { type: "success", content: "已入队" },
+        card: { type: "raw", data: buildNoticeCard("✅ 已加入队列", "稻香", "green") },
+      };
+    },
+  });
+
+  await bot.start();
+  const immediate = await channel.emitCardAction({
+    messageId: "om_slow_1",
+    chatId: "oc_group_1",
+    operator: { openId: "ou_bob" },
+    action: { tag: "button", value: { action: "select_track", sessionId: "s1", index: "1" } },
+  });
+  assert.equal(immediate?.toast?.type, "info");
+  assert.equal(immediate?.card?.data.header.title.content, "⏳ 处理中");
+  assert.equal(channel.patchedCards.length, 0);
+
+  releaseSlowAction();
+  const stopPromise = bot.stop();
+  await stopPromise;
+
+  assert.equal(channel.patchedCards.length, 1);
+  assert.equal(channel.patchedCards[0]!.messageId, "om_slow_1");
+  assert.equal(channel.patchedCards[0]!.card.header.title.content, "✅ 已加入队列");
+  assert.equal(eventCount(logger, "FEISHU_CARD_ACTION_DEFERRED"), 1);
+
+  // Also test slow action failure patching an error notice card.
+  mode = "failure";
+  await bot.start();
+  await channel.emitCardAction({
+    messageId: "om_slow_2",
+    chatId: "oc_group_1",
+    operator: { openId: "ou_bob" },
+    action: { tag: "button", value: { action: "select_track", sessionId: "s2", index: "1" } },
+  });
+  releaseSlowAction();
+  await bot.stop();
+
+  assert.equal(channel.patchedCards.length, 2);
+  assert.equal(channel.patchedCards[1]!.messageId, "om_slow_2");
+  assert.equal(channel.patchedCards[1]!.card.header.title.content, "操作失败");
+});
+
+test("resolves Feishu open_id via channel.resolveUserName, caches it, and falls back safely", async () => {
+  const channel = new FakeChannel();
+  let lookupCalls = 0;
+  channel.resolveUserNameImpl = async (openId) => {
+    lookupCalls += 1;
+    if (openId === "ou_jay") return "Jay";
+    if (openId === "ou_fail") throw new Error("scope denied");
+    return undefined;
+  };
+
+  const textUsers: string[] = [];
+  const cardUsers: string[] = [];
+  const bot = new FeishuBot({
+    appId: "cli_resolve",
+    appSecret: "resolve-secret",
+    connectionStatePollMs: 60_000,
+    channel,
+    handler(_text, context) {
+      textUsers.push(context.userName);
+      return "ok";
+    },
+    cardActionHandler(context) {
+      cardUsers.push(context.userName);
+      return { toast: { type: "success", content: "ok" } };
+    },
+  });
+
+  await bot.start();
+  channel.emitMessage(message("msg-resolve-1", "点歌 稻香", {
+    senderId: "ou_jay",
+    senderName: undefined,
+  }));
+  await waitFor(() => textUsers.length === 1);
+  assert.equal(textUsers[0], "Jay");
+  assert.equal(lookupCalls, 1);
+
+  // Card action for the same user reuses the cached name without calling resolveUserName again.
+  await channel.emitCardAction({
+    messageId: "om_resolve_1",
+    chatId: "chat-default",
+    operator: { openId: "ou_jay" },
+    action: { tag: "button", value: { action: "select_track", sessionId: "s1", index: "1" } },
+  });
+  assert.deepEqual(cardUsers, ["Jay"]);
+  assert.equal(lookupCalls, 1);
+
+  // Failing or empty lookup falls back to "飞书群友".
+  await channel.emitCardAction({
+    messageId: "om_resolve_2",
+    chatId: "chat-default",
+    operator: { openId: "ou_fail" },
+    action: { tag: "button", value: { action: "select_track", sessionId: "s2", index: "1" } },
+  });
+  await channel.emitCardAction({
+    messageId: "om_resolve_3",
+    chatId: "chat-default",
+    operator: { openId: "ou_missing" },
+    action: { tag: "button", value: { action: "select_track", sessionId: "s3", index: "1" } },
+  });
+  assert.deepEqual(cardUsers, ["Jay", "飞书群友", "飞书群友"]);
+  assert.equal(lookupCalls, 3);
+
+  await bot.stop();
 });
 
 function message(

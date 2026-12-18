@@ -239,6 +239,34 @@ export class RequestLedger {
     });
   }
 
+  /**
+   * Finds the most recent requester attribution for a single track (e.g., currently playing)
+   * within the active queue attribution window.
+   */
+  matchTrackRequest(
+    item: { uri?: string } | null | undefined,
+    now = Date.now(),
+  ): QueueRequestAttribution | null {
+    const uri = item?.uri?.trim();
+    if (!uri) return null;
+    const cutoff = now - Math.max(
+      MINIMUM_QUEUE_ATTRIBUTION_MINUTES,
+      this.policy.duplicateWindowMinutes,
+    ) * 60_000;
+
+    let latest: RequestRecord | undefined;
+    for (const record of this.requests) {
+      if (record.requestedAt <= cutoff || record.trackUri !== uri) continue;
+      if (!latest || record.requestedAt >= latest.requestedAt) {
+        latest = record;
+      }
+    }
+    if (!latest) return null;
+    const requestedByName = displayNameFor(latest);
+    if (!requestedByName) return null;
+    return { requestedByName, requestedAt: latest.requestedAt };
+  }
+
   private prune(now: number): void {
     const cutoff = this.retentionCutoff(now);
     this.requests = this.requests.filter((record) => record.requestedAt > cutoff);
