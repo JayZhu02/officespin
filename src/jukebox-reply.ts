@@ -46,6 +46,15 @@ export type JukeboxReply =
       persisted: boolean;
     }
   | {
+      kind: "batch_queued";
+      text: string;
+      sourceTitle: string;
+      tracks: readonly SpotifyTrack[];
+      skippedCount: number;
+      deviceName: string | null;
+      requestedByName?: string;
+    }
+  | {
       kind: "queue";
       text: string;
       currentlyPlaying: SpotifyPlayableItem | null;
@@ -62,6 +71,13 @@ export type JukeboxReply =
   | {
       kind: "skipped";
       text: string;
+    }
+  | {
+      kind: "skip_vote";
+      text: string;
+      currentVotes: number;
+      requiredVotes: number;
+      voters: readonly string[];
     }
   | {
       kind: "cancelled";

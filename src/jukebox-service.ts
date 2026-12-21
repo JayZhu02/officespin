@@ -10,6 +10,7 @@ import {
   type MusicCatalogPort,
 } from "./music-catalog-router.js";
 import { isMusicTrackReference } from "./music-track-reference.js";
+import { parseSpotifyPlaylistReference } from "./spotify-track-reference.js";
 import type { RecentRequest, RequestLedger } from "./request-ledger.js";
 import {
   findUniqueQueueItem,
@@ -63,7 +64,10 @@ export type PlaybackControlPort = Pick<
   SpotifyClient,
   "addToQueue" | "skipToNext" | "pause" | "resume" | "setVolume"
 >;
-export type JukeboxSpotifyPort = SpotifyCatalogPort & PlaybackReadPort & PlaybackControlPort;
+export type JukeboxSpotifyPort = SpotifyCatalogPort
+  & PlaybackReadPort
+  & PlaybackControlPort
+  & Partial<Pick<SpotifyClient, "getPlaylistTracks">>;
 export type RequestHistoryPort = Pick<
   RequestLedger,
   | "assertTrackNotDuplicate"
@@ -90,6 +94,7 @@ export interface ExecuteRichOptions {
 export class JukeboxService {
   private requestChain: Promise<void> = Promise.resolve();
   private lastSkipAt: number | null = null;
+  private skipVoteState: { trackKey: string; voters: Map<string, string> } | null = null;
   private readonly searches: SearchSessionStore;
   private readonly getDingTalkState?: JukeboxServiceOptions["getDingTalkState"];
   private readonly getChatState?: JukeboxServiceOptions["getChatState"];
@@ -126,6 +131,9 @@ export class JukeboxService {
       case "request":
         return this.serializeRequest(() =>
           this.requestSongRich(command.query, context, preferSearchCard));
+      case "playlist":
+        return this.serializeRequest(() =>
+          this.queuePlaylistRich(command.query, context));
       case "search":
         return this.searchRich(command.query, context);
       case "select":
@@ -165,9 +173,37 @@ export class JukeboxService {
             );
           }
         }
+        const actor = context.userName.trim();
+        const voteThreshold = Math.max(1, this.config.policy.skipVoteThreshold ?? 1);
+        if (!isAdmin && voteThreshold > 1) {
+          const playback = await this.spotify.getPlaybackState().catch(() => undefined);
+          const trackKey = playback?.item?.uri ?? playback?.item?.id ?? "__active__";
+          if (!this.skipVoteState || this.skipVoteState.trackKey !== trackKey) {
+            this.skipVoteState = { trackKey, voters: new Map() };
+          }
+          this.skipVoteState.voters.set(context.userId, actor || "群友");
+          const voters = [...this.skipVoteState.voters.values()];
+          if (voters.length < voteThreshold) {
+            return {
+              kind: "skip_vote",
+              currentVotes: voters.length,
+              requiredVotes: voteThreshold,
+              voters,
+              text: `🗳️ 切歌投票中（${voters.length}/${voteThreshold}）：${voters.join("、")} 已投票，还差 ${voteThreshold - voters.length} 人即可切歌。`,
+            };
+          }
+          this.skipVoteState = null;
+          await this.spotify.skipToNext();
+          this.lastSkipAt = now;
+          return {
+            kind: "skipped",
+            text: `⏭️ 切歌投票通过（${voters.length}/${voteThreshold}，${voters.join("、")}），已切到下一首。`,
+          };
+        }
+
+        this.skipVoteState = null;
         await this.spotify.skipToNext();
         this.lastSkipAt = now;
-        const actor = context.userName.trim();
         return {
           kind: "skipped",
           text: actor ? `⏭️ 由 ${actor} 切到下一首。` : "⏭️ 已切到下一首。",
@@ -447,7 +483,13 @@ export class JukeboxService {
       throw error;
     }
     const device = await this.spotify.addToQueue(track);
-    const recordResult = await this.ledger.record(context.userId, context.userName, track, this.now());
+    const recordResult = await this.ledger.record(
+      context.userId,
+      context.userName,
+      track,
+      this.now(),
+      context.conversationId,
+    );
     const estimate = await this.getQueueEstimateDetails(track);
     const persisted = recordResult?.persisted !== false;
 
@@ -800,6 +842,98 @@ export class JukeboxService {
     );
   }
 
+  private async queuePlaylistRich(
+    rawQuery: string,
+    context: CommandContext,
+    batchSize = 3,
+  ): Promise<Extract<JukeboxReply, { kind: "batch_queued" }>> {
+    const query = rawQuery.trim();
+    const playlistId = parseSpotifyPlaylistReference(query);
+    let sourceTitle: string;
+    let pool: SpotifyTrack[];
+
+    if (playlistId) {
+      if (!this.spotify.getPlaylistTracks) {
+        throw new UserVisibleError("当前运行环境暂不支持解析 Spotify 歌单。", "PLAYLIST_UNSUPPORTED");
+      }
+      const playlist = await this.spotify.getPlaylistTracks(
+        playlistId,
+        this.config.policy.allowExplicit,
+        50,
+      );
+      sourceTitle = playlist.name;
+      pool = playlist.tracks;
+    } else {
+      const preset = MOOD_PLAYLIST_PRESETS[query.toLowerCase()];
+      sourceTitle = preset?.label ?? `「${query}」场景歌单`;
+      const searchQuery = preset?.searchQuery ?? query;
+      pool = await this.catalog.searchTracks(
+        searchQuery,
+        this.config.policy.allowExplicit,
+        10,
+      );
+    }
+
+    const candidates = [...pool];
+    for (let i = candidates.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = candidates[i]!;
+      candidates[i] = candidates[j]!;
+      candidates[j] = tmp;
+    }
+
+    const queuedTracks: SpotifyTrack[] = [];
+    let skippedCount = 0;
+    let deviceName: string | null = null;
+    for (const track of candidates) {
+      if (queuedTracks.length >= batchSize) break;
+      try {
+        this.ledger.assertTrackNotDuplicate(track, this.now());
+      } catch (error) {
+        if (error instanceof UserVisibleError && error.code === "DUPLICATE_TRACK") {
+          skippedCount += 1;
+          continue;
+        }
+        throw error;
+      }
+      const device = await this.spotify.addToQueue(track);
+      deviceName = device.name;
+      await this.ledger.record(
+        context.userId,
+        context.userName,
+        track,
+        this.now(),
+        context.conversationId,
+      );
+      queuedTracks.push(track);
+    }
+
+    if (queuedTracks.length === 0) {
+      throw new UserVisibleError(
+        `“${sourceTitle}”里的曲目最近都已点过，请换个歌单或关键词再试。`,
+        "PLAYLIST_ALL_DUPLICATE",
+      );
+    }
+
+    const lines = [
+      `✅ 已从 ${sourceTitle} 批量加入 ${queuedTracks.length} 首歌`,
+      ...queuedTracks.map((track, idx) => `${idx + 1}. ${trackLabel(track)}`),
+    ];
+    if (deviceName) lines.push(`🔈 ${deviceName}`);
+    if (context.userName.trim()) lines.push(`🙋 点歌人：${context.userName.trim()}`);
+    if (skippedCount > 0) lines.push(`ℹ️ 已自动跳过 ${skippedCount} 首近期点过的曲目。`);
+
+    return {
+      kind: "batch_queued",
+      text: lines.join("\n"),
+      sourceTitle,
+      tracks: queuedTracks,
+      skippedCount,
+      deviceName,
+      requestedByName: context.userName.trim() || undefined,
+    };
+  }
+
   private async devices(): Promise<string> {
     const devices = await this.spotify.getDevices();
     if (devices.length === 0) return "没有发现 Spotify 设备。请打开公司电脑上的 Spotify，并先手动播放一次。";
@@ -877,6 +1011,20 @@ export class JukeboxService {
     }
   }
 }
+
+const MOOD_PLAYLIST_PRESETS: Record<string, { label: string; searchQuery: string }> = {
+  轻音乐: { label: "轻音乐场景", searchQuery: "lo-fi chill instrumental study" },
+  纯音乐: { label: "纯音乐场景", searchQuery: "piano acoustic instrumental relax" },
+  lofi: { label: "Lo-Fi 专注场景", searchQuery: "lofi hip hop beats chill" },
+  午休歌单: { label: "午休放松歌单", searchQuery: "acoustic soft relaxing afternoon" },
+  专注歌单: { label: "深度专注歌单", searchQuery: "deep focus ambient instrumental" },
+  工作歌单: { label: "办公节奏歌单", searchQuery: "chill beats work office" },
+  提神歌单: { label: "午后提神歌单", searchQuery: "upbeat pop dance energy" },
+  下班歌单: { label: "下班舒缓歌单", searchQuery: "city pop chill evening groove" },
+  华语经典: { label: "华语经典歌单", searchQuery: "經典華語 懷舊 Jay Chou Eason Chan" },
+  爵士歌单: { label: "爵士咖啡馆歌单", searchQuery: "smooth jazz cafe lounge" },
+  咖啡馆: { label: "咖啡馆氛围歌单", searchQuery: "coffee shop jazz acoustic" },
+};
 
 function buildQueueEstimate(
   requestedTrack: SpotifyTrack,

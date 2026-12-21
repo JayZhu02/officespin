@@ -25,6 +25,15 @@ test("parses Chinese song requests and playback commands", () => {
   assert.deepEqual(parseCommand("top"), { kind: "leaderboard" });
   assert.deepEqual(parseCommand("随便放"), { kind: "random" });
   assert.deepEqual(parseCommand("来首随机"), { kind: "random" });
+  assert.deepEqual(parseCommand("来点轻音乐"), { kind: "playlist", query: "轻音乐" });
+  assert.deepEqual(parseCommand("午休歌单"), { kind: "playlist", query: "午休歌单" });
+  assert.deepEqual(
+    parseCommand("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc"),
+    {
+      kind: "playlist",
+      query: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=abc",
+    },
+  );
   assert.deepEqual(parseCommand("我的ID"), { kind: "identity" });
   assert.deepEqual(parseCommand("用户 id"), { kind: "identity" });
 });

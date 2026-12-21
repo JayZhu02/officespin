@@ -19,6 +19,7 @@ interface RequestRecord {
   trackName: string;
   artists: string;
   requestedAt: number;
+  conversationId?: string;
 }
 
 interface LedgerFile {
@@ -63,6 +64,7 @@ export interface UserRequestSummary {
 export interface QueueRequestAttribution {
   requestedByName: string;
   requestedAt: number;
+  conversationId?: string;
 }
 
 export interface UserQueueRequestMatch {
@@ -299,16 +301,22 @@ export class RequestLedger {
     userName: string,
     track: SpotifyTrack,
     now = Date.now(),
+    conversationId?: string,
   ): Promise<RequestRecordResult> {
     const normalizedName = userName.trim();
-    this.requests.push({
+    const normalizedConversation = conversationId?.trim();
+    const entry: RequestRecord = {
       userId,
       userName: normalizedName && normalizedName !== userId ? normalizedName : "",
       trackUri: track.uri,
       trackName: track.name,
       artists: track.artists.map((artist) => artist.name).join("、"),
       requestedAt: now,
-    });
+    };
+    if (normalizedConversation) {
+      entry.conversationId = normalizedConversation;
+    }
+    this.requests.push(entry);
     this.prune(now);
     try {
       await this.save();
@@ -374,7 +382,13 @@ export class RequestLedger {
     if (!latest) return null;
     const requestedByName = displayNameFor(latest);
     if (!requestedByName) return null;
-    return { requestedByName, requestedAt: latest.requestedAt };
+    return latest.conversationId
+      ? {
+          requestedByName,
+          requestedAt: latest.requestedAt,
+          conversationId: latest.conversationId,
+        }
+      : { requestedByName, requestedAt: latest.requestedAt };
   }
 
   private prune(now: number): void {
@@ -522,7 +536,8 @@ function isRequestRecord(value: unknown): value is RequestRecord {
     typeof record.trackUri === "string" &&
     typeof record.trackName === "string" &&
     typeof record.artists === "string" &&
-    typeof record.requestedAt === "number"
+    typeof record.requestedAt === "number" &&
+    (record.conversationId === undefined || typeof record.conversationId === "string")
   );
 }
 

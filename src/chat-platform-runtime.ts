@@ -130,6 +130,16 @@ export class ChatPlatformRuntime {
     return undefined;
   }
 
+  async sendFeishuCard(
+    chatId: string,
+    card: FeishuCard2,
+    fallbackText: string,
+  ): Promise<void> {
+    if (this.activeBot instanceof FeishuBot) {
+      await this.activeBot.sendCardToChat(chatId, card, fallbackText);
+    }
+  }
+
   getActiveState(): ActiveChatPlatformState | undefined {
     const bot = this.activeBot;
     if (!bot) return undefined;

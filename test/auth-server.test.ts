@@ -6,6 +6,7 @@ import test from "node:test";
 
 import type { AdminSettingsResponse } from "../src/admin-settings-service.js";
 import { AuthServer, type AuthServerOptions } from "../src/auth-server.js";
+import { startServerOnFetchSafePort } from "./support/safe-ephemeral-port.js";
 import type { AppConfig } from "../src/config.js";
 import type { SyncState } from "../src/control-api.js";
 import type {
@@ -169,9 +170,7 @@ async function withServer(
   });
 
   try {
-    await server.start();
-    const address = server.getAddress();
-    assert.ok(address);
+    const address = await startServerOnFetchSafePort(server);
     await run(address.url, spotify);
   } finally {
     await server.stop();
@@ -753,9 +752,9 @@ test("serves /api/search, /api/queue/add (with Origin enforcement), and /api/his
       },
     },
   });
-  await server.start();
+  const address = await startServerOnFetchSafePort(server);
   try {
-    const baseUrl = server.getAddress()!.url;
+    const baseUrl = address.url;
 
     const searchRes = await fetch(`${baseUrl}/api/search?q=${encodeURIComponent("晴天")}`);
     assert.equal(searchRes.status, 200);

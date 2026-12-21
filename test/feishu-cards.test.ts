@@ -384,4 +384,23 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
     { action: "adjust_volume", delta: -10 },
   );
   assert.equal(parseFeishuCardAction({ action: "adjust_volume", delta: "0" }), null);
+
+  // Feishu cards display Chinese artists in Simplified Chinese even when Spotify returns English/Traditional names.
+  const cpopSearch = buildSearchResultsCard({
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_cn",
+    query: "爱在西元前",
+    tracks: [
+      sampleTrack("c1", "愛在西元前", "Jay Chou"),
+      sampleTrack("c2", "Yellow", "Coldplay"),
+    ],
+    page: 0,
+    expiresInMinutes: 10,
+    needsChoice: true,
+  });
+  const cpopJson = JSON.stringify(cpopSearch);
+  assert.ok(cpopJson.includes("周杰伦"), "Jay Chou should render as 周杰伦 on Feishu cards");
+  assert.ok(!cpopJson.includes("Jay Chou"), "raw English alias should be replaced by Simplified Chinese");
+  assert.ok(cpopJson.includes("Coldplay"), "non-Chinese artists should stay unchanged");
 });

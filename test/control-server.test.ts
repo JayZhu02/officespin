@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { AuthServer, type AuthServerAddress } from "../src/auth-server.js";
+import { startServerOnFetchSafePort } from "./support/safe-ephemeral-port.js";
 import type { AppConfig } from "../src/config.js";
 import { UserVisibleError } from "../src/errors.js";
 import type {
@@ -158,9 +159,7 @@ async function withServer(
 
   const server = new AuthServer(config(), spotify, { port: 0, webRoot });
   try {
-    await server.start();
-    const address = server.getAddress();
-    assert.ok(address, "server should expose its ephemeral listening address");
+    const address = await startServerOnFetchSafePort(server);
     await run(address, webRoot);
   } finally {
     await server.stop();

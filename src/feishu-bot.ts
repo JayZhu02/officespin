@@ -974,6 +974,22 @@ export class FeishuBot implements ChatPlatformBot {
     }
   }
 
+  async sendCardToChat(
+    chatId: string,
+    card: FeishuCard2,
+    fallbackText: string,
+  ): Promise<void> {
+    const normalizedChatId = nonEmptyString(chatId);
+    if (!normalizedChatId || !this.acceptingMessages) return;
+    try {
+      await this.channel.send(normalizedChatId, { card });
+    } catch {
+      if (fallbackText.trim().length > 0) {
+        await this.channel.send(normalizedChatId, { text: fallbackText }).catch(() => undefined);
+      }
+    }
+  }
+
   private readonly onMessage = (message: NormalizedMessage): void => {
     const sensitiveValues = messageSensitiveValues(message);
 

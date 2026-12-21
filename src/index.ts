@@ -19,6 +19,7 @@ import {
   buildLeaderboardCard,
   buildNotFoundCard,
   buildNoticeCard,
+  buildNowPlayingAnnouncementCard,
   buildQueueCard,
   buildQueuedCard,
   buildSearchResultsCard,
@@ -30,7 +31,7 @@ import {
   type FeishuCardCallbackResponse,
 } from "./feishu-cards.js";
 import type { JukeboxReply } from "./jukebox-reply.js";
-import { JukeboxService } from "./jukebox-service.js";
+import { JukeboxService, trackLabel } from "./jukebox-service.js";
 import { MusicCatalogRouter } from "./music-catalog-router.js";
 import { RequestLedger } from "./request-ledger.js";
 import {
@@ -111,7 +112,7 @@ async function main(): Promise<void> {
     feishuReplyInThread: config.feishu?.replyInThread ?? false,
     feishuPendingCardForMessage: (rawText) => {
       const command = parseCommand(rawText);
-      if (command.kind === "request" || command.kind === "search") {
+      if (command.kind === "request" || command.kind === "search" || command.kind === "playlist") {
         return buildSearchingCard(command.query);
       }
       if (
@@ -228,10 +229,59 @@ async function main(): Promise<void> {
     activeChatPlatform: chatRuntime.activePlatform,
   });
 
+  let announceTimer: ReturnType<typeof setInterval> | undefined;
+  if (config.feishu?.announceNowPlaying) {
+    let lastAnnouncedKey: string | undefined;
+    let checking = false;
+    announceTimer = setInterval(() => {
+      if (checking) return;
+      if (!spotify.isAuthorized() || chatRuntime?.activePlatform !== "feishu") return;
+      if (!chatRuntime.getActiveState()?.state.connected) return;
+      checking = true;
+      void (async () => {
+        try {
+          const playback = await spotify.getPlaybackState();
+          if (!playback?.is_playing || !playback.item?.uri) return;
+          const attribution = ledger.matchTrackRequest(playback.item);
+          if (!attribution?.conversationId?.startsWith("feishu:")) return;
+          const key = `${playback.item.uri}:${attribution.requestedAt}`;
+          if (key === lastAnnouncedKey) return;
+          lastAnnouncedKey = key;
+
+          const chatId = attribution.conversationId.slice("feishu:".length);
+          const imageUrl = "artists" in playback.item
+            ? playback.item.album?.images?.[0]?.url
+            : undefined;
+          const coverKeys = new Map<string, string>();
+          if (imageUrl && chatRuntime?.canUploadFeishuCoverImages()) {
+            const uploaded = await chatRuntime.uploadFeishuCoverImage(imageUrl);
+            if (uploaded) coverKeys.set(imageUrl, uploaded);
+          }
+          const card = buildNowPlayingAnnouncementCard(
+            playback.item,
+            attribution.requestedByName,
+            coverKeys,
+          );
+          const fallbackText = `🎵 轮到 ${attribution.requestedByName} 点的 ${trackLabel(playback.item)} 开播啦`;
+          await chatRuntime?.sendFeishuCard(chatId, card, fallbackText);
+        } catch {
+          // Best-effort ambient announcement; never interrupt core jukebox loop.
+        } finally {
+          checking = false;
+        }
+      })();
+    }, 12_000);
+    announceTimer.unref?.();
+  }
+
   let shuttingDown = false;
   const shutdown = (signal: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    if (announceTimer !== undefined) {
+      clearInterval(announceTimer);
+      announceTimer = undefined;
+    }
     appLogger.info({ eventCode: "APP_STOPPING", signal });
 
     void Promise.allSettled([chatRuntime!.stop(), authServer.stop()]).then((results) => {
@@ -696,6 +746,22 @@ async function handleFeishuCardAction(
       }
       case "skip_track": {
         const skipReply = await jukebox.executeRich({ kind: "skip" }, commandContext);
+        if (skipReply.kind === "skip_vote") {
+          try {
+            const queueReply = await jukebox.executeRich({ kind: "queue" }, commandContext);
+            if (queueReply.kind === "queue") {
+              return {
+                toast: { type: "info", content: skipReply.text },
+                card: { type: "raw", data: buildQueueCard(queueReply, skipReply.text) },
+              };
+            }
+          } catch {
+            // Fall through to toast-only vote update.
+          }
+          return {
+            toast: { type: "info", content: skipReply.text },
+          };
+        }
         try {
           const queueReply = await jukebox.executeRich({ kind: "queue" }, commandContext);
           if (queueReply.kind === "queue") {

@@ -1,5 +1,6 @@
+import { formatChineseArtistsList } from "./chinese-music-matching.js";
 import type { JukeboxReply } from "./jukebox-reply.js";
-import { formatDuration, trackLabel } from "./jukebox-service.js";
+import { formatDuration } from "./jukebox-service.js";
 import { parseCatalogScopedQuery, providerLabel } from "./music-catalog-router.js";
 import type { SpotifyPlayableItem } from "./spotify-types.js";
 
@@ -211,6 +212,13 @@ export function collectReplyCoverImageUrls(reply: JukeboxReply): string[] {
       if (url) urls.add(url);
       break;
     }
+    case "batch_queued": {
+      for (const track of reply.tracks.slice(0, 3)) {
+        const url = coverImageUrlForItem(track);
+        if (url) urls.add(url);
+      }
+      break;
+    }
     case "current": {
       const url = coverImageUrlForItem(reply.playback?.item);
       if (url) urls.add(url);
@@ -236,7 +244,7 @@ export function buildSearchResultsCard(
 
   visibleTracks.forEach((track, offset) => {
     const displayIndex = startIndex + offset + 1;
-    const artists = track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+    const artists = formatChineseArtistsList(track.artists);
     const album = track.album?.name ?? "未知专辑";
     const duration = formatDuration(track.duration_ms);
     const source = track.catalog_source
@@ -406,7 +414,7 @@ export function buildQueuedCard(
   operatorName?: string,
   coverImageKeys?: CoverImageKeyMap,
 ): FeishuCard2 {
-  const artists = reply.track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+  const artists = formatChineseArtistsList(reply.track.artists);
   const album = reply.track.album?.name ?? "未知专辑";
   const duration = formatDuration(reply.track.duration_ms);
   const lines = [
@@ -498,6 +506,174 @@ export function buildQueuedCard(
   };
 }
 
+export function buildBatchQueuedCard(
+  reply: Extract<JukeboxReply, { kind: "batch_queued" }>,
+  coverImageKeys?: CoverImageKeyMap,
+): FeishuCard2 {
+  const elements: Record<string, unknown>[] = [];
+  reply.tracks.forEach((track, index) => {
+    const artists = formatChineseArtistsList(track.artists);
+    const duration = formatDuration(track.duration_ms);
+    const coverImg = coverImgElement(
+      coverImageUrlForItem(track),
+      track.name,
+      coverImageKeys,
+      "tiny",
+    );
+    const columns: Record<string, unknown>[] = [];
+    if (coverImg) {
+      columns.push({
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [coverImg],
+      });
+    }
+    columns.push({
+      tag: "column",
+      width: "weighted",
+      weight: 4,
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "markdown",
+          content: `**${index + 1}. ${markdownTrackTitle(track.name, track.external_urls?.spotify)}**\n${escapeMarkdown(artists)} · ${duration}`,
+        },
+      ],
+    });
+    elements.push({
+      tag: "column_set",
+      flex_mode: "none",
+      horizontal_spacing: "8px",
+      horizontal_align: "left",
+      columns,
+    });
+  });
+
+  const metaLines: string[] = [];
+  if (reply.deviceName) metaLines.push(`🔈 播放设备：${escapeMarkdown(reply.deviceName)}`);
+  if (reply.requestedByName) metaLines.push(`🙋 点歌人：${escapeMarkdown(reply.requestedByName)}`);
+  if (reply.skippedCount > 0) metaLines.push(`ℹ️ 已跳过 ${reply.skippedCount} 首近期点过的曲目`);
+  if (metaLines.length > 0) {
+    elements.push({ tag: "hr" }, { tag: "markdown", content: metaLines.join("\n") });
+  }
+  elements.push(
+    { tag: "hr" },
+    actionButtonRow([
+      callbackButton({
+        elementId: "btn_show_queue",
+        label: "查看队列",
+        type: "primary",
+        value: { action: "show_queue" },
+      }),
+      callbackButton({
+        elementId: "btn_show_current",
+        label: "当前播放",
+        type: "default",
+        value: { action: "show_current" },
+      }),
+      callbackButton({
+        elementId: "btn_leaderboard",
+        label: "点歌榜",
+        type: "default",
+        value: { action: "show_leaderboard" },
+      }),
+    ]),
+  );
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      template: "green",
+      title: {
+        tag: "plain_text",
+        content: truncateText(`✅ 批量入队 ${reply.tracks.length} 首`, 64),
+      },
+      subtitle: {
+        tag: "plain_text",
+        content: truncateText(`来源：${reply.sourceTitle}`, 64),
+      },
+    },
+    body: {
+      direction: "vertical",
+      elements,
+    },
+  };
+}
+
+export function buildNowPlayingAnnouncementCard(
+  item: SpotifyPlayableItem,
+  requestedByName: string,
+  coverImageKeys?: CoverImageKeyMap,
+): FeishuCard2 {
+  const spotifyLink = spotifyExternalLinkLine(item.external_urls?.spotify);
+  const lines = [
+    `**${escapeMarkdown(feishuTrackLabel(item))}**`,
+    `🙋 点歌人：${escapeMarkdown(requestedByName)}`,
+  ];
+  if (spotifyLink) lines.push(spotifyLink);
+
+  const coverImg = coverImgElement(
+    coverImageUrlForItem(item),
+    item.name,
+    coverImageKeys,
+    "small",
+  );
+  const summary: Record<string, unknown> = coverImg
+    ? {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "12px",
+        horizontal_align: "left",
+        columns: [
+          { tag: "column", width: "auto", vertical_align: "top", elements: [coverImg] },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 4,
+            vertical_align: "center",
+            elements: [{ tag: "markdown", content: lines.join("\n") }],
+          },
+        ],
+      }
+    : { tag: "markdown", content: lines.join("\n") };
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      template: "turquoise",
+      title: {
+        tag: "plain_text",
+        content: "🎵 轮到你点的歌开播啦",
+      },
+    },
+    body: {
+      direction: "vertical",
+      elements: [
+        summary,
+        { tag: "hr" },
+        actionButtonRow([
+          callbackButton({
+            elementId: "btn_show_queue",
+            label: "查看队列",
+            type: "default",
+            value: { action: "show_queue" },
+          }),
+          callbackButton({
+            elementId: "btn_skip_track",
+            label: "切歌",
+            type: "default",
+            value: { action: "skip_track" },
+            confirm: SKIP_CONFIRM_DIALOG,
+          }),
+        ]),
+      ],
+    },
+  };
+}
+
 export function buildQueueCard(
   reply: Extract<JukeboxReply, { kind: "queue" }>,
   notice?: string,
@@ -511,7 +687,7 @@ export function buildQueueCard(
       ? ` · 由 ${reply.currentlyPlayingRequestedByName} 点`
       : "";
     lines.push(
-      `**正在播放**：${escapeMarkdown(trackLabel(reply.currentlyPlaying))}${escapeMarkdown(requesterSuffix)}`,
+      `**正在播放**：${escapeMarkdown(feishuTrackLabel(reply.currentlyPlaying))}${escapeMarkdown(requesterSuffix)}`,
     );
   } else {
     lines.push("**正在播放**：当前没有播放曲目");
@@ -528,7 +704,7 @@ export function buildQueueCard(
         entry.estimatedWaitMs === null ? null : formatWaitLabel(entry.estimatedWaitMs),
       ].filter((value): value is string => Boolean(value));
       const suffix = details.length > 0 ? ` · ${details.join(" · ")}` : "";
-      lines.push(`${entry.position}. ${escapeMarkdown(trackLabel(entry.item))}${escapeMarkdown(suffix)}`);
+      lines.push(`${entry.position}. ${escapeMarkdown(feishuTrackLabel(entry.item))}${escapeMarkdown(suffix)}`);
     }
     if (reply.totalUpcoming > reply.upcoming.length) {
       lines.push(`…另有 ${reply.totalUpcoming - reply.upcoming.length} 首`);
@@ -614,7 +790,7 @@ export function buildCurrentCard(
       lines.push(`**${escapeMarkdown(notice.trim())}**`, "");
     }
     lines.push(
-      `**${escapeMarkdown(trackLabel(playback.item))}**`,
+      `**${escapeMarkdown(feishuTrackLabel(playback.item))}**`,
       `⏱️ ${progress}`,
       `🔈 设备：${escapeMarkdown(playback.device?.name ?? "未知设备")}${volumeSuffix}`,
     );
@@ -734,7 +910,8 @@ export function buildHelpCard(
     "• **直接搜歌**：`@机器人 晴天 周杰伦`（或在下方输入框直接搜歌）",
     "• **多源搜歌**：`点歌 网易云 歌名` / `点歌 QQ音乐 歌名`",
     "• **单曲链接**：直接发送 Spotify、网易云或 QQ 音乐单曲链接（兼容富文本）",
-    "• **常用命令**：`当前` / `队列` / `切歌` / `我的点歌` / `点歌榜` / `状态` / `设备`",
+    "• **歌单批量**：`来点轻音乐` / `午休歌单` / `歌单 <Spotify 歌单链接>`（一次入队 3 首）",
+    "• **常用命令**：`当前` / `队列` / `切歌` / `我的点歌` / `点歌榜` / `随机` / `状态`",
   ];
   if (reply.isAdmin) {
     lines.push("• **管理员命令**：`暂停` / `继续` / `音量 35`");
@@ -827,7 +1004,7 @@ export function buildMineCard(
             elements: [
               {
                 tag: "markdown",
-                content: `${index + 1}. **${escapeMarkdown(record.trackName)}** — ${escapeMarkdown(record.artists || "未知歌手")}`,
+                content: `${index + 1}. **${escapeMarkdown(record.trackName)}** — ${escapeMarkdown(formatChineseArtistsList(record.artists))}`,
               },
             ],
           },
@@ -863,7 +1040,7 @@ export function buildMineCard(
         ? "等待时间暂不可用"
         : formatWaitLabel(match.estimatedWaitMs);
       queueLines.push(
-        `第 ${match.position} 首 · ${escapeMarkdown(trackLabel(match.item))} · ${wait}`,
+        `第 ${match.position} 首 · ${escapeMarkdown(feishuTrackLabel(match.item))} · ${wait}`,
       );
     }
   }
@@ -941,7 +1118,7 @@ export function buildLeaderboardCard(
             elements: [
               {
                 tag: "markdown",
-                content: `${index + 1}. **${escapeMarkdown(entry.trackName)}** — ${escapeMarkdown(entry.artists || "未知歌手")}（${entry.count} 次）`,
+                content: `${index + 1}. **${escapeMarkdown(entry.trackName)}** — ${escapeMarkdown(formatChineseArtistsList(entry.artists))}（${entry.count} 次）`,
               },
             ],
           },
@@ -1083,6 +1260,12 @@ export function toFeishuOutboundReply(
         card: buildQueuedCard(reply, undefined, coverImageKeys),
         fallbackText: reply.text,
       };
+    case "batch_queued":
+      return {
+        kind: "card",
+        card: buildBatchQueuedCard(reply, coverImageKeys),
+        fallbackText: reply.text,
+      };
     case "queue":
       return { kind: "card", card: buildQueueCard(reply), fallbackText: reply.text };
     case "current":
@@ -1098,6 +1281,7 @@ export function toFeishuOutboundReply(
     case "help":
       return { kind: "card", card: buildHelpCard(reply), fallbackText: reply.text };
     case "skipped":
+    case "skip_vote":
     case "cancelled":
     case "error":
     case "text":
@@ -1282,6 +1466,13 @@ function actionButtonRow(buttons: Record<string, unknown>[]): Record<string, unk
       elements: [button],
     })),
   };
+}
+
+function feishuTrackLabel(item: SpotifyPlayableItem): string {
+  if ("artists" in item) {
+    return `${item.name} — ${formatChineseArtistsList(item.artists)}`;
+  }
+  return `${item.name} — ${item.show?.name ?? "播客"}`;
 }
 
 function renderProgressBar(progressMs: number, durationMs: number, width = 12): string {

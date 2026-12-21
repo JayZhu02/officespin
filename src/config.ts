@@ -26,9 +26,11 @@ export interface AppConfig {
     duplicateWindowMinutes: number;
     searchResultMinutes: number;
     skipCooldownSeconds?: number;
+    skipVoteThreshold?: number;
   };
   feishu?: {
     replyInThread: boolean;
+    announceNowPlaying?: boolean;
   };
   dataDir: string;
   runtime?: {
@@ -158,9 +160,11 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       duplicateWindowMinutes: integer("DUPLICATE_WINDOW_MINUTES", 180, 0, 7 * 24 * 60),
       searchResultMinutes: integer("SEARCH_RESULT_MINUTES", 10, 1, 60),
       skipCooldownSeconds: integer("SKIP_COOLDOWN_SECONDS", 0, 0, 300),
+      skipVoteThreshold: integer("SKIP_VOTE_THRESHOLD", 1, 1, 10),
     },
     feishu: {
       replyInThread: boolean("FEISHU_REPLY_IN_THREAD", false),
+      announceNowPlaying: boolean("FEISHU_ANNOUNCE_NOW_PLAYING", false),
     },
     dataDir: path.resolve(optional("DATA_DIR") ?? "./data"),
     runtime: {

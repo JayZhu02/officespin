@@ -1174,3 +1174,93 @@ test("random command picks an unqueued song from recent history", async () => {
   assert.equal(reply.track.id, "hist");
   assert.deepEqual(queued.map((t) => t.id), ["hist"]);
 });
+
+test("supports playlist batch queueing and multi-user vote-to-skip with admin bypass", async () => {
+  const pool = [
+    searchTrack("p1", "Lo-Fi 1", "Artist 1", "Album"),
+    searchTrack("p2", "Lo-Fi 2", "Artist 2", "Album"),
+    searchTrack("p3", "Lo-Fi 3", "Artist 3", "Album"),
+    searchTrack("p4", "Lo-Fi 4", "Artist 4", "Album"),
+  ];
+  const queued: SpotifyTrack[] = [];
+  let skips = 0;
+  const spotify = {
+    async searchTracks() {
+      return pool;
+    },
+    async getPlaylistTracks() {
+      return { name: "办公室午休", tracks: pool };
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async skipToNext() {
+      skips += 1;
+    },
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 10_000, item: pool[0]!, device };
+    },
+    async getQueue() {
+      return { currently_playing: pool[0]!, queue: queued };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), {
+    ...config,
+    policy: { ...config.policy, skipVoteThreshold: 2 },
+    feishu: { adminUserIds: new Set(["ou_admin"]) },
+  });
+
+  // Mood preset queues 3 tracks.
+  const moodReply = await service.executeRich(
+    { kind: "playlist", query: "轻音乐" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林", conversationId: "feishu:oc_1" },
+  );
+  assert.equal(moodReply.kind, "batch_queued");
+  assert.equal(moodReply.tracks.length, 3);
+  assert.equal(queued.length, 3);
+
+  // Spotify playlist URL queues 3 tracks from the playlist.
+  const plReply = await service.executeRich(
+    { kind: "playlist", query: "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林" },
+  );
+  assert.equal(plReply.kind, "batch_queued");
+  assert.equal(plReply.sourceTitle, "办公室午休");
+  assert.equal(plReply.tracks.length, 3);
+
+  // Vote-to-skip requires 2 distinct non-admin users.
+  const vote1 = await service.executeRich(
+    { kind: "skip" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林" },
+  );
+  assert.equal(vote1.kind, "skip_vote");
+  assert.equal(vote1.currentVotes, 1);
+  assert.equal(skips, 0);
+
+  // Same user voting twice does not count as 2 votes.
+  const vote1Dup = await service.executeRich(
+    { kind: "skip" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林" },
+  );
+  assert.equal(vote1Dup.kind, "skip_vote");
+  assert.equal(vote1Dup.currentVotes, 1);
+  assert.equal(skips, 0);
+
+  // Second distinct user completes the vote and skips.
+  const vote2 = await service.executeRich(
+    { kind: "skip" },
+    { platform: "feishu", userId: "ou_u2", userName: "阿哲" },
+  );
+  assert.equal(vote2.kind, "skipped");
+  assert.equal(skips, 1);
+  assert.match(vote2.text, /投票通过/);
+
+  // Admin skips immediately without waiting for votes.
+  const adminSkip = await service.executeRich(
+    { kind: "skip" },
+    { platform: "feishu", userId: "ou_admin", userName: "管理员" },
+  );
+  assert.equal(adminSkip.kind, "skipped");
+  assert.equal(skips, 2);
+});

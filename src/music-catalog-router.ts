@@ -1,3 +1,9 @@
+import {
+  buildSpotifyQueryVariants,
+  containsHanScript,
+  expandArtistAliases,
+  toSimplifiedChinese,
+} from "./chinese-music-matching.js";
 import { UserVisibleError } from "./errors.js";
 import {
   NeteaseMusicCatalog,
@@ -6,6 +12,7 @@ import {
   type ExternalMusicCatalog,
 } from "./external-music-catalog.js";
 import { parseMusicTrackReference } from "./music-track-reference.js";
+import { hasStrongTrackMatch, rankTracks } from "./track-ranking.js";
 import type {
   ExternalMusicProvider,
   SpotifyTrack,
@@ -56,7 +63,7 @@ export class MusicCatalogRouter implements MusicCatalogPort {
     if (reference) return [await this.resolveTrack(query, allowExplicit)];
 
     const scoped = parseCatalogScopedQuery(query);
-    if (!scoped) return this.spotify.searchTracks(query, allowExplicit, limit);
+    if (!scoped) return this.searchSpotifyWithChineseFallback(query, allowExplicit, limit);
 
     const safeLimit = clampLimit(limit);
     const catalog = this.catalogs[scoped.provider];
@@ -99,25 +106,116 @@ export class MusicCatalogRouter implements MusicCatalogPort {
     return mapped;
   }
 
+  private async searchSpotifyWithChineseFallback(
+    query: string,
+    allowExplicit: boolean,
+    limit: number,
+  ): Promise<SpotifyTrack[]> {
+    const safeLimit = clampLimit(limit);
+    const variants = buildSpotifyQueryVariants(query);
+    const primaryQuery = variants[0] ?? query;
+
+    let primaryTracks: SpotifyTrack[] = [];
+    let primaryError: unknown;
+    try {
+      primaryTracks = await this.spotify.searchTracks(primaryQuery, allowExplicit, safeLimit);
+    } catch (error) {
+      if (
+        error instanceof UserVisibleError
+        && error.code === "TRACK_NOT_FOUND"
+        && variants.length > 1
+      ) {
+        primaryError = error;
+      } else {
+        throw error;
+      }
+    }
+
+    if (
+      !primaryError
+      && (variants.length <= 1 || hasStrongTrackMatch(query, primaryTracks))
+    ) {
+      return primaryTracks;
+    }
+
+    // Primary search missed or returned only weak matches for a Chinese query:
+    // try Traditional Chinese & English artist-name variants and merge results.
+    const merged: SpotifyTrack[] = [...primaryTracks];
+    for (const variant of variants.slice(1, 3)) {
+      try {
+        const extra = await this.spotify.searchTracks(variant, allowExplicit, safeLimit);
+        merged.push(...extra);
+        if (hasStrongTrackMatch(query, merged)) {
+          break;
+        }
+      } catch (error) {
+        if (
+          error instanceof UserVisibleError
+          && new Set(["TRACK_NOT_FOUND", "EXPLICIT_ONLY"]).has(error.code)
+        ) {
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    const unique = uniqueTracks(merged);
+    if (unique.length > 0) {
+      return rankTracks(query, unique).slice(0, safeLimit);
+    }
+
+    // Last resort for Chinese queries that still returned 0 results on Spotify:
+    // look up canonical title/artist metadata via NetEase and match back to Spotify.
+    if (containsHanScript(query)) {
+      try {
+        const sourceTracks = await this.catalogs.netease.searchTracks(query, 3);
+        if (sourceTracks.length > 0) {
+          const mapped = await mapWithConcurrency(
+            sourceTracks,
+            MATCH_CONCURRENCY,
+            (track) => this.matchSpotifyTrack(track, allowExplicit),
+          );
+          const matched = uniqueTracks(
+            mapped.filter((track): track is SpotifyTrack => Boolean(track)),
+          );
+          if (matched.length > 0) {
+            return matched.slice(0, safeLimit);
+          }
+        }
+      } catch {
+        // NetEase fallback is best-effort; preserve Spotify's original TRACK_NOT_FOUND.
+      }
+    }
+
+    if (primaryError) throw primaryError;
+    throw new UserVisibleError(
+      `没有搜到“${query}”，可以换成“歌名 歌手”或“歌名 专辑名”再试。`,
+      "TRACK_NOT_FOUND",
+    );
+  }
+
   private async matchSpotifyTrack(
     source: ExternalCatalogTrack,
     allowExplicit: boolean,
   ): Promise<SpotifyTrack | null> {
-    const query = [source.name, ...source.artists.slice(0, 2)].join(" ");
-    let candidates: SpotifyTrack[];
-    try {
-      candidates = await this.spotify.searchTracks(query, allowExplicit, 10);
-    } catch (error) {
-      if (
-        error instanceof UserVisibleError
-        && new Set(["TRACK_NOT_FOUND", "EXPLICIT_ONLY"]).has(error.code)
-      ) return null;
-      throw error;
-    }
+    const baseQuery = [source.name, ...source.artists.slice(0, 2)].join(" ");
+    const variants = buildSpotifyQueryVariants(baseQuery).slice(0, 2);
+    for (const query of variants) {
+      let candidates: SpotifyTrack[];
+      try {
+        candidates = await this.spotify.searchTracks(query, allowExplicit, 10);
+      } catch (error) {
+        if (
+          error instanceof UserVisibleError
+          && new Set(["TRACK_NOT_FOUND", "EXPLICIT_ONLY"]).has(error.code)
+        ) continue;
+        throw error;
+      }
 
-    const candidate = selectBestMatch(source, candidates);
-    if (!candidate) return null;
-    return cloneWithSource(candidate, source);
+      const candidate = selectBestMatch(source, candidates);
+      if (candidate) return cloneWithSource(candidate, source);
+    }
+    return null;
   }
 }
 
@@ -185,11 +283,17 @@ function matchScore(source: ExternalCatalogTrack, candidate: SpotifyTrack): numb
 
 function bestArtistScore(source: readonly string[], candidate: readonly string[]): number {
   let best = 0;
-  for (const left of source) {
-    for (const right of candidate) {
-      if (left === right) best = Math.max(best, 60);
-      else if (left.length >= 2 && right.length >= 2 && (left.includes(right) || right.includes(left))) {
-        best = Math.max(best, 45);
+  for (const leftRaw of source) {
+    const leftAliases = expandArtistAliases(leftRaw);
+    for (const rightRaw of candidate) {
+      const rightAliases = expandArtistAliases(rightRaw);
+      for (const left of leftAliases) {
+        for (const right of rightAliases) {
+          if (left === right) best = Math.max(best, 60);
+          else if (left.length >= 2 && right.length >= 2 && (left.includes(right) || right.includes(left))) {
+            best = Math.max(best, 45);
+          }
+        }
       }
     }
   }
@@ -197,7 +301,7 @@ function bestArtistScore(source: readonly string[], candidate: readonly string[]
 }
 
 function normalize(value: string): string {
-  return value
+  return toSimplifiedChinese(value)
     .normalize("NFKC")
     .toLocaleLowerCase("zh-CN")
     .replace(/[\p{P}\p{S}\s]+/gu, "");

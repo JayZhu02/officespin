@@ -192,6 +192,42 @@ export class SpotifyClient {
     );
   }
 
+  async getPlaylistTracks(
+    playlistId: string,
+    allowExplicit: boolean,
+    limit = 50,
+  ): Promise<{ name: string; tracks: SpotifyTrack[] }> {
+    const safeLimit = Math.max(1, Math.min(50, Math.trunc(limit)));
+    const params = new URLSearchParams({
+      fields: "name,tracks.items(track(id,uri,name,duration_ms,explicit,is_playable,artists(id,name),album(name,images),external_urls))",
+      limit: String(safeLimit),
+    });
+    const response = await this.api<{
+      name?: string;
+      tracks?: { items?: Array<{ track?: SpotifyTrack | null }> };
+    }>(`/playlists/${encodeURIComponent(playlistId)}?${params.toString()}`);
+    const items = response?.tracks?.items ?? [];
+    const tracks = items
+      .map((entry) => entry?.track)
+      .filter((track): track is SpotifyTrack => Boolean(
+        track
+        && typeof track.uri === "string"
+        && track.uri.startsWith("spotify:track:")
+        && track.is_playable !== false
+        && (allowExplicit || !track.explicit),
+      ));
+    if (tracks.length === 0) {
+      throw new UserVisibleError(
+        "这个歌单里没有找到可播放的曲目（可能为空或受地区/Explicit 策略限制）。",
+        "PLAYLIST_EMPTY",
+      );
+    }
+    return {
+      name: response?.name?.trim() || "Spotify 歌单",
+      tracks,
+    };
+  }
+
   async addToQueue(track: SpotifyTrack): Promise<SpotifyDevice> {
     const device = await this.resolveTargetDevice();
     const params = new URLSearchParams({ uri: track.uri });

@@ -30,8 +30,10 @@ Local browser ── React player ───────────────�
 
 ## Implemented features
 
-- `搜索+<title/artist/album>`, `搜歌 <keywords>`, or a bare Feishu `@bot <title artist>`: on Feishu, unrecognized non-volume text triggers search automatically and returns an interactive Card JSON 2.0 picker with up to 10 ranked candidates across two pages (`换一批（6-10）`), while still supporting numeric replies
-- Empty `@bot` mention on Feishu replies with a quick-help interactive card featuring **Now Playing**, **Queue**, and **Skip** buttons
+- `搜索+<title/artist/album>`, `搜歌 <keywords>`, or a bare Feishu `@bot <title artist>`: on Feishu, unrecognized non-volume text triggers search automatically and returns an interactive Card JSON 2.0 picker with up to 10 ranked candidates across two pages (`换一批（6-10）`). Built-in OpenCC Simplified/Traditional conversion and 150+ C-pop Chinese↔English artist aliases automatically resolve Mandarin queries (such as `爱在西元前 周杰伦` -> `愛在西元前 — Jay Chou`), and Feishu cards display Chinese artists in Simplified Chinese
+- **Playlist batch queueing & mood presets:** paste a Spotify playlist URL or send mood commands such as `来点轻音乐`, `午休歌单`, `专注歌单`, `提神歌单`, `下班歌单`, `华语经典`, or `爵士歌单` to queue 3 shuffled non-duplicate tracks at once
+- Empty `@bot` mention on Feishu replies with a quick-help interactive card featuring an inline search form plus **Now Playing**, **Queue**, **Charts**, **Random**, and **Skip** buttons
+- **Optional vote-to-skip & now-playing announcements:** set `SKIP_VOTE_THRESHOLD=2` (or higher) to require N distinct non-admin votes before skipping, and `FEISHU_ANNOUNCE_NOW_PLAYING=true` to announce when a colleague's requested track starts playing in Feishu
 - `点歌 <title/artist/Spotify URL>` queues Spotify, NetEase, and QQ single-track links directly behind the current track; keyword requests on Feishu open the interactive search card first (DingTalk keeps high-confidence auto-queueing with five candidates on ambiguity)
 - `点歌 网易云 <keywords>` and `点歌 QQ音乐 <keywords>` restrict a search to one source platform; standard NetEase Cloud Music and QQ Music single-track links are also supported
 - NetEase and QQ results are conservatively matched to Spotify by title, artist, album, and duration; if no trustworthy equivalent exists, DingBeat rejects the request instead of queuing an unrelated track with the same title

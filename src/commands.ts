@@ -1,7 +1,9 @@
 import { isMusicTrackReference } from "./music-track-reference.js";
+import { isSpotifyPlaylistReference } from "./spotify-track-reference.js";
 
 export type BotCommand =
   | { kind: "request"; query: string }
+  | { kind: "playlist"; query: string }
   | { kind: "search"; query: string }
   | { kind: "select"; index: number }
   | { kind: "current" }
@@ -25,6 +27,7 @@ export function parseCommand(raw: string): BotCommand {
   const text = stripLeadingMention(original).replace(/^\//, "").trim();
 
   if (!text) return { kind: "help" };
+  if (isSpotifyPlaylistReference(text)) return { kind: "playlist", query: text };
   if (isMusicTrackReference(text)) return { kind: "request", query: text };
 
   const searchMatch = text.match(/^(?:搜索|搜歌)\s*[+＋:：]?\s*(.+)$/i);
@@ -41,6 +44,17 @@ export function parseCommand(raw: string): BotCommand {
   }
   if (/^(?:随便放|随便来一首|来首随机|随机点歌|随机|猜你喜欢|shuffle|random)$/i.test(text)) {
     return { kind: "random" };
+  }
+
+  const playlistMatch = text.match(/^(?:歌单|播放歌单|批量点歌|playlist)\s*[:：]?\s*(.+)$/i);
+  if (playlistMatch?.[1]?.trim()) {
+    return { kind: "playlist", query: playlistMatch[1].trim() };
+  }
+  const moodMatch = text.match(
+    /^(?:来点|放点|来些|播放)?\s*(轻音乐|午休歌单|专注歌单|工作歌单|提神歌单|下班歌单|华语经典|爵士歌单|咖啡馆|纯音乐|lofi)$/i,
+  );
+  if (moodMatch?.[1]) {
+    return { kind: "playlist", query: moodMatch[1].trim() };
   }
 
   const requestMatch = text.match(/^(?:点歌|来一首|来首|播放)\s*[:：]?\s*(.+)$/i);
@@ -76,6 +90,7 @@ export function helpText(isAdmin: boolean): string {
     "• 点歌 歌名 歌手",
     "• 点歌 网易云 歌名 / 点歌 QQ音乐 歌名",
     "• 直接发送 Spotify、网易云或 QQ 音乐单曲链接",
+    "• 歌单 <Spotify 歌单链接> / 来点轻音乐 / 午休歌单 / 提神歌单（一次随机入队 3 首）",
     "• 当前 / 队列 / 我的点歌 / 点歌榜 / 随机 / 我的ID / 状态 / 设备 / 帮助",
     "• 取消选择",
   ];

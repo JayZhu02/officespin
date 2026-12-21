@@ -133,6 +133,14 @@ export class SpotifyRuntime {
     return this.requireClient().searchTracks(query, allowExplicit, limit);
   }
 
+  getPlaylistTracks(
+    playlistId: string,
+    allowExplicit: boolean,
+    limit = 50,
+  ): Promise<{ name: string; tracks: SpotifyTrack[] }> {
+    return this.requireClient().getPlaylistTracks(playlistId, allowExplicit, limit);
+  }
+
   addToQueue(track: SpotifyTrack): Promise<SpotifyDevice> {
     return this.requireClient().addToQueue(track);
   }

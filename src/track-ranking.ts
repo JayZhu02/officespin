@@ -1,3 +1,4 @@
+import { expandArtistAliases, toSimplifiedChinese } from "./chinese-music-matching.js";
 import type { SpotifyTrack } from "./spotify-types.js";
 
 interface ScoredTrack {
@@ -14,12 +15,42 @@ const VERSION_MARKERS = [
 ] as const;
 
 export function normalizeTrackText(value: string): string {
-  return value
+  return toSimplifiedChinese(value)
     .normalize("NFKC")
     .toLowerCase()
     .replace(/[\p{P}\p{S}]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/**
+ * Returns true when at least one track strongly matches the query (title match,
+ * plus artist alias match when the query contains extra non-title terms).
+ */
+export function hasStrongTrackMatch(
+  query: string,
+  tracks: readonly SpotifyTrack[],
+): boolean {
+  const normalizedQuery = normalizeTrackText(query);
+  if (!normalizedQuery) return false;
+  return tracks.some((track) => {
+    if (track.is_playable === false) return false;
+    const title = normalizeTrackText(track.name);
+    if (!title) return false;
+    const titleMatched =
+      normalizedQuery === title
+      || containsPhrase(normalizedQuery, title)
+      || containsPhrase(title, normalizedQuery);
+    if (!titleMatched) return false;
+    if (normalizedQuery === title) return true;
+    // If query has extra words beyond the title (likely an artist), require an artist match too.
+    const compactQuery = normalizedQuery.replace(/\s+/g, "");
+    const compactTitle = title.replace(/\s+/g, "");
+    if (compactQuery.length > compactTitle.length + 1) {
+      return track.artists.some((artist) => artistMatchesQuery(normalizedQuery, artist.name));
+    }
+    return true;
+  });
 }
 
 export function rankTracks(query: string, tracks: readonly SpotifyTrack[]): SpotifyTrack[] {
@@ -48,15 +79,12 @@ export function shouldAutoSelectTrack(
 
   const matchedArtists = first.artists
     .map((artist) => normalizeTrackText(artist.name))
-    .filter((artist) => artist.length > 0 && containsPhrase(normalizedQuery, artist));
+    .filter((artist) => artist.length > 0 && artistMatchesQuery(normalizedQuery, artist));
 
   if (containsPhrase(normalizedQuery, title) && matchedArtists.length > 0) {
     const sameTitleAndArtist = rankedTracks.filter((candidate) => {
       if (normalizeTrackText(candidate.name) !== title) return false;
-      const candidateArtists = new Set(
-        candidate.artists.map((artist) => normalizeTrackText(artist.name)),
-      );
-      return matchedArtists.some((artist) => candidateArtists.has(artist));
+      return candidate.artists.some((artist) => artistMatchesQuery(normalizedQuery, artist.name));
     });
     if (sameTitleAndArtist.length === 1) return true;
   }
@@ -81,9 +109,13 @@ function scoreTrack(normalizedQuery: string, track: SpotifyTrack): number {
   else if (containsPhrase(title, normalizedQuery)) score += 550;
   score += overlapScore(queryTokens, tokens(title), 60);
 
-  for (const artist of artists) {
-    if (normalizedQuery === artist) score += 500;
-    else if (containsPhrase(normalizedQuery, artist)) score += 400;
+  for (const rawArtist of track.artists) {
+    const artist = normalizeTrackText(rawArtist.name);
+    if (normalizedQuery === artist) {
+      score += 500;
+    } else if (artistMatchesQuery(normalizedQuery, rawArtist.name)) {
+      score += 400;
+    }
     score += overlapScore(queryTokens, tokens(artist), 30);
   }
 
@@ -101,6 +133,21 @@ function scoreTrack(normalizedQuery: string, track: SpotifyTrack): number {
   }
 
   return score;
+}
+
+function artistMatchesQuery(normalizedQuery: string, rawArtistName: string): boolean {
+  const normalizedArtist = normalizeTrackText(rawArtistName);
+  if (normalizedArtist && containsPhrase(normalizedQuery, normalizedArtist)) return true;
+  const compactQuery = normalizedQuery.replace(/\s+/g, "");
+  for (const alias of expandArtistAliases(rawArtistName)) {
+    if (!alias) continue;
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(alias)) {
+      if (compactQuery.includes(alias)) return true;
+    } else if (containsPhrase(normalizedQuery, alias) || compactQuery.includes(alias)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function containsPhrase(haystack: string, needle: string): boolean {
