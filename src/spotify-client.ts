@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import axios, { type AxiosProxyConfig, type AxiosResponse } from "axios";
 
 import type { AppConfig } from "./config.js";
@@ -75,6 +77,8 @@ export class SpotifyClient {
   private refreshPromise?: Promise<string>;
   private selectedDeviceId?: string;
   private readonly proxy: AxiosProxyConfig | false;
+  private readonly proxyHttpAgent?: http.Agent;
+  private readonly proxyHttpsAgent?: https.Agent;
   private readonly resilience: SpotifyReadResilience;
   private readonly metrics: SpotifyRuntimeMetrics;
   private readonly now: () => number;
@@ -88,6 +92,12 @@ export class SpotifyClient {
     options: SpotifyClientOptions = {},
   ) {
     this.proxy = toAxiosProxyConfig(config.proxyUrl);
+    if (this.proxy) {
+      // Local HTTP proxies (e.g. Clash/Mihomo) often drop idle CONNECT tunnels silently,
+      // causing ECONNRESET when Node's default keep-alive agent reuses a stale socket.
+      this.proxyHttpAgent = new http.Agent({ keepAlive: false });
+      this.proxyHttpsAgent = new https.Agent({ keepAlive: false });
+    }
     this.now = options.now ?? Date.now;
     this.random = options.random ?? Math.random;
     this.sleep = options.sleep ?? delay;
@@ -339,6 +349,18 @@ export class SpotifyClient {
     this.invalidateReadCache("playback", "devices");
   }
 
+  async seekToPosition(positionMs: number): Promise<void> {
+    const normalized = Math.max(0, Math.round(positionMs));
+    if (!Number.isFinite(normalized)) {
+      throw new UserVisibleError("播放进度参数无效。", "INVALID_SEEK_POSITION");
+    }
+    const device = await this.resolveTargetDevice();
+    const params = new URLSearchParams({ position_ms: String(normalized) });
+    if (device.id) params.set("device_id", device.id);
+    await this.api<void>(`/me/player/seek?${params.toString()}`, { method: "PUT" });
+    this.invalidateReadCache("playback");
+  }
+
   private assertPlayable(track: SpotifyTrack, allowExplicit: boolean): void {
     if (track.is_playable === false) {
       throw new UserVisibleError("这首歌在当前 Spotify 账号所在地区不可播放。", "TRACK_UNPLAYABLE");
@@ -419,6 +441,7 @@ export class SpotifyClient {
         const headers = new Headers(init.headers);
         headers.set("Authorization", `Bearer ${accessToken}`);
         if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+        if (this.proxy && !headers.has("Connection")) headers.set("Connection", "close");
 
         this.metrics.increment("upstreamRequestsTotal");
         response = await axios.request<T>({
@@ -427,6 +450,8 @@ export class SpotifyClient {
           headers: Object.fromEntries(headers.entries()),
           data: init.body,
           proxy: this.proxy,
+          ...(this.proxyHttpAgent ? { httpAgent: this.proxyHttpAgent } : {}),
+          ...(this.proxyHttpsAgent ? { httpsAgent: this.proxyHttpsAgent } : {}),
           timeout: 15_000,
           validateStatus: () => true,
         });
@@ -546,8 +571,11 @@ export class SpotifyClient {
         headers: {
           Authorization: `Basic ${Buffer.from(`${this.config.clientId}:${this.config.clientSecret}`).toString("base64")}`,
           "Content-Type": "application/x-www-form-urlencoded",
+          ...(this.proxy ? { Connection: "close" } : {}),
         },
         proxy: this.proxy,
+        ...(this.proxyHttpAgent ? { httpAgent: this.proxyHttpAgent } : {}),
+        ...(this.proxyHttpsAgent ? { httpsAgent: this.proxyHttpsAgent } : {}),
         timeout: 15_000,
         validateStatus: () => true,
       });

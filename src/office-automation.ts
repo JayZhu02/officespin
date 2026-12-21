@@ -19,6 +19,8 @@ export const DEFAULT_OFFICE_AUTOMATION_SETTINGS: OfficeAutomationSettings = {
   quietVolume: 20,
   autoPauseEnabled: false,
   autoPauseTime: "19:00",
+  dailySummaryEnabled: false,
+  blockedTerms: [],
 };
 
 export class AutomationValidationError extends Error {
@@ -44,6 +46,8 @@ export function parseOfficeAutomationSettings(value: unknown): OfficeAutomationS
     "quietVolume",
     "autoPauseEnabled",
     "autoPauseTime",
+    "dailySummaryEnabled",
+    "blockedTerms",
   ]);
   for (const key of Object.keys(record)) {
     if (!allowedKeys.has(key)) {
@@ -59,6 +63,12 @@ export function parseOfficeAutomationSettings(value: unknown): OfficeAutomationS
   const quietVolume = expectInteger(record.quietVolume, "quietVolume", 0, 100);
   const autoPauseEnabled = expectBoolean(record.autoPauseEnabled, "autoPauseEnabled");
   const autoPauseTime = expectTime(record.autoPauseTime, "autoPauseTime");
+  const dailySummaryEnabled = record.dailySummaryEnabled === undefined
+    ? DEFAULT_OFFICE_AUTOMATION_SETTINGS.dailySummaryEnabled
+    : expectBoolean(record.dailySummaryEnabled, "dailySummaryEnabled");
+  const blockedTerms = record.blockedTerms === undefined
+    ? []
+    : expectBlockedTerms(record.blockedTerms, "blockedTerms");
 
   return {
     autoDjEnabled,
@@ -69,6 +79,8 @@ export function parseOfficeAutomationSettings(value: unknown): OfficeAutomationS
     quietVolume,
     autoPauseEnabled,
     autoPauseTime,
+    dailySummaryEnabled,
+    blockedTerms,
   };
 }
 
@@ -101,6 +113,15 @@ export function automationDefaultsFromEnv(
     quietVolume,
     autoPauseEnabled: boolOr(env.AUTO_PAUSE_ENABLED, DEFAULT_OFFICE_AUTOMATION_SETTINGS.autoPauseEnabled),
     autoPauseTime: timeOr(env.AUTO_PAUSE_TIME, DEFAULT_OFFICE_AUTOMATION_SETTINGS.autoPauseTime),
+    dailySummaryEnabled: boolOr(
+      env.DAILY_SUMMARY_ENABLED,
+      DEFAULT_OFFICE_AUTOMATION_SETTINGS.dailySummaryEnabled,
+    ),
+    blockedTerms: (env.BLOCKED_TERMS ?? "")
+      .split(/[\n,，]+/)
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0 && item.length <= 80)
+      .slice(0, 100),
   };
 }
 
@@ -130,9 +151,16 @@ export class OfficeAutomationStore {
     return { ...this.current };
   }
 
+  getCurrentSettings(): OfficeAutomationSettings {
+    return {
+      ...this.current,
+      blockedTerms: [...this.current.blockedTerms],
+    };
+  }
+
   async getSettings(): Promise<OfficeAutomationSettings> {
     if (!this.initialized) await this.initialize();
-    return { ...this.current };
+    return this.getCurrentSettings();
   }
 
   async updateSettings(value: unknown): Promise<OfficeAutomationSettings> {
@@ -173,6 +201,7 @@ export interface OfficeAutomationRunnerOptions {
   store: Pick<OfficeAutomationStore, "getSettings">;
   spotify: AutomationSpotifyPort;
   jukebox: AutomationJukeboxPort;
+  onDailySummary?: (now: Date) => Promise<void>;
   logger?: AutomationLogger;
   now?: () => Date;
 }
@@ -214,7 +243,12 @@ export class OfficeAutomationRunner {
 
     try {
       const settings = await this.options.store.getSettings();
-      if (!settings.autoDjEnabled && !settings.quietHoursEnabled && !settings.autoPauseEnabled) {
+      if (
+        !settings.autoDjEnabled
+        && !settings.quietHoursEnabled
+        && !settings.autoPauseEnabled
+        && !settings.dailySummaryEnabled
+      ) {
         return;
       }
 
@@ -225,20 +259,29 @@ export class OfficeAutomationRunner {
 
       const playback = await this.options.spotify.getPlaybackState().catch(() => undefined);
 
-      // 1. Daily off-work auto-pause (triggers once within a 2-minute window).
-      if (settings.autoPauseEnabled && this.lastAutoPauseDate !== dayKey) {
+      // 1. Daily off-work auto-pause & optional daily summary (triggers once within a 2-minute window).
+      if ((settings.autoPauseEnabled || settings.dailySummaryEnabled) && this.lastAutoPauseDate !== dayKey) {
         const targetMinutes = parseTimeMinutes(settings.autoPauseTime);
         if (currentMinutes >= targetMinutes && currentMinutes <= targetMinutes + 2) {
           this.lastAutoPauseDate = dayKey;
-          this.lastAutoPauseAtMs = nowMs;
-          if (playback?.is_playing) {
-            await this.options.spotify.pause();
+          if (settings.autoPauseEnabled) {
+            this.lastAutoPauseAtMs = nowMs;
+            if (playback?.is_playing) {
+              await this.options.spotify.pause();
+              this.options.logger?.info({
+                eventCode: "OFFICE_AUTOMATION_AUTO_PAUSED",
+                time: settings.autoPauseTime,
+              });
+            }
+          }
+          if (settings.dailySummaryEnabled && this.options.onDailySummary) {
+            await this.options.onDailySummary(now).catch(() => undefined);
             this.options.logger?.info({
-              eventCode: "OFFICE_AUTOMATION_AUTO_PAUSED",
+              eventCode: "OFFICE_AUTOMATION_DAILY_SUMMARY_SENT",
               time: settings.autoPauseTime,
             });
           }
-          return;
+          if (settings.autoPauseEnabled) return;
         }
       }
 
@@ -353,4 +396,30 @@ function expectMood(value: unknown, field: string): string {
     throw new AutomationValidationError(`${field} 必须是 1 到 40 字的氛围歌单名称。`);
   }
   return value.trim();
+}
+
+function expectBlockedTerms(value: unknown, field: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new AutomationValidationError(`${field} 必须是字符串数组。`);
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new AutomationValidationError(`${field} 中的每一项都必须是字符串。`);
+    }
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (trimmed.length > 80) {
+      throw new AutomationValidationError(`${field} 单条规则不能超过 80 个字符。`);
+    }
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push(trimmed);
+    if (normalized.length > 100) {
+      throw new AutomationValidationError(`${field} 最多支持 100 条黑名单规则。`);
+    }
+  }
+  return normalized;
 }

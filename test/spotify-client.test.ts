@@ -131,8 +131,47 @@ test("transfers playback and routes every player control to the web-selected dev
   for (const endpoint of ["previous", "next", "pause", "play", "volume", "queue"]) {
     const request = requests.find((candidate) => candidate.url?.includes(`/me/player/${endpoint}`));
     assert.ok(request, `missing ${endpoint} request`);
-    assert.equal(new URL(request.url ?? "").searchParams.get("device_id"), "phone-id");
+  assert.equal(new URL(request.url ?? "").searchParams.get("device_id"), "phone-id");
   }
+});
+
+test("seeks to a normalized position on the selected device", async (t) => {
+  const requests: AxiosRequestConfig[] = [];
+  installSpotifyApiMock(t, (config) => {
+    requests.push(config);
+    if (config.url?.endsWith("/me/player/devices")) {
+      return axiosResponse({ devices: DEVICES });
+    }
+    return axiosResponse(undefined, 204);
+  });
+
+  const client = await createAuthorizedClient();
+  await client.selectDevice("phone-id");
+  await client.seekToPosition(64_321.7);
+
+  const seekRequest = requests.find((request) => request.url?.includes("/me/player/seek"));
+  assert.ok(seekRequest);
+  assert.equal(seekRequest.method, "PUT");
+  const params = new URL(seekRequest.url ?? "").searchParams;
+  assert.equal(params.get("position_ms"), "64322");
+  assert.equal(params.get("device_id"), "phone-id");
+});
+
+test("disables keep-alive reuse and sets Connection: close for proxied Spotify requests", async (t) => {
+  const requests: AxiosRequestConfig[] = [];
+  installSpotifyApiMock(t, (config) => {
+    requests.push(config);
+    return axiosResponse(PLAYBACK);
+  });
+
+  const client = await createAuthorizedClient({ proxyUrl: "http://127.0.0.1:7897" });
+  await client.getPlaybackState();
+
+  assert.equal(requests.length, 1);
+  const req = requests[0]!;
+  assert.equal((req.headers as Record<string, string>)?.connection ?? (req.headers as Record<string, string>)?.Connection, "close");
+  assert.equal((req.httpAgent as { keepAlive?: boolean } | undefined)?.keepAlive, false);
+  assert.equal((req.httpsAgent as { keepAlive?: boolean } | undefined)?.keepAlive, false);
 });
 
 test("uses SPOTIFY_DEVICE_NAME as a fallback until a web device is selected", async (t) => {

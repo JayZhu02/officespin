@@ -130,6 +130,16 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
       ) {
         return;
       }
+      if (event.shiftKey && event.code === "ArrowLeft" && jukebox.playback.item) {
+        event.preventDefault();
+        void jukebox.seek(Math.max(0, jukebox.playback.progressMs - 10_000));
+        return;
+      }
+      if (event.shiftKey && event.code === "ArrowRight" && jukebox.playback.item) {
+        event.preventDefault();
+        void jukebox.seek(Math.min(jukebox.playback.item.durationMs, jukebox.playback.progressMs + 10_000));
+        return;
+      }
       if (event.code === "Space") {
         event.preventDefault();
         void jukebox.runAction(jukebox.playback.isPlaying ? "pause" : "play");
@@ -184,6 +194,7 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
           controlsDisabled={jukebox.playbackControlsDisabled}
           onAction={(action) => void jukebox.runAction(action)}
           onVolume={jukebox.updateVolume}
+          onSeek={(positionMs) => void jukebox.seek(positionMs)}
           onLoadLyrics={handleLoadLyrics}
         />
         <PanelErrorBoundary

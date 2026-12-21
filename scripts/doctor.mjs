@@ -84,13 +84,15 @@ const hasWebSettings = existsSync(webSettingsPath);
 const hasWebSecrets = existsSync(webSecretsPath);
 check(
   "web-admin-store",
-  hasWebSettings === hasWebSecrets,
+  !(hasWebSecrets && !hasWebSettings),
   "error",
   hasWebSettings && hasWebSecrets
     ? "settings and DPAPI secret envelope are present"
-    : hasWebSettings || hasWebSecrets
-      ? "settings and DPAPI secret files are incomplete"
-      : "not used yet",
+    : hasWebSettings
+      ? "settings present (secrets inherited from environment)"
+      : hasWebSecrets
+        ? "DPAPI secret file exists without admin-settings.json"
+        : "not used yet",
 );
 const dingtalkEnvConfigured =
   envKeys.get("DINGTALK_CLIENT_ID") === true
@@ -98,22 +100,65 @@ const dingtalkEnvConfigured =
 const feishuEnvConfigured =
   envKeys.get("FEISHU_APP_ID") === true
   && envKeys.get("FEISHU_APP_SECRET") === true;
+const wecomEnvConfigured =
+  envKeys.get("WECOM_BOT_ID") === true
+  && envKeys.get("WECOM_BOT_SECRET") === true;
 const spotifyEnvConfigured =
   envKeys.get("SPOTIFY_CLIENT_ID") === true
   && envKeys.get("SPOTIFY_CLIENT_SECRET") === true;
 const webCredentialsPossible = hasWebSettings && hasWebSecrets;
 check(
   "chat-credentials",
-  dingtalkEnvConfigured || feishuEnvConfigured || webCredentialsPossible,
+  dingtalkEnvConfigured || feishuEnvConfigured || wecomEnvConfigured || webCredentialsPossible,
   "error",
-  dingtalkEnvConfigured
-    ? "DingTalk credentials in environment"
-    : feishuEnvConfigured
-      ? "Feishu credentials in environment"
-      : webCredentialsPossible
-        ? "stored Web configuration present; values are not printed"
-        : "configure DingTalk or Feishu in .env or /settings",
+  feishuEnvConfigured
+    ? "Feishu credentials in environment"
+    : wecomEnvConfigured
+      ? "WeCom credentials in environment"
+      : dingtalkEnvConfigured
+        ? "DingTalk credentials in environment"
+        : webCredentialsPossible
+          ? "stored Web configuration present; values are not printed"
+          : "configure Feishu, DingTalk, or WeCom in .env or /settings",
 );
+const automationSettingsPath = path.join(configuredDataDir, "automation-settings.json");
+const hasAutomationSettings = existsSync(automationSettingsPath);
+if (hasAutomationSettings) {
+  let validAutomation = false;
+  try {
+    const parsed = JSON.parse(readFileSync(automationSettingsPath, "utf8"));
+    validAutomation = Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed));
+  } catch {
+    validAutomation = false;
+  }
+  check(
+    "automation-settings",
+    validAutomation,
+    "warning",
+    validAutomation ? "valid automation-settings.json present" : "automation-settings.json is malformed JSON",
+  );
+} else {
+  check("automation-settings", true, "warning", "using defaults (not customized yet)");
+}
+if (process.platform === "win32") {
+  let taskDetail = "not registered (optional; run npm run ops:autostart:install)";
+  try {
+    const taskState = execFileSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$t = Get-ScheduledTask -TaskName 'OfficeSpinJukebox' -ErrorAction SilentlyContinue; if ($t) { $t.State.ToString() }",
+      ],
+      { encoding: "utf8", windowsHide: true },
+    ).trim();
+    if (taskState) taskDetail = `OfficeSpinJukebox (${taskState})`;
+  } catch {
+    // Scheduled task inspection is advisory.
+  }
+  check("windows-autostart-task", true, "warning", taskDetail);
+}
 check(
   "spotify-credentials",
   spotifyEnvConfigured || webCredentialsPossible,

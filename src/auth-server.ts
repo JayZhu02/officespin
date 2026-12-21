@@ -78,7 +78,7 @@ export type ControlSpotifyClient = Pick<
   | "skipToPrevious"
   | "setVolume"
   | "selectDevice"
-> & Partial<Pick<SpotifyClient, "getRuntimeMetrics" | "getSyncState">> & {
+> & Partial<Pick<SpotifyClient, "getRuntimeMetrics" | "getSyncState" | "seekToPosition">> & {
   isConfigured?(): boolean;
 };
 
@@ -813,6 +813,29 @@ export class AuthServer {
         throw new HttpError(400, "音量必须是 0 到 100 之间的整数。", "INVALID_VOLUME");
       }
       await this.spotify.setVolume(volumePercent);
+      sendNoContent(response);
+      return;
+    }
+
+    if (url.pathname === "/api/player/seek") {
+      requireApiMethod(request, response, ["PUT"]);
+      assertAuthorized(this.spotify);
+      assertSameOrigin(request);
+      const body = await readJsonObject(request);
+      assertExactKeys(body, ["positionMs"]);
+      const positionMs = body.positionMs;
+      if (
+        typeof positionMs !== "number"
+        || !Number.isFinite(positionMs)
+        || positionMs < 0
+        || positionMs > 86_400_000
+      ) {
+        throw new HttpError(400, "播放进度必须是非负毫秒数。", "INVALID_SEEK_POSITION");
+      }
+      if (!this.spotify.seekToPosition) {
+        throw new HttpError(501, "当前播放器客户端暂不支持调整播放进度。", "SEEK_UNSUPPORTED");
+      }
+      await this.spotify.seekToPosition(Math.round(positionMs));
       sendNoContent(response);
       return;
     }

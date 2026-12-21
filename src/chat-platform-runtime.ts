@@ -188,6 +188,12 @@ export class ChatPlatformRuntime {
     }
   }
 
+  async sendWeComMarkdown(chatId: string, content: string): Promise<void> {
+    if (this.activeBot instanceof WeComBot) {
+      await this.activeBot.sendMarkdownToChat(chatId, content);
+    }
+  }
+
   getActiveState(): ActiveChatPlatformState | undefined {
     const bot = this.activeBot;
     if (!bot) return undefined;

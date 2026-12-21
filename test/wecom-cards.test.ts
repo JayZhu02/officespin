@@ -13,6 +13,7 @@ import { WeComBot, type WeComChannel, type WeComInboundMessage } from "../src/we
 import {
   buildWeComHelpCard,
   buildWeComSearchCard,
+  buildWeComSkipConfirmCard,
   parseWeComCardActionKey,
 } from "../src/wecom-cards.js";
 import type { SpotifyTrack } from "../src/spotify-types.js";
@@ -62,6 +63,43 @@ test("builds WeCom interactive button_interaction cards and parses action keys",
   });
   assert.equal(parseWeComCardActionKey("mood:unknown"), null);
   assert.deepEqual(parseWeComCardActionKey("skip_track"), { action: "skip_track" });
+  assert.deepEqual(parseWeComCardActionKey("confirm_skip"), { action: "confirm_skip" });
+  assert.deepEqual(parseWeComCardActionKey("page:sess_99:1"), {
+    action: "page_search",
+    sessionId: "sess_99",
+    page: 1,
+  });
+
+  // Paginated search card (8 tracks -> page 0 has 1-5 + 换一批; page 1 has 6-8 + 上一批).
+  const manyTracks = Array.from({ length: 8 }, (_, idx) => sampleTrack(`t${idx + 1}`, `Song ${idx + 1}`));
+  const page0Card = buildWeComSearchCard({
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_page",
+    query: "周杰伦",
+    tracks: manyTracks,
+    page: 0,
+    expiresInMinutes: 10,
+    needsChoice: true,
+  });
+  assert.equal(page0Card.button_list?.length, 6);
+  assert.equal(page0Card.button_list?.[5]?.key, "page:sess_page:1");
+  const page1Card = buildWeComSearchCard({
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_page",
+    query: "周杰伦",
+    tracks: manyTracks,
+    page: 1,
+    expiresInMinutes: 10,
+    needsChoice: true,
+  });
+  assert.equal(page1Card.button_list?.length, 4);
+  assert.equal(page1Card.button_list?.[0]?.key, "select:sess_page:6");
+  assert.equal(page1Card.button_list?.[3]?.key, "page:sess_page:0");
+
+  const skipConfirm = buildWeComSkipConfirmCard("task_skip_1");
+  assert.equal(skipConfirm.button_list?.[0]?.key, "confirm_skip");
 
   const helpCard = buildWeComHelpCard({ kind: "help", text: "help", isAdmin: true }, "task_help_1");
   assert.equal(helpCard.button_list?.length, 5);

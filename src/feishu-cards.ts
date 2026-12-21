@@ -45,7 +45,11 @@ export type FeishuCardAction =
   | { action: "page_search"; sessionId: string; page: number }
   | { action: "cancel_search"; sessionId: string }
   | { action: "form_search"; query: string }
-  | { action: "switch_source"; provider: "spotify" | "netease" | "qq"; query: string }
+  | {
+      action: "switch_source";
+      provider: "spotify" | "netease" | "qq" | "apple" | "kugou" | "kuwo";
+      query: string;
+    }
   | { action: "queue_uri"; uri: string }
   | { action: "toggle_playback"; target: "play" | "pause" }
   | { action: "adjust_volume"; delta: number }
@@ -151,7 +155,14 @@ export function parseFeishuCardAction(
       const provider = typeof record.provider === "string" ? record.provider.trim() : "";
       const query = typeof record.query === "string" ? record.query.trim() : "";
       if (
-        (provider !== "spotify" && provider !== "netease" && provider !== "qq")
+        (
+          provider !== "spotify"
+          && provider !== "netease"
+          && provider !== "qq"
+          && provider !== "apple"
+          && provider !== "kugou"
+          && provider !== "kuwo"
+        )
         || !query
         || query.length > 160
       ) {
@@ -331,7 +342,6 @@ export function buildSearchResultsCard(
       }),
     );
   }
-  footerButtons.push(...sourceSwitchButtons(reply.query));
   footerButtons.push(
     callbackButton({
       elementId: "btn_cancel_search",
@@ -344,6 +354,7 @@ export function buildSearchResultsCard(
     }),
   );
 
+  const switchers = sourceSwitchButtons(reply.query);
   const initiatorHint = reply.initiatedByName
     ? `由 ${escapeMarkdown(reply.initiatedByName)} 发起 · `
     : "";
@@ -353,6 +364,9 @@ export function buildSearchResultsCard(
     content: `${initiatorHint}点击「加入队列」将排在当前歌曲后播放（${reply.expiresInMinutes} 分钟内有效，也可回复序号）。`,
   });
   elements.push(actionButtonRow(footerButtons));
+  for (let i = 0; i < switchers.length; i += 3) {
+    elements.push(actionButtonRow(switchers.slice(i, i + 3)));
+  }
 
   const baseSubtitle = reply.needsChoice
     ? "请点击选择要加入播放队列的歌曲"
@@ -391,7 +405,10 @@ export function buildNotFoundCard(query: string, message: string): FeishuCard2 {
     },
   ];
   if (switchers.length > 0) {
-    elements.push({ tag: "hr" }, actionButtonRow(switchers));
+    elements.push({ tag: "hr" });
+    for (let i = 0; i < switchers.length; i += 3) {
+      elements.push(actionButtonRow(switchers.slice(i, i + 3)));
+    }
   }
   elements.push({ tag: "hr" }, inlineSearchForm());
   return {
@@ -1386,10 +1403,17 @@ function sourceSwitchButtons(rawQuery: string): Record<string, unknown>[] {
     return [];
   }
   const safeQuery = truncateText(baseQuery, 120);
-  const candidates: Array<{ provider: "spotify" | "netease" | "qq"; elementId: string; label: string }> = [
+  const candidates: Array<{
+    provider: "spotify" | "netease" | "qq" | "apple" | "kugou" | "kuwo";
+    elementId: string;
+    label: string;
+  }> = [
     { provider: "spotify", elementId: "btn_src_spotify", label: "改搜Spotify" },
     { provider: "netease", elementId: "btn_src_netease", label: "改搜网易云" },
     { provider: "qq", elementId: "btn_src_qq", label: "改搜QQ音乐" },
+    { provider: "apple", elementId: "btn_src_apple", label: "改搜Apple Music" },
+    { provider: "kugou", elementId: "btn_src_kugou", label: "改搜酷狗" },
+    { provider: "kuwo", elementId: "btn_src_kuwo", label: "改搜酷我" },
   ];
   return candidates
     .filter((entry) => entry.provider !== activeProvider)
@@ -1564,4 +1588,100 @@ function spotifyExternalLinkLine(externalUrl?: string): string | null {
 function truncateText(value: string, maxLength: number): string {
   if (value.length <= maxLength) return value;
   return `${value.slice(0, Math.max(0, maxLength - 1))}…`;
+}
+
+export interface DailySummaryCardInput {
+  totalRequests: number;
+  topTracks: ReadonlyArray<{
+    trackName: string;
+    artists: string;
+    count: number;
+  }>;
+  topRequesters: ReadonlyArray<{
+    requestedByName: string;
+    count: number;
+  }>;
+}
+
+export function formatDailySummaryMarkdown(
+  summary: DailySummaryCardInput,
+  dateLabel: string,
+): string {
+  const lines = [
+    `🌇 **今日办公室点歌总结（${dateLabel}）**`,
+    `今日共收到 **${summary.totalRequests}** 次点歌，辛苦一天啦！`,
+  ];
+  if (summary.topTracks.length > 0) {
+    lines.push("", "🔥 **今日热门单曲**");
+    summary.topTracks.slice(0, 3).forEach((entry, index) => {
+      lines.push(`${index + 1}. ${entry.trackName} — ${formatChineseArtistsList(entry.artists)}（${entry.count} 次）`);
+    });
+  }
+  if (summary.topRequesters.length > 0) {
+    lines.push("", "👑 **今日麦霸榜单**");
+    summary.topRequesters.slice(0, 3).forEach((entry, index) => {
+      lines.push(`${index + 1}. ${entry.requestedByName}（${entry.count} 首）`);
+    });
+  }
+  lines.push("", "🌙 办公唱机已准备下班休眠，明天见！");
+  return lines.join("\n");
+}
+
+export function buildDailySummaryCard(
+  summary: DailySummaryCardInput,
+  dateLabel: string,
+): FeishuCard2 {
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: "markdown",
+      content: `今日共点歌 **${summary.totalRequests}** 次，谢谢大家今天的音乐陪伴！`,
+    },
+  ];
+  if (summary.topTracks.length > 0) {
+    elements.push({ tag: "hr" });
+    const trackLines = summary.topTracks.slice(0, 3).map((entry, index) => (
+      `**${index + 1}. ${escapeMarkdown(entry.trackName)}** — ${escapeMarkdown(formatChineseArtistsList(entry.artists))}（${entry.count} 次）`
+    ));
+    elements.push({
+      tag: "markdown",
+      content: `🔥 **今日热门单曲**\n${trackLines.join("\n")}`,
+    });
+  }
+  if (summary.topRequesters.length > 0) {
+    elements.push({ tag: "hr" });
+    const userLines = summary.topRequesters.slice(0, 3).map((entry, index) => (
+      `${index + 1}. **${escapeMarkdown(entry.requestedByName)}** · ${entry.count} 首`
+    ));
+    elements.push({
+      tag: "markdown",
+      content: `👑 **今日麦霸榜单**\n${userLines.join("\n")}`,
+    });
+  }
+  elements.push({ tag: "hr" });
+  elements.push({
+    tag: "markdown",
+    content: "<font color='grey'>🌙 办公唱机已进入下班休眠，明天继续一起听歌！</font>",
+  });
+
+  return {
+    schema: "2.0",
+    config: {
+      update_multi: true,
+    },
+    header: {
+      template: "orange",
+      title: {
+        tag: "plain_text",
+        content: `🌇 今日办公室点歌总结 · ${dateLabel}`,
+      },
+      subtitle: {
+        tag: "plain_text",
+        content: `共 ${summary.totalRequests} 次点播`,
+      },
+    },
+    body: {
+      direction: "vertical",
+      elements,
+    },
+  };
 }

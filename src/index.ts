@@ -18,6 +18,7 @@ import {
   buildBatchQueuedCard,
   buildCancelledCard,
   buildCurrentCard,
+  buildDailySummaryCard,
   buildLeaderboardCard,
   buildNotFoundCard,
   buildNoticeCard,
@@ -27,6 +28,7 @@ import {
   buildSearchResultsCard,
   buildSearchingCard,
   collectReplyCoverImageUrls,
+  formatDailySummaryMarkdown,
   parseFeishuCardAction,
   toFeishuOutboundReply,
   type CoverImageKeyMap,
@@ -56,6 +58,8 @@ import {
   buildWeComNoticeCard,
   buildWeComQueueCard,
   buildWeComQueuedCard,
+  buildWeComSearchCard,
+  buildWeComSkipConfirmCard,
   parseWeComCardActionKey,
   toWeComCardOutboundReply,
 } from "./wecom-cards.js";
@@ -127,6 +131,7 @@ async function main(): Promise<void> {
   }, {
     catalog,
     getChatState: () => chatRuntime?.getActiveState(),
+    getBlockedTerms: () => automationStore.getCurrentSettings().blockedTerms,
   });
 
   chatRuntime = new ChatPlatformRuntime({
@@ -346,6 +351,22 @@ async function main(): Promise<void> {
     store: automationStore,
     spotify,
     jukebox,
+    onDailySummary: async (now) => {
+      const summary = ledger.getDailySummary(3, now.getTime());
+      if (summary.totalRequests === 0 || summary.conversationIds.length === 0) return;
+      const dateLabel = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+      const markdown = formatDailySummaryMarkdown(summary, dateLabel);
+      const card = buildDailySummaryCard(summary, dateLabel);
+      for (const conversationId of summary.conversationIds) {
+        if (conversationId.startsWith("feishu:")) {
+          const chatId = conversationId.slice("feishu:".length);
+          await chatRuntime?.sendFeishuCard(chatId, card, markdown).catch(() => undefined);
+        } else if (conversationId.startsWith("wecom:")) {
+          const chatId = conversationId.slice("wecom:".length);
+          await chatRuntime?.sendWeComMarkdown(chatId, markdown).catch(() => undefined);
+        }
+      }
+    },
     logger: {
       info: (event) => appLogger.info(event),
       warn: (event) => appLogger.warn(event),
@@ -705,11 +726,16 @@ async function handleFeishuCardAction(
         }
       }
       case "switch_source": {
-        const scopedQuery = action.provider === "netease"
-          ? `网易云 ${action.query}`
-          : action.provider === "qq"
-            ? `QQ音乐 ${action.query}`
-            : action.query;
+        const providerPrefixMap: Record<typeof action.provider, { prefix: string; label: string }> = {
+          spotify: { prefix: "", label: "Spotify" },
+          netease: { prefix: "网易云 ", label: "网易云音乐" },
+          qq: { prefix: "QQ音乐 ", label: "QQ 音乐" },
+          apple: { prefix: "Apple Music ", label: "Apple Music" },
+          kugou: { prefix: "酷狗 ", label: "酷狗音乐" },
+          kuwo: { prefix: "酷我 ", label: "酷我音乐" },
+        };
+        const target = providerPrefixMap[action.provider];
+        const scopedQuery = `${target.prefix}${action.query}`;
         try {
           const reply = await jukebox.executeRich(
             { kind: "search", query: scopedQuery },
@@ -720,11 +746,7 @@ async function handleFeishuCardAction(
             return {
               toast: {
                 type: "info",
-                content: action.provider === "netease"
-                  ? "已切换至网易云音乐搜索"
-                  : action.provider === "qq"
-                    ? "已切换至 QQ 音乐搜索"
-                    : "已切换至 Spotify 搜索",
+                content: `已切换至 ${target.label} 搜索`,
               },
               card: { type: "raw", data: buildSearchResultsCard(reply, coverKeys) },
             };
@@ -936,6 +958,10 @@ async function handleWeComCardAction(
           ? buildWeComQueuedCard(reply, cardContext.taskId)
           : buildWeComNoticeCard("点歌结果", reply.text, cardContext.taskId);
       }
+      case "page_search": {
+        const reply = jukebox.getSearchPageBySession(action.sessionId, action.page);
+        return buildWeComSearchCard(reply, cardContext.taskId);
+      }
       case "cancel_search": {
         const reply = jukebox.cancelSearchBySession(action.sessionId, {
           userId: cardContext.userId,
@@ -972,6 +998,9 @@ async function handleWeComCardAction(
           : buildWeComNoticeCard("氛围歌单", reply.text, cardContext.taskId);
       }
       case "skip_track": {
+        return buildWeComSkipConfirmCard(cardContext.taskId);
+      }
+      case "confirm_skip": {
         const skipReply = await jukebox.executeRich({ kind: "skip" }, commandContext);
         const queueReply = await jukebox.executeRich({ kind: "queue" }, commandContext).catch(() => null);
         return queueReply?.kind === "queue"

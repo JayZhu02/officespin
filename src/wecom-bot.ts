@@ -100,6 +100,7 @@ export interface WeComChannel {
   replyTemplateCard?(frame: WsFrameHeaders, card: TemplateCard): Promise<void>;
   updateTemplateCard?(frame: WsFrameHeaders, card: TemplateCard): Promise<void>;
   replyWelcome?(frame: WsFrameHeaders, text: string): Promise<void>;
+  sendMarkdown?(chatId: string, content: string): Promise<void>;
 }
 
 export interface WeComChannelFactoryOptions {
@@ -299,6 +300,14 @@ class SdkWeComChannel implements WeComChannel {
       text: { content: text },
     });
   }
+
+  async sendMarkdown(chatId: string, content: string): Promise<void> {
+    if (!this.client) throw new Error("WeCom WSClient is not connected");
+    await this.client.sendMessage(chatId, {
+      msgtype: "markdown",
+      markdown: { content },
+    });
+  }
 }
 
 const defaultChannelFactory: WeComChannelFactory = (options) => new SdkWeComChannel(options);
@@ -427,6 +436,11 @@ export class WeComBot implements ChatPlatformBot {
 
   get isRunning(): boolean {
     return this.acceptingMessages;
+  }
+
+  async sendMarkdownToChat(chatId: string, content: string): Promise<void> {
+    if (!this.channel.sendMarkdown) return;
+    await this.channel.sendMarkdown(chatId, content);
   }
 
   get connectionState(): WeComConnectionState {

@@ -400,3 +400,24 @@ test("aggregates leaderboard top tracks and top requesters without exposing user
   ]);
   assert.doesNotMatch(JSON.stringify(board), /ou_a|ou_b/);
 });
+
+test("aggregates today's daily summary and deduplicated active conversation IDs", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const todayEvening = new Date(2026, 11, 22, 19, 0, 0).getTime();
+  const yesterdayEvening = new Date(2026, 11, 21, 21, 0, 0).getTime();
+  const songA = track("track000000000000000081");
+  const songB = track("track000000000000000082");
+  const ledger = new RequestLedger(directory, { duplicateWindowMinutes: 30 });
+
+  await ledger.record("ou_old", "昨日", songB, yesterdayEvening, "feishu:oc_old");
+  await ledger.record("ou_a", "小林", songA, todayEvening - 3 * 60 * 60_000, "feishu:oc_office");
+  await ledger.record("ou_b", "阿哲", songA, todayEvening - 2 * 60 * 60_000, "feishu:oc_office");
+  await ledger.record("ou_b", "阿哲", songB, todayEvening - 1 * 60 * 60_000, "wecom:wr_team");
+
+  const summary = ledger.getDailySummary(3, todayEvening);
+  assert.equal(summary.totalRequests, 3);
+  assert.equal(summary.topTracks[0]?.trackUri, songA.uri);
+  assert.equal(summary.topTracks[0]?.count, 2);
+  assert.deepEqual(summary.conversationIds, ["feishu:oc_office", "wecom:wr_team"]);
+});

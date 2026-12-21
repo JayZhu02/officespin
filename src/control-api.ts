@@ -165,6 +165,10 @@ export interface PlayerVolumeRequest {
   volumePercent: number;
 }
 
+export interface PlayerSeekRequest {
+  positionMs: number;
+}
+
 export interface PlayerDeviceRequest {
   deviceId: string;
   play: boolean;
@@ -283,6 +287,8 @@ export interface OfficeAutomationSettings {
   quietVolume: number;
   autoPauseEnabled: boolean;
   autoPauseTime: string;
+  dailySummaryEnabled: boolean;
+  blockedTerms: string[];
 }
 
 export interface ApiErrorResponse {

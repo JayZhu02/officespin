@@ -479,4 +479,46 @@ describe("SettingsPage", () => {
 
     expect(update).not.toHaveBeenCalled();
   });
+
+  it("supports configuring WeCom credentials and saving office automation with blocklist", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(adminApi, "getAutomation").mockResolvedValue({
+      autoDjEnabled: false,
+      autoDjMood: "轻音乐",
+      quietHoursEnabled: false,
+      quietStart: "12:00",
+      quietEnd: "13:30",
+      quietVolume: 20,
+      autoPauseEnabled: false,
+      autoPauseTime: "19:00",
+      dailySummaryEnabled: false,
+      blockedTerms: ["旧禁播词"],
+    });
+    const updateAutomation = vi.spyOn(adminApi, "updateAutomation").mockImplementation(async (payload) => payload);
+
+    render(<SettingsPage />);
+    await screen.findByDisplayValue("ding-client-id");
+
+    // Switch to WeCom platform radio and verify Bot ID input renders.
+    await user.click(screen.getByRole("radio", { name: /企业微信/ }));
+    expect(screen.getByLabelText("Bot ID")).toBeInTheDocument();
+
+    // Open Office Automation section, verify loaded blocklist, toggle daily summary & save.
+    await user.click(screen.getByRole("button", { name: /办公自动化/ }));
+    const blocklistBox = await screen.findByLabelText("公放禁播黑名单");
+    expect(blocklistBox).toHaveValue("旧禁播词");
+
+    await user.clear(blocklistBox);
+    await user.type(blocklistBox, "学猫叫\nspotify:track:blocked1");
+    const summaryCheckbox = screen.getByText("下班推送「今日点歌总结」")
+      .closest(".settings-row")
+      ?.querySelector("input[type='checkbox']") as HTMLInputElement;
+    await user.click(summaryCheckbox);
+    await user.click(screen.getByRole("button", { name: "保存自动化日程" }));
+
+    await waitFor(() => expect(updateAutomation).toHaveBeenCalledWith(expect.objectContaining({
+      dailySummaryEnabled: true,
+      blockedTerms: ["学猫叫", "spotify:track:blocked1"],
+    })));
+  });
 });

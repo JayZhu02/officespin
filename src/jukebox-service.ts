@@ -1,5 +1,5 @@
 import type { AppConfig } from "./config.js";
-import { formatChineseArtistsList } from "./chinese-music-matching.js";
+import { formatChineseArtistsList, toSimplifiedChinese } from "./chinese-music-matching.js";
 import { type BotCommand, helpText } from "./commands.js";
 import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
@@ -52,6 +52,8 @@ export interface JukeboxServiceOptions {
   now?: () => number;
   /** Catalog router for Spotify plus optional 网易云/QQ discovery. */
   catalog?: MusicCatalogPort;
+  /** Optional dynamic office track/artist/URI blocklist. */
+  getBlockedTerms?: () => readonly string[];
 }
 
 export type SpotifyCatalogPort = Pick<
@@ -105,6 +107,7 @@ export class JukeboxService {
   private readonly getChatState?: JukeboxServiceOptions["getChatState"];
   private readonly now: () => number;
   private readonly catalog: MusicCatalogPort;
+  private readonly getBlockedTerms?: () => readonly string[];
 
   constructor(
     private readonly spotify: JukeboxSpotifyPort,
@@ -116,6 +119,7 @@ export class JukeboxService {
     this.getDingTalkState = options.getDingTalkState;
     this.getChatState = options.getChatState;
     this.catalog = options.catalog ?? spotify;
+    this.getBlockedTerms = options.getBlockedTerms;
     this.searches = new SearchSessionStore(config.policy.searchResultMinutes, { now: this.now });
   }
 
@@ -511,6 +515,7 @@ export class JukeboxService {
     track: SpotifyTrack,
     context: CommandContext,
   ): Promise<Extract<JukeboxReply, { kind: "queued" }>> {
+    this.assertTrackNotBlocked(track);
     try {
       this.ledger.assertTrackNotDuplicate(track, this.now());
     } catch (error) {
@@ -866,7 +871,10 @@ export class JukeboxService {
         const track = await this.catalog.resolveTrack(uri, this.config.policy.allowExplicit);
         return await this.queueTrackRich(track, context);
       } catch (error) {
-        if (error instanceof UserVisibleError && error.code === "DUPLICATE_TRACK") {
+        if (
+          error instanceof UserVisibleError
+          && (error.code === "DUPLICATE_TRACK" || error.code === "TRACK_BLOCKED")
+        ) {
           lastDuplicateError = error;
           continue;
         }
@@ -926,9 +934,13 @@ export class JukeboxService {
     for (const track of candidates) {
       if (queuedTracks.length >= batchSize) break;
       try {
+        this.assertTrackNotBlocked(track);
         this.ledger.assertTrackNotDuplicate(track, this.now());
       } catch (error) {
-        if (error instanceof UserVisibleError && error.code === "DUPLICATE_TRACK") {
+        if (
+          error instanceof UserVisibleError
+          && (error.code === "DUPLICATE_TRACK" || error.code === "TRACK_BLOCKED")
+        ) {
           skippedCount += 1;
           continue;
         }
@@ -1047,6 +1059,17 @@ export class JukeboxService {
         ? this.config.wecom?.adminUserIds
         : this.config.dingtalk.adminUserIds;
     return Boolean(context.isLocalAdmin || adminUserIds?.has(context.userId));
+  }
+
+  private assertTrackNotBlocked(track: SpotifyTrack): void {
+    const terms = this.getBlockedTerms?.();
+    if (!terms || terms.length === 0) return;
+    const matched = matchBlockedTerm(track, terms);
+    if (!matched) return;
+    throw new UserVisibleError(
+      `《${track.name}》命中办公室禁播黑名单（${matched}），无法加入播放队列。`,
+      "TRACK_BLOCKED",
+    );
   }
 
   private assertAdmin(isAdmin: boolean): void {
@@ -1177,4 +1200,41 @@ export function formatDuration(milliseconds: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function matchBlockedTerm(
+  track: SpotifyTrack,
+  blockedTerms: readonly string[],
+): string | null {
+  if (blockedTerms.length === 0) return null;
+  const rawTrackName = track.name.toLowerCase();
+  const simplifiedTrackName = toSimplifiedChinese(track.name).toLowerCase();
+  const rawArtists = track.artists.map((artist) => artist.name.toLowerCase());
+  const simplifiedArtists = formatChineseArtistsList(track.artists).toLowerCase();
+  const uriLower = track.uri.toLowerCase();
+  const idLower = track.id.toLowerCase();
+
+  for (const rawTerm of blockedTerms) {
+    const trimmed = rawTerm.trim();
+    if (!trimmed) continue;
+    const termLower = trimmed.toLowerCase();
+    const termSimplified = toSimplifiedChinese(trimmed).toLowerCase();
+
+    if (termLower.startsWith("spotify:track:")) {
+      if (uriLower === termLower) return trimmed;
+      continue;
+    }
+    if (uriLower === termLower || idLower === termLower) {
+      return trimmed;
+    }
+    if (
+      rawTrackName.includes(termLower)
+      || simplifiedTrackName.includes(termSimplified)
+      || simplifiedArtists.includes(termSimplified)
+      || rawArtists.some((artist) => artist.includes(termLower))
+    ) {
+      return trimmed;
+    }
+  }
+  return null;
 }

@@ -197,6 +197,10 @@ export class SpotifyRuntime {
     return this.requireClient().setVolume(volumePercent);
   }
 
+  seekToPosition(positionMs: number): Promise<void> {
+    return this.requireClient().seekToPosition(positionMs);
+  }
+
   private createClient(configuration: SpotifyConfiguration): SpotifyClient {
     return this.clientFactory(configuration, this.tokenStore, this.clientOptions);
   }

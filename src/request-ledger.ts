@@ -57,6 +57,10 @@ export interface RequestLeaderboard {
   topRequesters: LeaderboardRequesterEntry[];
 }
 
+export interface DailyRequestSummary extends RequestLeaderboard {
+  conversationIds: string[];
+}
+
 export interface UserRequestSummary {
   recentRequests: RecentRequest[];
 }
@@ -262,6 +266,79 @@ export class RequestLedger {
       totalRequests: retained.length,
       topTracks,
       topRequesters,
+    };
+  }
+
+  /**
+   * Aggregates today's requests (since local midnight of `now`) along with active
+   * conversation IDs for end-of-day office summary cards.
+   */
+  getDailySummary(limit = 3, now = Date.now()): DailyRequestSummary {
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(20, Math.trunc(limit)))
+      : 3;
+    const midnight = new Date(now);
+    midnight.setHours(0, 0, 0, 0);
+    const startOfDayMs = midnight.getTime();
+    const todayRecords = this.requests.filter(
+      (record) => record.requestedAt >= startOfDayMs && record.requestedAt <= now,
+    );
+
+    const trackMap = new Map<string, LeaderboardTrackEntry>();
+    const requesterMap = new Map<string, { requestedByName: string; count: number; lastRequestedAt: number }>();
+    const conversationSet = new Set<string>();
+
+    for (const record of todayRecords) {
+      if (record.conversationId) conversationSet.add(record.conversationId);
+      const existingTrack = trackMap.get(record.trackUri);
+      if (existingTrack) {
+        existingTrack.count += 1;
+        if (record.requestedAt >= existingTrack.lastRequestedAt) {
+          existingTrack.lastRequestedAt = record.requestedAt;
+          existingTrack.trackName = record.trackName;
+          existingTrack.artists = record.artists;
+        }
+      } else {
+        trackMap.set(record.trackUri, {
+          trackUri: record.trackUri,
+          trackName: record.trackName,
+          artists: record.artists,
+          count: 1,
+          lastRequestedAt: record.requestedAt,
+        });
+      }
+
+      const name = displayNameFor(record);
+      if (name) {
+        const existingRequester = requesterMap.get(name);
+        if (existingRequester) {
+          existingRequester.count += 1;
+          if (record.requestedAt > existingRequester.lastRequestedAt) {
+            existingRequester.lastRequestedAt = record.requestedAt;
+          }
+        } else {
+          requesterMap.set(name, {
+            requestedByName: name,
+            count: 1,
+            lastRequestedAt: record.requestedAt,
+          });
+        }
+      }
+    }
+
+    const topTracks = [...trackMap.values()]
+      .sort((a, b) => (b.count - a.count) || (b.lastRequestedAt - a.lastRequestedAt))
+      .slice(0, safeLimit);
+    const topRequesters = [...requesterMap.values()]
+      .sort((a, b) => (b.count - a.count) || (b.lastRequestedAt - a.lastRequestedAt))
+      .slice(0, safeLimit)
+      .map(({ requestedByName, count }) => ({ requestedByName, count }));
+
+    return {
+      totalRequests: todayRecords.length,
+      topTracks,
+      topRequesters,
+      conversationIds: [...conversationSet],
     };
   }
 

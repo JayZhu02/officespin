@@ -64,6 +64,8 @@ const DEFAULT_AUTOMATION_SETTINGS: OfficeAutomationSettings = {
   quietVolume: 20,
   autoPauseEnabled: false,
   autoPauseTime: "19:00",
+  dailySummaryEnabled: false,
+  blockedTerms: [],
 };
 
 const settingsCategories = [
@@ -344,6 +346,7 @@ export function SettingsPage() {
   const [activeSection, setActiveSection] = useState<SettingsSectionId>("integrations");
   const [spotifyExpanded, setSpotifyExpanded] = useState(false);
   const [automation, setAutomation] = useState<OfficeAutomationSettings>(DEFAULT_AUTOMATION_SETTINGS);
+  const [blockedTermsText, setBlockedTermsText] = useState("");
   const [automationLoaded, setAutomationLoaded] = useState(false);
   const [automationSaving, setAutomationSaving] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -355,6 +358,7 @@ export function SettingsPage() {
       .then((data) => {
         if (!controller.signal.aborted) {
           setAutomation(data);
+          setBlockedTermsText(asIdText(data.blockedTerms ?? []));
           setAutomationLoaded(true);
         }
       })
@@ -368,9 +372,14 @@ export function SettingsPage() {
     if (automationSaving) return;
     setAutomationSaving(true);
     try {
-      const saved = await adminApi.updateAutomation(automation);
+      const payload: OfficeAutomationSettings = {
+        ...automation,
+        blockedTerms: parseIds(blockedTermsText),
+      };
+      const saved = await adminApi.updateAutomation(payload);
       setAutomation(saved);
-      setToast({ id: Date.now(), tone: "success", message: "办公自动化日程已保存并即时生效。" });
+      setBlockedTermsText(asIdText(saved.blockedTerms ?? []));
+      setToast({ id: Date.now(), tone: "success", message: "办公自动化与禁播规则已保存并即时生效。" });
     } catch (reason) {
       const message = reason instanceof Error ? reason.message : "保存办公自动化设置失败";
       setToast({ id: Date.now(), tone: "error", message });
@@ -1336,7 +1345,7 @@ export function SettingsPage() {
                 <label htmlFor="auto-pause-time">自动暂停时间</label>
                 <p>例如 19:00。</p>
               </div>
-              <div className="inline-action">
+              <div>
                 <input
                   id="auto-pause-time"
                   type="time"
@@ -1346,6 +1355,55 @@ export function SettingsPage() {
                     autoPauseTime: event.target.value,
                   }))}
                 />
+              </div>
+            </div>
+            <div className="settings-row">
+              <div>
+                <span>下班推送「今日点歌总结」</span>
+                <p>每天到点后，自动向今日活跃的飞书/企业微信群发送热门单曲与麦霸榜复盘卡片。</p>
+              </div>
+              <label className="switch-control">
+                <input
+                  type="checkbox"
+                  checked={automation.dailySummaryEnabled}
+                  onChange={(event) => setAutomation((current) => ({
+                    ...current,
+                    dailySummaryEnabled: event.target.checked,
+                  }))}
+                />
+                <span aria-hidden="true" />
+                {automation.dailySummaryEnabled ? "已开启" : "关闭"}
+              </label>
+            </div>
+            <div className="settings-row">
+              <div>
+                <label htmlFor="automation-blocked-terms">公放禁播黑名单</label>
+                <p>每行或逗号分隔一条规则（支持歌名关键词、歌手名或 Spotify URI），命中后聊天群、网页及自动续播均会拦截。</p>
+              </div>
+              <div>
+                <textarea
+                  id="automation-blocked-terms"
+                  rows={4}
+                  placeholder={"例如：\n学猫叫\nspotify:track:xxxx"}
+                  value={blockedTermsText}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setBlockedTermsText(value);
+                    setAutomation((current) => ({
+                      ...current,
+                      blockedTerms: parseIds(value),
+                    }));
+                  }}
+                />
+              </div>
+            </div>
+            <div className="settings-row">
+              <div>
+                <span>应用自动化与黑名单</span>
+                <p>保存后立即生效，无需重启服务。</p>
+              </div>
+              <div className="inline-action">
+                <span />
                 <button
                   type="button"
                   className="primary-action"

@@ -105,6 +105,13 @@ export const jukeboxApi = {
     });
   },
 
+  seek(positionMs: number) {
+    return request<void>("/api/player/seek", {
+      method: "PUT",
+      body: JSON.stringify({ positionMs: Math.max(0, Math.round(positionMs)) }),
+    });
+  },
+
   selectDevice(deviceId: string, play: boolean) {
     return request<void>("/api/player/device", {
       method: "PUT",

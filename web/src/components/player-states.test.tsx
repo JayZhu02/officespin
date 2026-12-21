@@ -556,4 +556,42 @@ describe("device picker", () => {
     expect(screen.getByText("积压 12")).toBeInTheDocument();
     expect(screen.getByText("丢弃 2")).toBeInTheDocument();
   });
+
+  it("supports seeking via progress bar and clicking synced lyric lines", async () => {
+    const onSeek = vi.fn();
+    const onLoadLyrics = vi.fn().mockResolvedValue({
+      found: true,
+      synced: true,
+      lines: [
+        { timeMs: 12_000, text: "故事的小黄花" },
+        { timeMs: 28_500, text: "从出生那年就飘着" },
+      ],
+      plainLyrics: null,
+      source: "lrclib",
+    });
+
+    render(
+      <NowPlaying
+        authorized
+        loading={false}
+        playback={playback}
+        deviceIssue={null}
+        busyAction={null}
+        controlsDisabled={false}
+        onAction={vi.fn()}
+        onVolume={vi.fn()}
+        onSeek={onSeek}
+        onLoadLyrics={onLoadLyrics}
+      />,
+    );
+
+    const slider = screen.getByLabelText("调整播放进度");
+    fireEvent.change(slider, { target: { value: "90000" } });
+    expect(onSeek).toHaveBeenLastCalledWith(90_000);
+
+    fireEvent.click(screen.getByRole("button", { name: "歌词" }));
+    const lyricBtn = await screen.findByRole("button", { name: "从出生那年就飘着" });
+    fireEvent.click(lyricBtn);
+    expect(onSeek).toHaveBeenLastCalledWith(28_500);
+  });
 });

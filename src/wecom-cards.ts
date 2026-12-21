@@ -17,13 +17,15 @@ export type WeComOutboundReply =
 
 export type WeComCardAction =
   | { action: "select_track"; sessionId: string; index: number }
+  | { action: "page_search"; sessionId: string; page: number }
   | { action: "cancel_search"; sessionId: string }
   | { action: "show_queue" }
   | { action: "show_current" }
   | { action: "show_leaderboard" }
   | { action: "random_pick" }
   | { action: "queue_mood"; mood: string }
-  | { action: "skip_track" };
+  | { action: "skip_track" }
+  | { action: "confirm_skip" };
 
 const ALLOWED_MOODS = new Set(["轻音乐", "午休歌单", "提神歌单", "华语经典"]);
 
@@ -37,6 +39,16 @@ export function parseWeComCardActionKey(rawKey: string | undefined): WeComCardAc
     const index = Number(parts[2]);
     if (sessionId && Number.isInteger(index) && index >= 1 && index <= 10) {
       return { action: "select_track", sessionId, index };
+    }
+    return null;
+  }
+
+  if (key.startsWith("page:")) {
+    const parts = key.split(":");
+    const sessionId = parts[1]?.trim() ?? "";
+    const page = Number(parts[2]);
+    if (sessionId && Number.isInteger(page) && page >= 0 && page <= 1) {
+      return { action: "page_search", sessionId, page };
     }
     return null;
   }
@@ -57,6 +69,7 @@ export function parseWeComCardActionKey(rawKey: string | undefined): WeComCardAc
     case "show_leaderboard":
     case "random_pick":
     case "skip_track":
+    case "confirm_skip":
       return { action: key };
     default:
       return null;
@@ -67,34 +80,73 @@ export function buildWeComSearchCard(
   reply: Extract<JukeboxReply, { kind: "search_results" }>,
   taskId = makeTaskId("search"),
 ): TemplateCard {
-  const visible = reply.tracks.slice(0, 5);
+  const pageSize = 5;
+  const total = reply.tracks.length;
+  const maxPage = Math.max(0, Math.ceil(total / pageSize) - 1);
+  const page = Math.min(Math.max(0, reply.page ?? 0), maxPage);
+  const startIndex = page * pageSize;
+  const visible = reply.tracks.slice(startIndex, startIndex + pageSize);
+  const desc = total > pageSize
+    ? `第 ${startIndex + 1}-${startIndex + visible.length} / 共 ${total} 条 · 点击立即加入队列`
+    : "点击下方按钮立即加入播放队列（也可直接回复序号）";
+
+  const footerButton = total > pageSize
+    ? {
+        text: page === 0
+          ? `换一批（6-${Math.min(10, total)}）`
+          : "上一批（1-5）",
+        style: 3,
+        key: `page:${reply.sessionId}:${page === 0 ? 1 : 0}`,
+      }
+    : {
+        text: "取消",
+        style: 3,
+        key: `cancel:${reply.sessionId}`,
+      };
+
   return {
     card_type: "button_interaction",
     task_id: taskId,
     source: { desc: "办公唱机 · OfficeSpin" },
     main_title: {
       title: truncate(`🔎 搜索结果：${reply.query}`, 32),
-      desc: "点击下方按钮立即加入播放队列（也可直接回复序号）",
+      desc,
     },
-    horizontal_content_list: visible.map((track, idx) => {
+    horizontal_content_list: visible.map((track, offset) => {
+      const displayIndex = startIndex + offset + 1;
       const artists = formatChineseArtistsList(track.artists);
       const source = track.catalog_source ? ` · ${providerLabel(track.catalog_source.provider)}` : "";
       return {
-        keyname: `${idx + 1}. ${truncate(track.name, 14)}`,
+        keyname: `${displayIndex}. ${truncate(track.name, 14)}`,
         value: truncate(`${artists} · ${formatDuration(track.duration_ms)}${source}`, 28),
       };
     }),
     button_list: [
-      ...visible.map((_, idx) => ({
-        text: `选第 ${idx + 1} 首`,
-        style: idx === 0 ? 1 : 2,
-        key: `select:${reply.sessionId}:${idx + 1}`,
-      })),
-      {
-        text: "取消",
-        style: 3,
-        key: `cancel:${reply.sessionId}`,
-      },
+      ...visible.map((_, offset) => {
+        const displayIndex = startIndex + offset + 1;
+        return {
+          text: `选第 ${displayIndex} 首`,
+          style: offset === 0 ? 1 : 2,
+          key: `select:${reply.sessionId}:${displayIndex}`,
+        };
+      }),
+      footerButton,
+    ],
+  };
+}
+
+export function buildWeComSkipConfirmCard(taskId = makeTaskId("skip")): TemplateCard {
+  return {
+    card_type: "button_interaction",
+    task_id: taskId,
+    source: { desc: "办公唱机 · OfficeSpin" },
+    main_title: {
+      title: "⏭️ 确认切到下一首？",
+      desc: "将立即切歌，办公室公放设备会同步切换。",
+    },
+    button_list: [
+      { text: "确认切歌", style: 1, key: "confirm_skip" },
+      { text: "先不切了", style: 3, key: "show_queue" },
     ],
   };
 }

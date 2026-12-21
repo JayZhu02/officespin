@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+import { matchBlockedTerm } from "../src/jukebox-service.js";
 import { LyricsService, parseLrcLyrics } from "../src/lyrics-service.js";
 import {
   OfficeAutomationRunner,
@@ -57,9 +58,14 @@ test("OfficeAutomationStore persists validated settings and rejects invalid HH:M
       quietVolume: 18,
       autoPauseEnabled: true,
       autoPauseTime: "19:00",
+      dailySummaryEnabled: true,
+      blockedTerms: ["学猫叫", "学猫叫", "spotify:track:blocked123"],
     });
     assert.equal(updated.autoDjEnabled, true);
     assert.equal(updated.quietVolume, 18);
+    assert.equal(updated.dailySummaryEnabled, true);
+    assert.deepEqual(updated.blockedTerms, ["学猫叫", "spotify:track:blocked123"]);
+    assert.deepEqual(store.getCurrentSettings(), updated);
 
     const reloaded = new OfficeAutomationStore(dir);
     const loaded = await reloaded.initialize();
@@ -95,10 +101,17 @@ test("OfficeAutomationRunner executes quiet-hours volume duck/restore, off-work 
     quietVolume: 20,
     autoPauseEnabled: true,
     autoPauseTime: "19:00",
+    dailySummaryEnabled: true,
+    blockedTerms: [],
   };
+
+  let dailySummaryCalls = 0;
 
   const runner = new OfficeAutomationRunner({
     store: { getSettings: async () => settings },
+    onDailySummary: async () => {
+      dailySummaryCalls += 1;
+    },
     spotify: {
       isAuthorized: () => true,
       getPlaybackState: async () => ({
@@ -153,9 +166,26 @@ test("OfficeAutomationRunner executes quiet-hours volume duck/restore, off-work 
   assert.deepEqual(autoDjCalls, ["random"]);
   assert.equal(resumedCalls, 1);
 
-  // 19:01 -> off-work auto-pause triggers once
+  // 19:01 -> off-work auto-pause + daily summary trigger once
   isPlaying = true;
   await runner.tick(new Date(2026, 11, 21, 19, 1, 0));
   await runner.tick(new Date(2026, 11, 21, 19, 1, 30));
   assert.equal(pausedCalls, 1);
+  assert.equal(dailySummaryCalls, 1);
+});
+
+test("matchBlockedTerm blocks by Simplified/Traditional title, artist alias, and Spotify URI", () => {
+  const track = {
+    id: "abc1234567890123456789",
+    uri: "spotify:track:abc1234567890123456789",
+    name: "學貓叫 (Remix)",
+    duration_ms: 200_000,
+    explicit: false,
+    artists: [{ id: "a1", name: "Jay Chou" }],
+  };
+
+  assert.equal(matchBlockedTerm(track, ["学猫叫"]), "学猫叫");
+  assert.equal(matchBlockedTerm(track, ["周杰伦"]), "周杰伦");
+  assert.equal(matchBlockedTerm(track, ["spotify:track:abc1234567890123456789"]), "spotify:track:abc1234567890123456789");
+  assert.equal(matchBlockedTerm(track, ["晴天", "林俊杰"]), null);
 });

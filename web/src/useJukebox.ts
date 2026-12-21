@@ -515,6 +515,23 @@ export function useJukebox() {
     }, VOLUME_DEBOUNCE_MS);
   }, [commitPlayback, playbackControlsDisabled, notify]);
 
+  const seek = useCallback(async (positionMs: number) => {
+    const current = playbackRef.current;
+    if (playbackControlsDisabled || !current?.item || current.item.durationMs <= 0) return;
+
+    const safePosition = Math.min(current.item.durationMs, Math.max(0, Math.round(positionMs)));
+    const previousPlayback = current;
+    commitPlayback({ ...current, progressMs: safePosition });
+
+    try {
+      await jukeboxApi.seek(safePosition);
+      scheduleRefresh(() => void pollCycleRef.current(), 400);
+    } catch (error) {
+      commitPlayback(previousPlayback);
+      notify("error", `调整进度失败：${errorMessage(error)}`);
+    }
+  }, [commitPlayback, notify, playbackControlsDisabled, scheduleRefresh]);
+
   const selectDevice = useCallback(async (deviceId: string) => {
     if (deviceControlsDisabled || !deviceId || busyDeviceRef.current) return;
     const target = devicesRef.current.find((device) => device.id === deviceId);
@@ -582,6 +599,7 @@ export function useJukebox() {
     refreshQueue,
     runAction,
     updateVolume,
+    seek,
     selectDevice,
   };
 }

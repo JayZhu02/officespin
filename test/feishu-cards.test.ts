@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   buildCancelledCard,
   buildCurrentCard,
+  buildDailySummaryCard,
   buildHelpCard,
   buildLeaderboardCard,
   buildMineCard,
@@ -101,8 +102,8 @@ test("builds valid Card JSON 2.0 search cards with unique element_ids and string
   assert.ok(serialized.includes("晴天 (Live)"), "parentheses should not be backslash-escaped");
 
   const buttons = collectButtons(card);
-  // 2 select buttons + 2 source-switch buttons (NetEase/QQ) + 1 cancel button
-  assert.equal(buttons.length, 5);
+  // 2 select buttons + 5 source-switch buttons (NetEase/QQ/Apple/KuGou/KuWo) + 1 cancel button
+  assert.equal(buttons.length, 8);
   const firstAction = parseFeishuCardAction(
     ((buttons[0]!.behaviors as Array<Record<string, unknown>>)[0]!).value,
   );
@@ -240,8 +241,8 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   });
   assertValidCardButtons(pageZero);
   const pageZeroButtons = collectButtons(pageZero);
-  // 5 select buttons + 1 page button + 2 source-switch buttons + 1 cancel button
-  assert.equal(pageZeroButtons.length, 9);
+  // 5 select buttons + 1 page button + 5 source-switch buttons + 1 cancel button
+  assert.equal(pageZeroButtons.length, 12);
   const nextPageBtn = pageZeroButtons.find((btn) => btn.element_id === "btn_page_search");
   assert.ok(nextPageBtn);
   assert.deepEqual(
@@ -261,8 +262,8 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   });
   assertValidCardButtons(pageOne);
   const pageOneButtons = collectButtons(pageOne);
-  // 3 select buttons (6, 7, 8) + 1 prev-page button + 2 source-switch buttons + 1 cancel button
-  assert.equal(pageOneButtons.length, 7);
+  // 3 select buttons (6, 7, 8) + 1 prev-page button + 5 source-switch buttons + 1 cancel button
+  assert.equal(pageOneButtons.length, 10);
   assert.equal(pageOneButtons[0]!.element_id, "btn_select_6");
   const prevPageBtn = pageOneButtons.find((btn) => btn.element_id === "btn_page_search");
   assert.ok(prevPageBtn);
@@ -414,4 +415,35 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   assert.ok(helpMoodBtn, "help card should expose one-click mood preset buttons");
   const emptyQueueMoodBtn = collectButtons(queueCard).find((btn) => btn.element_id === "btn_mood_1");
   assert.ok(emptyQueueMoodBtn, "empty queue card should expose one-click mood preset buttons");
+
+  // Extended multi-platform source switching (Apple Music / KuGou / KuWo) and daily summary card.
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "switch_source", provider: "apple", query: "晴天" }),
+    { action: "switch_source", provider: "apple", query: "晴天" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "switch_source", provider: "kugou", query: "晴天" }),
+    { action: "switch_source", provider: "kugou", query: "晴天" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "switch_source", provider: "kuwo", query: "晴天" }),
+    { action: "switch_source", provider: "kuwo", query: "晴天" },
+  );
+  const cpopButtons = collectButtons(cpopSearch).map((btn) => btn.element_id);
+  assert.ok(cpopButtons.includes("btn_src_apple"));
+  assert.ok(cpopButtons.includes("btn_src_kugou"));
+  assert.ok(cpopButtons.includes("btn_src_kuwo"));
+
+  const summaryCard = buildDailySummaryCard(
+    {
+      totalRequests: 12,
+      topTracks: [{ trackName: "晴天", artists: "Jay Chou", count: 3 }],
+      topRequesters: [{ requestedByName: "小王", count: 5 }],
+    },
+    "2026-12-22",
+  );
+  const summaryJson = JSON.stringify(summaryCard);
+  assert.ok(summaryJson.includes("今日办公室点歌总结"));
+  assert.ok(summaryJson.includes("周杰伦"));
+  assert.ok(summaryJson.includes("小王"));
 });
