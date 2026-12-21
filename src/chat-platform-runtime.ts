@@ -117,6 +117,12 @@ export class ChatPlatformRuntime {
     return this.activeBot?.platform ?? null;
   }
 
+  canUploadFeishuCoverImages(): boolean {
+    return this.activeBot instanceof FeishuBot
+      ? this.activeBot.canUploadCoverImage()
+      : false;
+  }
+
   async uploadFeishuCoverImage(imageUrl: string): Promise<string | undefined> {
     if (this.activeBot instanceof FeishuBot) {
       return this.activeBot.uploadCoverImage(imageUrl);

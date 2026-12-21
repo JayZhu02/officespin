@@ -23,6 +23,8 @@ test("parses Chinese song requests and playback commands", () => {
   assert.deepEqual(parseCommand("点歌榜"), { kind: "leaderboard" });
   assert.deepEqual(parseCommand("热歌"), { kind: "leaderboard" });
   assert.deepEqual(parseCommand("top"), { kind: "leaderboard" });
+  assert.deepEqual(parseCommand("随便放"), { kind: "random" });
+  assert.deepEqual(parseCommand("来首随机"), { kind: "random" });
   assert.deepEqual(parseCommand("我的ID"), { kind: "identity" });
   assert.deepEqual(parseCommand("用户 id"), { kind: "identity" });
 });

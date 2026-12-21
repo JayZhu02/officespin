@@ -53,6 +53,7 @@ export type FeishuCardAction =
   | { action: "show_current" }
   | { action: "refresh_current" }
   | { action: "show_leaderboard" }
+  | { action: "random_pick" }
   | { action: "skip_track" };
 
 export type CoverImageKeyMap = ReadonlyMap<string, string>;
@@ -183,6 +184,7 @@ export function parseFeishuCardAction(
     case "show_current":
     case "refresh_current":
     case "show_leaderboard":
+    case "random_pick":
     case "skip_track":
       return { action };
     default:
@@ -571,6 +573,12 @@ export function buildQueueCard(
             type: "default",
             value: { action: "show_current" },
           }),
+          callbackButton({
+            elementId: "btn_random_pick",
+            label: "随机一首",
+            type: "default",
+            value: { action: "random_pick" },
+          }),
         ]),
         { tag: "hr" },
         inlineSearchForm(),
@@ -774,6 +782,12 @@ export function buildHelpCard(
             label: "点歌榜",
             type: "default",
             value: { action: "show_leaderboard" },
+          }),
+          callbackButton({
+            elementId: "btn_random_pick",
+            label: "随机一首",
+            type: "default",
+            value: { action: "random_pick" },
           }),
           callbackButton({
             elementId: "btn_skip_track",

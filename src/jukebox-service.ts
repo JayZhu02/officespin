@@ -71,7 +71,7 @@ export type RequestHistoryPort = Pick<
   | "getUserSummary"
   | "findUserQueueRequests"
   | "matchQueueRequests"
-> & Partial<Pick<RequestLedger, "matchTrackRequest" | "getLeaderboard">>;
+> & Partial<Pick<RequestLedger, "matchTrackRequest" | "getLeaderboard" | "getRecentHistory">>;
 export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
   dingtalk: Pick<AppConfig["dingtalk"], "adminUserIds">;
   feishu?: {
@@ -138,6 +138,8 @@ export class JukeboxService {
         return this.mineRich(context);
       case "leaderboard":
         return this.leaderboardRich();
+      case "random":
+        return this.serializeRequest(() => this.randomPickRich(context));
       case "identity":
         return {
           kind: "text",
@@ -203,9 +205,20 @@ export class JukeboxService {
     context: CommandContext,
   ): Promise<JukeboxReply> {
     return this.serializeRequest(async () => {
+      const consumed = this.searches.getConsumedInfo(sessionId);
+      if (consumed) {
+        const who = consumed.pickedByName ? `由 ${consumed.pickedByName} ` : "";
+        throw new UserVisibleError(
+          `该选歌卡已${who}选定《${consumed.trackName}》。`,
+          "SEARCH_SESSION_ALREADY_PICKED",
+        );
+      }
       const { track } = this.searches.getBySessionId(sessionId, index);
       const reply = await this.queueTrackRich(track, context);
-      this.searches.consumeBySessionId(sessionId);
+      this.searches.consumeBySessionId(sessionId, {
+        trackName: reply.track.name,
+        pickedByName: context.userName,
+      });
       return reply;
     });
   }
@@ -724,6 +737,67 @@ export class JukeboxService {
       })),
       topRequesters: board.topRequesters,
     };
+  }
+
+  private async randomPickRich(
+    context: CommandContext,
+  ): Promise<Extract<JukeboxReply, { kind: "queued" }>> {
+    const now = this.now();
+    const history = this.ledger.getRecentHistory?.(50, now) ?? [];
+    const uniqueUris: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of history) {
+      if (!entry.trackUri || seen.has(entry.trackUri)) continue;
+      seen.add(entry.trackUri);
+      uniqueUris.push(entry.trackUri);
+    }
+    if (uniqueUris.length === 0) {
+      throw new UserVisibleError(
+        "最近 24 小时还没有历史点歌记录，先发一首歌名点播吧！",
+        "RANDOM_POOL_EMPTY",
+      );
+    }
+
+    const activeUris = new Set<string>();
+    try {
+      const queue = await this.spotify.getQueue();
+      if (queue.currently_playing?.uri) activeUris.add(queue.currently_playing.uri);
+      for (const item of queue.queue) {
+        if (item.uri) activeUris.add(item.uri);
+      }
+    } catch {
+      // Queue lookup is best-effort for avoiding immediate repeats.
+    }
+
+    const preferred = uniqueUris.filter((uri) => !activeUris.has(uri));
+    const pool = preferred.length > 0 ? preferred : uniqueUris;
+    // Fisher-Yates shuffle on a small copy so we can skip tracks in duplicate cooldown.
+    const candidates = [...pool];
+    for (let i = candidates.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      const tmp = candidates[i]!;
+      candidates[i] = candidates[j]!;
+      candidates[j] = tmp;
+    }
+
+    let lastDuplicateError: UserVisibleError | undefined;
+    for (const uri of candidates) {
+      try {
+        const track = await this.catalog.resolveTrack(uri, this.config.policy.allowExplicit);
+        return await this.queueTrackRich(track, context);
+      } catch (error) {
+        if (error instanceof UserVisibleError && error.code === "DUPLICATE_TRACK") {
+          lastDuplicateError = error;
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    throw lastDuplicateError ?? new UserVisibleError(
+      "历史歌单里的歌最近刚播过，直接发歌名点一首新歌吧！",
+      "RANDOM_POOL_EXHAUSTED",
+    );
   }
 
   private async devices(): Promise<string> {

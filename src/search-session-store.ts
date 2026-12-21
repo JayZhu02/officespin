@@ -36,6 +36,15 @@ interface SessionByIdEntry {
   session: SearchSession;
 }
 
+export interface ConsumedSessionInfo {
+  trackName: string;
+  pickedByName?: string;
+  consumedAt: number;
+}
+
+const CONSUMED_INFO_TTL_MS = 5 * 60_000;
+const CONSUMED_INFO_MAX_ENTRIES = 200;
+
 /**
  * Keeps short-lived search results isolated by conversation and requesting user,
  * while also indexing each rendered search card by `sessionId`.
@@ -47,6 +56,7 @@ export class SearchSessionStore {
   private readonly createSessionId: () => string;
   private readonly sessions = new Map<string, SearchSession>();
   private readonly sessionsById = new Map<string, SessionByIdEntry>();
+  private readonly consumedById = new Map<string, ConsumedSessionInfo>();
 
   constructor(ttlMinutes: number, options: SearchSessionStoreOptions = {}) {
     assertTtlMinutes(ttlMinutes);
@@ -162,8 +172,37 @@ export class SearchSessionStore {
     this.clear(context);
   }
 
-  consumeBySessionId(sessionId: string): boolean {
-    return this.clearBySessionId(sessionId);
+  consumeBySessionId(
+    sessionId: string,
+    picked?: { trackName: string; pickedByName?: string },
+  ): boolean {
+    const cleared = this.clearBySessionId(sessionId);
+    if (cleared && picked?.trackName) {
+      const now = this.readNow();
+      this.consumedById.delete(sessionId);
+      this.consumedById.set(sessionId, {
+        trackName: picked.trackName,
+        pickedByName: picked.pickedByName?.trim() || undefined,
+        consumedAt: now,
+      });
+      while (this.consumedById.size > CONSUMED_INFO_MAX_ENTRIES) {
+        const oldest = this.consumedById.keys().next().value;
+        if (oldest === undefined) break;
+        this.consumedById.delete(oldest);
+      }
+    }
+    return cleared;
+  }
+
+  getConsumedInfo(sessionId: string): ConsumedSessionInfo | undefined {
+    const entry = this.consumedById.get(sessionId);
+    if (!entry) return undefined;
+    const now = this.readNow();
+    if (now - entry.consumedAt > CONSUMED_INFO_TTL_MS) {
+      this.consumedById.delete(sessionId);
+      return undefined;
+    }
+    return { ...entry };
   }
 
   clear(context: SearchSessionContext): boolean {

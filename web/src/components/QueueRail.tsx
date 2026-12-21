@@ -1,5 +1,5 @@
 import { Check, Clock, ListMusic, LoaderCircle, Plus, RefreshCw, Search } from "lucide-react";
-import { type FormEvent, useCallback, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { formatDuration, itemAlbum, itemArtist } from "../format";
 import { remainingEstimateMs } from "../sync-presentation";
 import type {
@@ -102,6 +102,29 @@ export function QueueRail({
   const [historyItems, setHistoryItems] = useState<RequestHistoryItemView[] | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!onSearchTracks || !authorized) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        event.key === "/"
+        && (!target
+          || (target.tagName !== "INPUT"
+            && target.tagName !== "TEXTAREA"
+            && target.tagName !== "SELECT"
+            && !target.isContentEditable))
+      ) {
+        event.preventDefault();
+        setActiveTab("search");
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [authorized, onSearchTracks]);
 
   const displayedTotalItems = Math.max(items.length, totalItems ?? items.length);
   const remainingTotalMs = remainingEstimateMs(
@@ -363,12 +386,20 @@ export function QueueRail({
             <>
               <form className="queue-search-form" onSubmit={(event) => void handleSearchSubmit(event)}>
                 <input
+                  ref={searchInputRef}
                   type="search"
                   className="queue-search-input"
                   aria-label="搜索歌曲"
-                  placeholder="搜歌名/歌手，支持「网易云 歌名」或链接"
+                  placeholder="搜歌名/歌手，支持「网易云 歌名」或链接（按 / 快捷聚焦）"
                   value={searchQuery}
                   onChange={(event) => setSearchQuery(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape" && searchQuery) {
+                      event.preventDefault();
+                      setSearchQuery("");
+                      setSearchError(null);
+                    }
+                  }}
                   disabled={searching}
                 />
                 <button

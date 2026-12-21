@@ -841,11 +841,14 @@ test("executeRich with preferSearchCard always returns search_results for keywor
   assert.equal(queuedReply.position, 1);
   assert.deepEqual(queued.map((item) => item.id), ["exact-1"]);
 
-  // Consumed session cannot be clicked a second time.
+  // Consumed session reports who picked what instead of an expired-card error.
   await assert.rejects(
     service.selectSearchCandidateBySession(searchReply.sessionId, 1, context),
     (error: unknown) =>
-      error instanceof UserVisibleError && error.code === "SEARCH_SESSION_NOT_FOUND",
+      error instanceof UserVisibleError
+      && error.code === "SEARCH_SESSION_ALREADY_PICKED"
+      && /Alice/.test(error.message)
+      && /稻香/.test(error.message),
   );
 });
 
@@ -1128,4 +1131,46 @@ test("protects search card cancellation by initiator/admin, queues track URIs, a
   const adjusted = await service.adjustVolume(10, admin);
   assert.equal(adjusted.volumePercent, 55);
   assert.deepEqual(volumes, [55]);
+});
+
+test("random command picks an unqueued song from recent history", async () => {
+  const active = searchTrack("cur", "当前歌", "歌手A", "专辑A");
+  const picked = searchTrack("hist", "历史好歌", "歌手B", "专辑B");
+  const queued: SpotifyTrack[] = [];
+  const spotify = {
+    async resolveTrack(uri: string) {
+      return uri === picked.uri ? picked : active;
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 10_000, item: active, device };
+    },
+    async getQueue() {
+      return { currently_playing: active, queue: [] };
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    assertTrackNotDuplicate() {},
+    async record() {
+      return { persisted: true };
+    },
+    getRecentHistory() {
+      return [
+        { trackUri: active.uri, trackName: active.name, artists: "歌手A", requestedByName: "小林", requestedAt: 1_000 },
+        { trackUri: picked.uri, trackName: picked.name, artists: "歌手B", requestedByName: "阿哲", requestedAt: 2_000 },
+      ];
+    },
+  } as unknown as RequestLedger;
+  const service = new JukeboxService(spotify, ledger, config);
+
+  const reply = await service.executeRich(
+    { kind: "random" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林" },
+  );
+  assert.equal(reply.kind, "queued");
+  assert.equal(reply.track.id, "hist");
+  assert.deepEqual(queued.map((t) => t.id), ["hist"]);
 });

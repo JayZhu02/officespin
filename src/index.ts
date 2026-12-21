@@ -138,6 +138,7 @@ async function main(): Promise<void> {
         });
         const coverKeys = await resolveCoverImageKeys(
           reply,
+          () => chatRuntime?.canUploadFeishuCoverImages() ?? false,
           (url) => chatRuntime?.uploadFeishuCoverImage(url) ?? Promise.resolve(undefined),
         );
         return toFeishuOutboundReply(reply, coverKeys);
@@ -162,6 +163,7 @@ async function main(): Promise<void> {
         jukebox,
         cardContext,
         feishuAdministration.adminUserIds,
+        () => chatRuntime?.canUploadFeishuCoverImages() ?? false,
         (url) => chatRuntime?.uploadFeishuCoverImage(url) ?? Promise.resolve(undefined),
       ),
   });
@@ -354,9 +356,11 @@ function safeErrorCode(error: unknown): string {
 
 async function resolveCoverImageKeys(
   reply: JukeboxReply,
+  canUpload: () => boolean,
   uploadCover: (imageUrl: string) => Promise<string | undefined>,
   budgetMs = 1_200,
 ): Promise<CoverImageKeyMap> {
+  if (!canUpload()) return new Map();
   const urls = collectReplyCoverImageUrls(reply);
   if (urls.length === 0) return new Map();
 
@@ -384,6 +388,7 @@ async function handleFeishuCardAction(
   jukebox: JukeboxService,
   cardContext: FeishuCardActionContext,
   adminUserIds: ReadonlySet<string>,
+  canUploadCover: () => boolean,
   uploadCover: (imageUrl: string) => Promise<string | undefined>,
 ): Promise<FeishuCardCallbackResponse> {
   const action = parseFeishuCardAction(cardContext.actionValue, {
@@ -416,7 +421,7 @@ async function handleFeishuCardAction(
             commandContext,
           );
           if (reply.kind === "queued") {
-            const coverKeys = await resolveCoverImageKeys(reply, uploadCover);
+            const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
             return {
               toast: {
                 type: reply.alreadyQueued ? "info" : "success",
@@ -434,6 +439,11 @@ async function handleFeishuCardAction(
             toast: { type: "info", content: reply.text },
           };
         } catch (error) {
+          if (error instanceof UserVisibleError && error.code === "SEARCH_SESSION_ALREADY_PICKED") {
+            return {
+              toast: { type: "info", content: error.message },
+            };
+          }
           if (
             error instanceof UserVisibleError
             && (error.code === "SEARCH_SESSION_NOT_FOUND" || error.code === "SEARCH_SESSION_EXPIRED")
@@ -454,7 +464,7 @@ async function handleFeishuCardAction(
       case "page_search": {
         try {
           const reply = jukebox.getSearchPageBySession(action.sessionId, action.page);
-          const coverKeys = await resolveCoverImageKeys(reply, uploadCover);
+          const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
           return {
             toast: {
               type: "info",
@@ -516,7 +526,7 @@ async function handleFeishuCardAction(
             preferSearchCard: true,
             treatUnknownAsSearch: true,
           });
-          const coverKeys = await resolveCoverImageKeys(reply, uploadCover);
+          const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
           const outbound = toFeishuOutboundReply(reply, coverKeys);
           if (outbound.kind === "card") {
             return {
@@ -556,7 +566,7 @@ async function handleFeishuCardAction(
             commandContext,
           );
           if (reply.kind === "search_results") {
-            const coverKeys = await resolveCoverImageKeys(reply, uploadCover);
+            const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
             return {
               toast: {
                 type: "info",
@@ -584,7 +594,7 @@ async function handleFeishuCardAction(
       }
       case "queue_uri": {
         const reply = await jukebox.queueTrackUri(action.uri, commandContext);
-        const coverKeys = await resolveCoverImageKeys(reply, uploadCover);
+        const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
         return {
           toast: {
             type: reply.alreadyQueued ? "info" : "success",
@@ -598,6 +608,20 @@ async function handleFeishuCardAction(
           },
         };
       }
+      case "random_pick": {
+        const reply = await jukebox.executeRich({ kind: "random" }, commandContext);
+        if (reply.kind === "queued") {
+          const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
+          return {
+            toast: { type: "success", content: `🎲 随机点播：${reply.track.name}` },
+            card: {
+              type: "raw",
+              data: buildQueuedCard(reply, cardContext.userName, coverKeys),
+            },
+          };
+        }
+        return { toast: { type: "info", content: reply.text } };
+      }
       case "toggle_playback": {
         const toggleReply = await jukebox.executeRich(
           { kind: action.target === "pause" ? "pause" : "resume" },
@@ -606,7 +630,7 @@ async function handleFeishuCardAction(
         try {
           const currentReply = await jukebox.executeRich({ kind: "current" }, commandContext);
           if (currentReply.kind === "current") {
-            const coverKeys = await resolveCoverImageKeys(currentReply, uploadCover);
+            const coverKeys = await resolveCoverImageKeys(currentReply, canUploadCover, uploadCover);
             return {
               toast: { type: "success", content: toggleReply.text },
               card: { type: "raw", data: buildCurrentCard(currentReply, coverKeys, toggleReply.text) },
@@ -624,7 +648,7 @@ async function handleFeishuCardAction(
         try {
           const currentReply = await jukebox.executeRich({ kind: "current" }, commandContext);
           if (currentReply.kind === "current") {
-            const coverKeys = await resolveCoverImageKeys(currentReply, uploadCover);
+            const coverKeys = await resolveCoverImageKeys(currentReply, canUploadCover, uploadCover);
             return {
               toast: { type: "success", content: volResult.text },
               card: { type: "raw", data: buildCurrentCard(currentReply, coverKeys, volResult.text) },
@@ -652,7 +676,7 @@ async function handleFeishuCardAction(
       case "refresh_current": {
         const reply = await jukebox.executeRich({ kind: "current" }, commandContext);
         if (reply.kind === "current") {
-          const coverKeys = await resolveCoverImageKeys(reply, uploadCover);
+          const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
           return {
             toast: { type: "info", content: "已刷新当前播放" },
             card: { type: "raw", data: buildCurrentCard(reply, coverKeys) },

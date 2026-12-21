@@ -138,6 +138,7 @@ export interface FeishuChannel {
   patchCard?(messageId: string, card: FeishuCard2): Promise<void>;
   resolveUserName?(openId: string, chatId?: string): Promise<string | undefined>;
   uploadImageFromUrl?(imageUrl: string): Promise<string | undefined>;
+  canUploadImages?(): boolean;
 }
 
 export interface FeishuChannelFactoryOptions {
@@ -244,7 +245,8 @@ const defaultLogger: FeishuBotLogger = {
  */
 class SdkFeishuChannel implements FeishuChannel {
   private readonly rawClient: Client;
-  private readonly sdkLogger: LarkSdkLogger;
+  private readonly wsLogger: LarkSdkLogger;
+  private readonly restLogger: LarkSdkLogger;
   private rawWsClient: WSClient | undefined;
   private botIdentity: BotIdentity | undefined;
   private readonly userNameCache = new Map<
@@ -256,6 +258,8 @@ class SdkFeishuChannel implements FeishuChannel {
     { imageKey: string; expiresAt: number }
   >();
   private imageUploadDeniedUntil = 0;
+  private imageUploadVerified = false;
+  private imageUploadProbe: Promise<void> | undefined;
   private readonly messageHandlers = new Set<(message: NormalizedMessage) => void | Promise<void>>();
   private readonly errorHandlers = new Set<(error: Error) => void>();
   private readonly reconnectingHandlers = new Set<() => void>();
@@ -267,19 +271,21 @@ class SdkFeishuChannel implements FeishuChannel {
     | undefined;
 
   constructor(private readonly options: FeishuChannelFactoryOptions) {
-    this.sdkLogger = {
+    this.wsLogger = {
       error: (...args: unknown[]) => {
-        const errorArg = args.find((arg): arg is Error => arg instanceof Error);
-        if (errorArg) {
-          this.emitError(errorArg);
-          return;
-        }
-        const summary = args
-          .map((arg) => (typeof arg === "string" ? arg : typeof arg))
-          .join(" ")
-          .trim();
-        if (summary) this.emitError(new Error(summary));
+        const extracted = extractSdkError(args);
+        if (extracted) this.emitError(extracted);
       },
+      warn: () => undefined,
+      info: () => undefined,
+      debug: () => undefined,
+      trace: () => undefined,
+    };
+    // REST callers handle and log their own errors; silencing Client's internal
+    // console/logger error dump avoids false FEISHU_CHANNEL_ERROR alerts on
+    // expected optional fallbacks (contact lookup, optional cover image upload).
+    this.restLogger = {
+      error: () => undefined,
       warn: () => undefined,
       info: () => undefined,
       debug: () => undefined,
@@ -289,7 +295,7 @@ class SdkFeishuChannel implements FeishuChannel {
       appId: options.appId,
       appSecret: options.appSecret,
       domain: Domain.Feishu,
-      logger: this.sdkLogger,
+      logger: this.restLogger,
       loggerLevel: LoggerLevel.error,
     });
   }
@@ -298,7 +304,7 @@ class SdkFeishuChannel implements FeishuChannel {
     const botIdentity = await this.fetchBotIdentity();
     this.botIdentity = botIdentity;
     const dispatcher = new EventDispatcher({
-      logger: this.sdkLogger,
+      logger: this.wsLogger,
       loggerLevel: LoggerLevel.error,
     }).register({
       "im.message.receive_v1": async (raw: unknown) => {
@@ -337,7 +343,7 @@ class SdkFeishuChannel implements FeishuChannel {
         appId: this.options.appId,
         appSecret: this.options.appSecret,
         domain: Domain.Feishu,
-        logger: this.sdkLogger,
+        logger: this.wsLogger,
         loggerLevel: LoggerLevel.error,
         autoReconnect: true,
         handshakeTimeoutMs: this.options.handshakeTimeoutMs,
@@ -487,6 +493,10 @@ class SdkFeishuChannel implements FeishuChannel {
     });
   }
 
+  canUploadImages(): boolean {
+    return Date.now() >= this.imageUploadDeniedUntil;
+  }
+
   async uploadImageFromUrl(imageUrl: string): Promise<string | undefined> {
     const safeUrl = parseAllowedCoverImageUrl(imageUrl);
     if (!safeUrl) return undefined;
@@ -504,45 +514,74 @@ class SdkFeishuChannel implements FeishuChannel {
       this.imageKeyCache.delete(safeUrl);
     }
 
-    try {
-      const response = await fetch(safeUrl, {
-        signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
-      });
-      if (!response.ok) return undefined;
-      const contentLength = Number(response.headers.get("content-length") ?? "0");
-      if (Number.isFinite(contentLength) && contentLength > IMAGE_MAX_BYTES) {
-        return undefined;
-      }
-      const arrayBuffer = await response.arrayBuffer();
-      if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > IMAGE_MAX_BYTES) {
-        return undefined;
-      }
-      const uploaded = await this.rawClient.im.v1.image.create({
-        data: {
-          image_type: "message",
-          image: Buffer.from(arrayBuffer),
-        },
-      });
-      const imageKey = nonEmptyString(uploaded?.image_key);
-      if (!imageKey) return undefined;
-
-      this.imageKeyCache.delete(safeUrl);
-      this.imageKeyCache.set(safeUrl, {
-        imageKey,
-        expiresAt: now + IMAGE_KEY_CACHE_TTL_MS,
-      });
-      while (this.imageKeyCache.size > IMAGE_KEY_MAX_ENTRIES) {
-        const oldest = this.imageKeyCache.keys().next().value;
-        if (oldest === undefined) break;
-        this.imageKeyCache.delete(oldest);
-      }
-      return imageKey;
-    } catch (error) {
-      if (isFeishuPermissionError(error)) {
-        this.imageUploadDeniedUntil = now + IMAGE_UPLOAD_DENIED_BACKOFF_MS;
-      }
-      return undefined;
+    // Before im:resource permission is verified, serialize the very first probe
+    // so a 5-track search card does not fire 5 failing uploads simultaneously.
+    if (!this.imageUploadVerified && this.imageUploadProbe) {
+      await this.imageUploadProbe;
+      if (this.imageUploadDeniedUntil > Date.now()) return undefined;
+      const afterProbe = this.imageKeyCache.get(safeUrl);
+      if (afterProbe && afterProbe.expiresAt > Date.now()) return afterProbe.imageKey;
     }
+
+    const runUpload = async (): Promise<string | undefined> => {
+      try {
+        const response = await fetch(safeUrl, {
+          signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+        });
+        if (!response.ok) return undefined;
+        const contentLength = Number(response.headers.get("content-length") ?? "0");
+        if (Number.isFinite(contentLength) && contentLength > IMAGE_MAX_BYTES) {
+          return undefined;
+        }
+        const arrayBuffer = await response.arrayBuffer();
+        if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > IMAGE_MAX_BYTES) {
+          return undefined;
+        }
+        const uploaded = await this.rawClient.im.v1.image.create({
+          data: {
+            image_type: "message",
+            image: Buffer.from(arrayBuffer),
+          },
+        });
+        const imageKey = nonEmptyString(uploaded?.image_key);
+        if (!imageKey) return undefined;
+
+        this.imageUploadVerified = true;
+        const storedAt = Date.now();
+        this.imageKeyCache.delete(safeUrl);
+        this.imageKeyCache.set(safeUrl, {
+          imageKey,
+          expiresAt: storedAt + IMAGE_KEY_CACHE_TTL_MS,
+        });
+        while (this.imageKeyCache.size > IMAGE_KEY_MAX_ENTRIES) {
+          const oldest = this.imageKeyCache.keys().next().value;
+          if (oldest === undefined) break;
+          this.imageKeyCache.delete(oldest);
+        }
+        return imageKey;
+      } catch (error) {
+        if (isFeishuPermissionError(error)) {
+          this.imageUploadDeniedUntil = Date.now() + IMAGE_UPLOAD_DENIED_BACKOFF_MS;
+        }
+        return undefined;
+      }
+    };
+
+    if (!this.imageUploadVerified && !this.imageUploadProbe) {
+      let result: string | undefined;
+      const probe = runUpload().then((key) => {
+        result = key;
+      });
+      this.imageUploadProbe = probe;
+      try {
+        await probe;
+      } finally {
+        if (this.imageUploadProbe === probe) this.imageUploadProbe = undefined;
+      }
+      return result;
+    }
+
+    return runUpload();
   }
 
   async resolveUserName(openId: string, chatId?: string): Promise<string | undefined> {
@@ -921,10 +960,15 @@ export class FeishuBot implements ChatPlatformBot {
     await this.stop();
   }
 
+  canUploadCoverImage(): boolean {
+    if (!this.channel.uploadImageFromUrl) return false;
+    return this.channel.canUploadImages ? this.channel.canUploadImages() : true;
+  }
+
   async uploadCoverImage(imageUrl: string): Promise<string | undefined> {
-    if (!this.channel.uploadImageFromUrl) return undefined;
+    if (!this.canUploadCoverImage()) return undefined;
     try {
-      return await this.channel.uploadImageFromUrl(imageUrl);
+      return await this.channel.uploadImageFromUrl!(imageUrl);
     } catch {
       return undefined;
     }
@@ -1867,17 +1911,55 @@ function parseAllowedCoverImageUrl(value: string): string | null {
   }
 }
 
+function extractSdkError(args: readonly unknown[]): Error | null {
+  for (const arg of args) {
+    if (arg instanceof Error) return arg;
+    if (Array.isArray(arg)) {
+      const nested = extractSdkError(arg);
+      if (nested) return nested;
+    }
+  }
+  const parts: string[] = [];
+  for (const arg of args) {
+    if (typeof arg === "string" && arg.trim()) {
+      parts.push(arg.trim());
+    } else if (arg && typeof arg === "object") {
+      const record = arg as Record<string, unknown>;
+      const code = record.code ?? (record.data as Record<string, unknown> | undefined)?.code;
+      const msg = record.msg ?? record.message ?? (record.data as Record<string, unknown> | undefined)?.msg;
+      if (typeof code === "number" || typeof code === "string") parts.push(`code=${String(code)}`);
+      if (typeof msg === "string" && msg.trim()) parts.push(msg.trim());
+    }
+  }
+  const summary = parts.join(" ").trim();
+  return summary ? new Error(summary) : null;
+}
+
 function isFeishuPermissionError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
+  if (!error) return false;
+  if (Array.isArray(error)) {
+    return error.some((item) => isFeishuPermissionError(item));
+  }
+  if (typeof error !== "object") return false;
   const raw = error as {
     status?: unknown;
     code?: unknown;
-    response?: { status?: unknown; data?: { code?: unknown } };
-    data?: { code?: unknown };
+    msg?: unknown;
+    message?: unknown;
+    response?: { status?: unknown; data?: { code?: unknown; msg?: unknown } };
+    data?: { code?: unknown; msg?: unknown };
   };
   const status = raw.response?.status ?? raw.status;
   const code = raw.response?.data?.code ?? raw.data?.code ?? raw.code;
-  return status === 403 || code === 99991672 || code === 99991671 || code === 99991668;
+  const message = String(raw.response?.data?.msg ?? raw.data?.msg ?? raw.msg ?? raw.message ?? "");
+  return (
+    status === 403
+    || code === 99991672
+    || code === 99991671
+    || code === 99991668
+    || code === 99991663
+    || /permission|scope|authority/i.test(message)
+  );
 }
 
 function messageSensitiveValues(message: Partial<NormalizedMessage>): string[] {
