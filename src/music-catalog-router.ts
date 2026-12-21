@@ -16,6 +16,13 @@ import {
   type ExternalCatalogTrack,
   type ExternalMusicCatalog,
 } from "./external-music-catalog.js";
+import {
+  extractEmbeddedMusicUrl,
+  extractShareTextFallbackQuery,
+  isAllowedMusicShortUrl,
+  resolveShortMusicUrl,
+  type ShortLinkHttpClient,
+} from "./music-share-resolver.js";
 import { parseMusicTrackReference } from "./music-track-reference.js";
 import { hasStrongTrackMatch, rankTracks } from "./track-ranking.js";
 import type {
@@ -40,27 +47,35 @@ export interface CatalogScopedQuery {
 
 export interface MusicCatalogRouterOptions {
   catalogs?: Partial<Record<ExternalMusicProvider, ExternalMusicCatalog>>;
+  /** Optional proxy URL (or getter) used for overseas metadata APIs & short links. */
+  proxyUrl?: string | (() => string | undefined);
+  /** Injectable HTTP client for short-link redirect tests. */
+  shortLinkHttpClient?: ShortLinkHttpClient;
 }
 
 /**
- * Adds catalog discovery for 网易云/QQ while keeping Spotify Connect as the
- * playback authority. Only high-confidence title-and-artist matches are queued.
+ * Adds multi-platform catalog discovery & mobile share-link expansion while
+ * keeping Spotify Connect as the playback authority.
  */
 export class MusicCatalogRouter implements MusicCatalogPort {
   private readonly catalogs: Record<ExternalMusicProvider, ExternalMusicCatalog>;
+  private readonly proxyUrl?: string | (() => string | undefined);
+  private readonly shortLinkHttpClient?: ShortLinkHttpClient;
 
   constructor(
     private readonly spotify: SpotifyCatalogPort,
     options: MusicCatalogRouterOptions = {},
   ) {
+    this.proxyUrl = options.proxyUrl;
+    this.shortLinkHttpClient = options.shortLinkHttpClient;
     this.catalogs = {
       netease: options.catalogs?.netease ?? new NeteaseMusicCatalog(),
       qq: options.catalogs?.qq ?? new QqMusicCatalog(),
-      apple: options.catalogs?.apple ?? new AppleMusicCatalog(),
+      apple: options.catalogs?.apple ?? new AppleMusicCatalog({ proxyUrl: options.proxyUrl }),
       kugou: options.catalogs?.kugou ?? new KugouMusicCatalog(),
       kuwo: options.catalogs?.kuwo ?? new KuwoMusicCatalog(),
       bilibili: options.catalogs?.bilibili ?? new BilibiliMusicCatalog(),
-      youtube: options.catalogs?.youtube ?? new YoutubeMusicCatalog(),
+      youtube: options.catalogs?.youtube ?? new YoutubeMusicCatalog({ proxyUrl: options.proxyUrl }),
     };
   }
 
@@ -69,11 +84,17 @@ export class MusicCatalogRouter implements MusicCatalogPort {
     allowExplicit: boolean,
     limit = 5,
   ): Promise<SpotifyTrack[]> {
-    const reference = parseMusicTrackReference(query);
-    if (reference) return [await this.resolveTrack(query, allowExplicit)];
+    const resolvedLink = await this.extractOrExpandTrackUrl(query);
+    if (resolvedLink) return [await this.resolveTrack(resolvedLink, allowExplicit)];
 
-    const scoped = parseCatalogScopedQuery(query);
-    if (!scoped) return this.searchSpotifyWithChineseFallback(query, allowExplicit, limit);
+    // If input was mobile share copy whose short link expired, fall back to extracted title/artist.
+    const shareFallback = extractEmbeddedMusicUrl(query)
+      ? extractShareTextFallbackQuery(query)
+      : null;
+    const effectiveQuery = shareFallback ?? query;
+
+    const scoped = parseCatalogScopedQuery(effectiveQuery);
+    if (!scoped) return this.searchSpotifyWithChineseFallback(effectiveQuery, allowExplicit, limit);
 
     const safeLimit = clampLimit(limit);
     const catalog = this.catalogs[scoped.provider];
@@ -99,9 +120,21 @@ export class MusicCatalogRouter implements MusicCatalogPort {
   }
 
   async resolveTrack(input: string, allowExplicit: boolean): Promise<SpotifyTrack> {
-    const reference = parseMusicTrackReference(input);
-    if (!reference || reference.provider === "spotify") {
-      return this.spotify.resolveTrack(input, allowExplicit);
+    const expanded = await this.extractOrExpandTrackUrl(input);
+    const targetInput = expanded ?? input;
+    const reference = parseMusicTrackReference(targetInput);
+    if (!reference) {
+      const shareFallback = extractEmbeddedMusicUrl(input)
+        ? extractShareTextFallbackQuery(input)
+        : null;
+      if (shareFallback) {
+        const tracks = await this.searchSpotifyWithChineseFallback(shareFallback, allowExplicit, 5);
+        if (tracks[0]) return tracks[0];
+      }
+      return this.spotify.resolveTrack(targetInput, allowExplicit);
+    }
+    if (reference.provider === "spotify") {
+      return this.spotify.resolveTrack(targetInput, allowExplicit);
     }
 
     const sourceTrack = await this.catalogs[reference.provider].getTrack(reference.id);
@@ -114,6 +147,20 @@ export class MusicCatalogRouter implements MusicCatalogPort {
     const mapped = await this.matchSpotifyTrack(sourceTrack, allowExplicit);
     if (!mapped) throw unavailableOnSpotify(reference.provider, sourceTrack.name);
     return mapped;
+  }
+
+  private async extractOrExpandTrackUrl(input: string): Promise<string | null> {
+    if (parseMusicTrackReference(input)) return input.trim();
+    const embedded = extractEmbeddedMusicUrl(input);
+    if (!embedded) return null;
+    if (parseMusicTrackReference(embedded)) return embedded;
+    if (isAllowedMusicShortUrl(embedded)) {
+      return resolveShortMusicUrl(embedded, {
+        httpClient: this.shortLinkHttpClient,
+        proxyUrl: this.proxyUrl,
+      });
+    }
+    return null;
   }
 
   private async searchSpotifyWithChineseFallback(

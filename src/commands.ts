@@ -1,3 +1,4 @@
+import { containsMusicShareUrl } from "./music-share-resolver.js";
 import { isMusicTrackReference } from "./music-track-reference.js";
 import { isSpotifyPlaylistReference } from "./spotify-track-reference.js";
 
@@ -28,7 +29,9 @@ export function parseCommand(raw: string): BotCommand {
 
   if (!text) return { kind: "help" };
   if (isSpotifyPlaylistReference(text)) return { kind: "playlist", query: text };
-  if (isMusicTrackReference(text)) return { kind: "request", query: text };
+  if (isMusicTrackReference(text) || containsMusicShareUrl(text)) {
+    return { kind: "request", query: text };
+  }
 
   const searchMatch = text.match(/^(?:搜索|搜歌)\s*[+＋:：]?\s*(.+)$/i);
   if (searchMatch?.[1]?.trim()) {
@@ -88,8 +91,8 @@ export function helpText(isAdmin: boolean): string {
     "🎧 群点歌命令",
     "• 搜索/搜歌+歌名/歌手/专辑（可点击卡片按钮或回复序号入队）",
     "• 点歌 歌名 歌手",
-    "• 点歌 网易云 歌名 / 点歌 QQ音乐 歌名",
-    "• 直接发送 Spotify、网易云或 QQ 音乐单曲链接",
+    "• 点歌 网易云 / QQ 音乐 / Apple Music / 酷狗 / 酷我 / B站 歌名",
+    "• 直接发送单曲链接或手机 App 分享文案（支持 8 大音乐平台与短链）",
     "• 歌单 <Spotify 歌单链接> / 来点轻音乐 / 午休歌单 / 提神歌单（一次随机入队 3 首）",
     "• 当前 / 队列 / 我的点歌 / 点歌榜 / 随机 / 我的ID / 状态 / 设备 / 帮助",
     "• 取消选择",

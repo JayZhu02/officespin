@@ -318,6 +318,45 @@ describe("player states", () => {
     expect(onVolume).toHaveBeenLastCalledWith(60);
   });
 
+  it("supports inline synced lyrics toggle and full-screen kiosk display mode in NowPlaying", async () => {
+    const onLoadLyrics = vi.fn().mockResolvedValue({
+      found: true,
+      synced: true,
+      lines: [
+        { timeMs: 0, text: "故事的小黄花" },
+        { timeMs: 90_000, text: "从出生那年就飘着" },
+      ],
+      plainLyrics: "故事的小黄花\n从出生那年就飘着",
+      source: "lrclib",
+    });
+
+    render(
+      <NowPlaying
+        authorized
+        loading={false}
+        playback={{ ...playback, progressMs: 10_000, requestedByName: "小林" }}
+        queue={[nextTrack]}
+        deviceIssue={null}
+        busyAction={null}
+        controlsDisabled={false}
+        onAction={vi.fn()}
+        onVolume={vi.fn()}
+        onLoadLyrics={onLoadLyrics}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "歌词" }));
+    expect(await screen.findByText("故事的小黄花")).toBeInTheDocument();
+    expect(onLoadLyrics).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "进入大屏模式" }));
+    expect(screen.getByRole("dialog", { name: "大屏公放展示模式" })).toBeInTheDocument();
+    expect(screen.getByText(/接下来/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "退出大屏模式" }));
+    expect(screen.queryByRole("dialog", { name: "大屏公放展示模式" })).not.toBeInTheDocument();
+  });
+
   it("supports leaderboard tab, random pick, and mood playlist chips in QueueRail", async () => {
     window.localStorage.clear();
     const onLoadLeaderboard = vi.fn().mockResolvedValue({

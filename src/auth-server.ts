@@ -37,7 +37,12 @@ import {
 } from "./dpapi-secret-store.js";
 import { UserVisibleError } from "./errors.js";
 import type { JukeboxService } from "./jukebox-service.js";
+import { LyricsService } from "./lyrics-service.js";
 import { providerLabel } from "./music-catalog-router.js";
+import {
+  AutomationValidationError,
+  type OfficeAutomationStore,
+} from "./office-automation.js";
 import { toDeviceViews, toPlaybackView, toQueueView } from "./player-view.js";
 import type { RequestLedger } from "./request-ledger.js";
 import {
@@ -97,6 +102,10 @@ export interface AuthServerOptions {
     AdminSettingsService,
     "getSettings" | "updateSettings" | "testChatPlatform" | "activateChatPlatform"
   >;
+  /** Optional lyrics resolver powering GET /api/lyrics. */
+  lyricsService?: Pick<LyricsService, "lookup">;
+  /** Optional office automation settings store powering GET/PUT /api/automation. */
+  automationStore?: Pick<OfficeAutomationStore, "getSettings" | "updateSettings">;
   /** Stable process metadata for health and local release diagnostics. */
   runtime?: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
   /** Primarily useful for deterministic health and snapshot tests. */
@@ -133,6 +142,8 @@ export class AuthServer {
   private readonly getChatState?: () => ActiveChatPlatformState | undefined;
   private readonly getChatPlatformStates?: () => ChatPlatformStatusView[];
   private readonly adminSettings?: AuthServerOptions["adminSettings"];
+  private readonly lyricsService: Pick<LyricsService, "lookup">;
+  private readonly automationStore?: AuthServerOptions["automationStore"];
   private readonly runtime: Pick<RuntimeInfoView, "releaseId" | "startedAt" | "pid">;
   private readonly now: () => number;
   private readonly snapshotService: JukeboxSnapshotService;
@@ -157,6 +168,9 @@ export class AuthServer {
     this.getChatState = options.getChatState;
     this.getChatPlatformStates = options.getChatPlatformStates;
     this.adminSettings = options.adminSettings;
+    this.lyricsService = options.lyricsService
+      ?? new LyricsService({ proxyUrl: () => this.config.spotify.proxyUrl });
+    this.automationStore = options.automationStore;
     this.now = options.now ?? Date.now;
     this.snapshotService = new JukeboxSnapshotService(spotify, {
       configuredDeviceName: config.spotify.deviceName,
@@ -514,6 +528,43 @@ export class AuthServer {
         })),
       };
       sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/lyrics") {
+      requireApiMethod(request, response, ["GET"]);
+      const trackName = (url.searchParams.get("trackName") ?? "").trim();
+      const artistName = (url.searchParams.get("artistName") ?? "").trim();
+      const rawDuration = url.searchParams.get("durationMs");
+      const parsedDuration = rawDuration === null ? undefined : Number(rawDuration);
+      if (!trackName || trackName.length > 200 || artistName.length > 200) {
+        throw new HttpError(400, "缺少有效的歌曲名称参数。", "INVALID_LYRICS_QUERY");
+      }
+      const lyrics = await this.lyricsService.lookup({
+        trackName,
+        artistName,
+        durationMs: Number.isFinite(parsedDuration) ? parsedDuration : undefined,
+      });
+      sendJson(response, 200, lyrics);
+      return;
+    }
+
+    if (url.pathname === "/api/automation" && this.automationStore) {
+      requireApiMethod(request, response, ["GET", "PUT"]);
+      if (request.method === "GET") {
+        sendJson(response, 200, await this.automationStore.getSettings());
+        return;
+      }
+      assertSameOrigin(request);
+      const body = await readJsonObject(request);
+      try {
+        sendJson(response, 200, await this.automationStore.updateSettings(body));
+      } catch (error) {
+        if (error instanceof AutomationValidationError) {
+          throw new HttpError(400, error.message, error.code);
+        }
+        throw error;
+      }
       return;
     }
 

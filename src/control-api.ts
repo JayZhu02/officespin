@@ -261,6 +261,30 @@ export interface QueuePlaylistResponse {
   message: string;
 }
 
+export interface LyricsLineView {
+  timeMs: number;
+  text: string;
+}
+
+export interface LyricsResponse {
+  found: boolean;
+  synced: boolean;
+  lines: LyricsLineView[];
+  plainLyrics: string | null;
+  source: "lrclib" | null;
+}
+
+export interface OfficeAutomationSettings {
+  autoDjEnabled: boolean;
+  autoDjMood: string;
+  quietHoursEnabled: boolean;
+  quietStart: string;
+  quietEnd: string;
+  quietVolume: number;
+  autoPauseEnabled: boolean;
+  autoPauseTime: string;
+}
+
 export interface ApiErrorResponse {
   error: string;
   message: string;

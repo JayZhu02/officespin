@@ -1,6 +1,7 @@
-import axios from "axios";
+import axios, { type AxiosProxyConfig } from "axios";
 
 import { UserVisibleError } from "./errors.js";
+import { toAxiosProxyConfig } from "./music-share-resolver.js";
 import type { ExternalMusicProvider } from "./spotify-types.js";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
@@ -27,6 +28,7 @@ export interface CatalogHttpRequest {
   url: string;
   headers: Readonly<Record<string, string>>;
   timeoutMs: number;
+  proxy?: AxiosProxyConfig;
 }
 
 export interface CatalogHttpResponse {
@@ -39,6 +41,8 @@ export type CatalogHttpClient = (request: CatalogHttpRequest) => Promise<Catalog
 export interface ExternalCatalogOptions {
   httpClient?: CatalogHttpClient;
   timeoutMs?: number;
+  /** Optional proxy URL (or getter) for overseas metadata endpoints (e.g. YouTube/Apple Music). */
+  proxyUrl?: string | (() => string | undefined);
 }
 
 export class NeteaseMusicCatalog implements ExternalMusicCatalog {
@@ -147,10 +151,12 @@ export class AppleMusicCatalog implements ExternalMusicCatalog {
   readonly provider = "apple" as const;
   private readonly httpClient: CatalogHttpClient;
   private readonly timeoutMs: number;
+  private readonly proxyUrl?: string | (() => string | undefined);
 
   constructor(options: ExternalCatalogOptions = {}) {
     this.httpClient = options.httpClient ?? defaultHttpClient;
     this.timeoutMs = positiveTimeout(options.timeoutMs);
+    this.proxyUrl = options.proxyUrl;
   }
 
   async searchTracks(query: string, limit: number): Promise<ExternalCatalogTrack[]> {
@@ -176,6 +182,7 @@ export class AppleMusicCatalog implements ExternalMusicCatalog {
   }
 
   private request(url: URL): Promise<unknown> {
+    const rawProxy = typeof this.proxyUrl === "function" ? this.proxyUrl() : this.proxyUrl;
     return requestCatalogJson(
       this.provider,
       "Apple Music",
@@ -187,6 +194,7 @@ export class AppleMusicCatalog implements ExternalMusicCatalog {
           "User-Agent": USER_AGENT,
         },
         timeoutMs: this.timeoutMs,
+        proxy: toAxiosProxyConfig(rawProxy),
       },
     );
   }
@@ -363,10 +371,12 @@ export class YoutubeMusicCatalog implements ExternalMusicCatalog {
   readonly provider = "youtube" as const;
   private readonly httpClient: CatalogHttpClient;
   private readonly timeoutMs: number;
+  private readonly proxyUrl?: string | (() => string | undefined);
 
   constructor(options: ExternalCatalogOptions = {}) {
     this.httpClient = options.httpClient ?? defaultHttpClient;
     this.timeoutMs = positiveTimeout(options.timeoutMs);
+    this.proxyUrl = options.proxyUrl;
   }
 
   async searchTracks(_query: string, _limit: number): Promise<ExternalCatalogTrack[]> {
@@ -381,6 +391,7 @@ export class YoutubeMusicCatalog implements ExternalMusicCatalog {
     const watchUrl = `https://www.youtube.com/watch?v=${id}`;
     const url = new URL("/oembed", "https://www.youtube.com");
     url.search = new URLSearchParams({ url: watchUrl, format: "json" }).toString();
+    const rawProxy = typeof this.proxyUrl === "function" ? this.proxyUrl() : this.proxyUrl;
     const data = await requestCatalogJson(
       this.provider,
       "YouTube Music",
@@ -392,6 +403,7 @@ export class YoutubeMusicCatalog implements ExternalMusicCatalog {
           "User-Agent": USER_AGENT,
         },
         timeoutMs: this.timeoutMs,
+        proxy: toAxiosProxyConfig(rawProxy),
       },
     );
     return toYoutubeTrack(asRecord(data), id) ?? undefined;
@@ -406,6 +418,7 @@ async function defaultHttpClient(request: CatalogHttpRequest): Promise<CatalogHt
     timeout: request.timeoutMs,
     maxContentLength: MAX_RESPONSE_BYTES,
     maxBodyLength: MAX_RESPONSE_BYTES,
+    proxy: request.proxy ?? false,
     validateStatus: () => true,
   });
   return { status: response.status, data: response.data };

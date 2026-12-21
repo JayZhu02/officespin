@@ -1,8 +1,11 @@
 import {
   AlertTriangle,
+  AlignLeft,
   Disc3,
   ExternalLink,
   LoaderCircle,
+  Maximize2,
+  Minimize2,
   Music2,
   Pause,
   Play,
@@ -13,19 +16,32 @@ import {
   VolumeX,
   UserRound,
 } from "lucide-react";
-import { type CSSProperties, useEffect, useRef } from "react";
+import { type CSSProperties, useEffect, useMemo, useRef, useState } from "react";
 import { formatDuration, itemAlbum, itemArtist, itemArtwork } from "../format";
-import type { DeviceIssue, PlaybackView, PlayerAction } from "../types";
+import type {
+  DeviceIssue,
+  LyricsResponse,
+  PlaybackView,
+  PlayerAction,
+  QueueItemView,
+} from "../types";
 
 interface NowPlayingProps {
   authorized: boolean;
   loading: boolean;
   playback: PlaybackView | null;
+  queue?: QueueItemView[];
   deviceIssue: DeviceIssue;
   busyAction: PlayerAction | null;
   controlsDisabled: boolean;
   onAction: (action: PlayerAction) => void;
   onVolume: (volume: number) => void;
+  onLoadLyrics?: (
+    trackName: string,
+    artistName: string,
+    durationMs: number,
+    signal?: AbortSignal,
+  ) => Promise<LyricsResponse>;
 }
 
 const DEVICE_MESSAGES: Record<Exclude<DeviceIssue, null>, { title: string; detail: string }> = {
@@ -59,22 +75,105 @@ function safeSpotifyTrackUrl(url: string | null | undefined): string | null {
   return trimmed.startsWith("https://open.spotify.com/") ? trimmed : null;
 }
 
+function findActiveLyricIndex(lines: readonly { timeMs: number }[], progressMs: number): number {
+  let active = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i]!.timeMs <= progressMs + 350) {
+      active = i;
+    } else {
+      break;
+    }
+  }
+  return active;
+}
+
 export function NowPlaying({
   authorized,
   loading,
   playback,
+  queue = [],
   deviceIssue,
   busyAction,
   controlsDisabled,
   onAction,
   onVolume,
+  onLoadLyrics,
 }: NowPlayingProps) {
   const item = playback?.item ?? null;
   const artwork = itemArtwork(item);
   const duration = item?.durationMs ?? 0;
-  const progress = Math.min(playback?.progressMs ?? 0, duration);
-  const progressPercent = duration > 0 ? (progress / duration) * 100 : 0;
+  const baseProgress = Math.min(playback?.progressMs ?? 0, duration);
   const isPlaying = playback?.isPlaying ?? false;
+  const [lyricsOpen, setLyricsOpen] = useState(false);
+  const [kioskMode, setKioskMode] = useState(false);
+  const [lyrics, setLyrics] = useState<LyricsResponse | null>(null);
+  const [lyricsLoading, setLyricsLoading] = useState(false);
+  const [liveOffsetMs, setLiveOffsetMs] = useState(0);
+  const activeLyricRef = useRef<HTMLParagraphElement | null>(null);
+
+  useEffect(() => {
+    setLiveOffsetMs(0);
+    if (!isPlaying || duration <= 0) return;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setLiveOffsetMs(Date.now() - startedAt);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [baseProgress, duration, isPlaying, item?.uri]);
+
+  const progress = Math.min(duration, baseProgress + (isPlaying ? liveOffsetMs : 0));
+  const progressPercent = duration > 0 ? (progress / duration) * 100 : 0;
+
+  useEffect(() => {
+    if (!kioskMode) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setKioskMode(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [kioskMode]);
+
+  const trackKey = item?.uri ?? "";
+  const trackName = item?.name ?? "";
+  const artistName = item ? itemArtist(item) : "";
+  const wantsLyrics = Boolean(onLoadLyrics && item && (lyricsOpen || kioskMode));
+
+  useEffect(() => {
+    if (!trackKey) {
+      setLyrics(null);
+      return;
+    }
+    if (!wantsLyrics || !onLoadLyrics) return;
+    const controller = new AbortController();
+    setLyricsLoading(true);
+    void onLoadLyrics(trackName, artistName, duration, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setLyrics(result);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setLyrics({ found: false, synced: false, lines: [], plainLyrics: null, source: null });
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLyricsLoading(false);
+      });
+    return () => controller.abort();
+  }, [artistName, duration, onLoadLyrics, trackKey, trackName, wantsLyrics]);
+
+  const activeLyricIndex = useMemo(
+    () => (lyrics?.synced ? findActiveLyricIndex(lyrics.lines, progress) : -1),
+    [lyrics, progress],
+  );
+
+  useEffect(() => {
+    if (activeLyricIndex < 0) return;
+    activeLyricRef.current?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [activeLyricIndex, kioskMode, lyricsOpen]);
+
   const rawVolume = playback?.device?.volumePercent;
   const volume = rawVolume ?? 0;
   const volumeSupported = rawVolume !== null && rawVolume !== undefined && !playback?.device?.isRestricted;
@@ -123,7 +222,33 @@ export function NowPlaying({
 
       <div className="track-console">
         <div className="track-copy">
-          <p className="section-label">{loading ? "正在同步" : item ? "正在播放" : "播放器待命"}</p>
+          <div className="track-label-row">
+            <p className="section-label">{loading ? "正在同步" : item ? "正在播放" : "播放器待命"}</p>
+            {item ? (
+              <div className="stage-mode-actions">
+                {onLoadLyrics ? (
+                  <button
+                    type="button"
+                    className={`stage-pill-button${lyricsOpen ? " is-active" : ""}`}
+                    aria-pressed={lyricsOpen}
+                    onClick={() => setLyricsOpen((current) => !current)}
+                  >
+                    <AlignLeft size={13} strokeWidth={1.8} aria-hidden="true" />
+                    <span>歌词</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="stage-pill-button"
+                  aria-label="进入大屏模式"
+                  onClick={() => setKioskMode(true)}
+                >
+                  <Maximize2 size={13} strokeWidth={1.8} aria-hidden="true" />
+                  <span>大屏模式</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
           <h1>{item?.name ?? (loading ? "载入播放器…" : authorized ? "等待播放" : "连接 Spotify 后开始")}</h1>
           <p className="track-artist">
             {item ? <UserRound size={23} strokeWidth={1.55} aria-hidden="true" /> : null}
@@ -159,6 +284,32 @@ export function NowPlaying({
                   <span>在 Spotify 打开</span>
                 </a>
               ) : null}
+            </div>
+          ) : null}
+
+          {item && lyricsOpen ? (
+            <div className="inline-lyrics-box" aria-label="同步歌词">
+              {lyricsLoading ? (
+                <p className="lyrics-empty">正在加载歌词…</p>
+              ) : lyrics?.synced && lyrics.lines.length > 0 ? (
+                <div className="lyrics-scroll">
+                  {lyrics.lines.map((line, index) => (
+                    <p
+                      key={`${line.timeMs}-${index}`}
+                      ref={index === activeLyricIndex ? activeLyricRef : null}
+                      className={`lyrics-line${index === activeLyricIndex ? " is-active" : ""}`}
+                    >
+                      {line.text}
+                    </p>
+                  ))}
+                </div>
+              ) : lyrics?.plainLyrics ? (
+                <div className="lyrics-scroll">
+                  <p className="lyrics-plain">{lyrics.plainLyrics}</p>
+                </div>
+              ) : (
+                <p className="lyrics-empty">暂未找到该曲目的公开歌词</p>
+              )}
             </div>
           ) : null}
 
@@ -276,6 +427,138 @@ export function NowPlaying({
           </div>
         </div>
       </div>
+
+      {kioskMode && item ? (
+        <div className="kiosk-overlay" role="dialog" aria-modal="true" aria-label="大屏公放展示模式">
+          {artwork ? (
+            <div
+              className="kiosk-backdrop"
+              style={{ backgroundImage: `url(${artwork})` }}
+              aria-hidden="true"
+            />
+          ) : null}
+          <div className="kiosk-shell">
+            <header className="kiosk-topbar">
+              <div className="kiosk-brand">
+                <img src="/officespin-mark.svg" alt="" width="28" height="28" />
+                <span>办公唱机 · 大屏模式</span>
+              </div>
+              <button
+                type="button"
+                className="kiosk-exit-button"
+                aria-label="退出大屏模式"
+                onClick={() => setKioskMode(false)}
+              >
+                <Minimize2 size={15} aria-hidden="true" />
+                <span>退出大屏（Esc）</span>
+              </button>
+            </header>
+
+            <div className="kiosk-main">
+              <div className="kiosk-visual">
+                <div className="kiosk-artwork">
+                  {artwork ? (
+                    <img src={artwork} alt={`${item.name}的封面`} />
+                  ) : (
+                    <div className="artwork-empty" aria-hidden="true">
+                      <Music2 size={72} strokeWidth={1.2} />
+                    </div>
+                  )}
+                </div>
+                <div className="kiosk-track-info">
+                  <h2>{item.name}</h2>
+                  <p>{itemArtist(item)}{itemAlbum(item) ? ` · ${itemAlbum(item)}` : ""}</p>
+                  {playback?.requestedByName ? (
+                    <span className="kiosk-requester">由 {playback.requestedByName} 点播</span>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="kiosk-lyrics-panel" aria-label="大屏同步歌词">
+                {lyricsLoading ? (
+                  <p className="lyrics-empty">正在匹配同步歌词…</p>
+                ) : lyrics?.synced && lyrics.lines.length > 0 ? (
+                  <div className="kiosk-lyrics-scroll">
+                    {lyrics.lines.map((line, index) => (
+                      <p
+                        key={`k-${line.timeMs}-${index}`}
+                        ref={index === activeLyricIndex ? activeLyricRef : null}
+                        className={`kiosk-lyric-line${index === activeLyricIndex ? " is-active" : ""}`}
+                      >
+                        {line.text}
+                      </p>
+                    ))}
+                  </div>
+                ) : lyrics?.plainLyrics ? (
+                  <div className="kiosk-lyrics-scroll">
+                    <p className="lyrics-plain">{lyrics.plainLyrics}</p>
+                  </div>
+                ) : (
+                  <div className="kiosk-lyrics-placeholder">
+                    <Music2 size={42} strokeWidth={1.25} aria-hidden="true" />
+                    <p>纯音乐或暂未收录公开歌词</p>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <footer className="kiosk-footer">
+              <div className="kiosk-progress">
+                <div className="progress-track">
+                  {duration > 0 ? <span style={{ width: `${progressPercent}%` }} /> : null}
+                </div>
+                <div className="progress-time">
+                  <span>{formatDuration(progress)}</span>
+                  <span>{formatDuration(duration)}</span>
+                </div>
+              </div>
+              <div className="kiosk-footer-row">
+                <div className="kiosk-controls">
+                  <button
+                    type="button"
+                    className="kiosk-control-btn"
+                    aria-label="大屏上一首"
+                    disabled={transportDisabled}
+                    onClick={() => onAction("previous")}
+                  >
+                    <SkipBack size={20} fill="currentColor" />
+                  </button>
+                  <button
+                    type="button"
+                    className="kiosk-control-btn is-primary"
+                    aria-label={isPlaying ? "大屏暂停" : "大屏播放"}
+                    disabled={transportDisabled}
+                    onClick={() => onAction(isPlaying ? "pause" : "play")}
+                  >
+                    {isPlaying ? <Pause size={22} fill="currentColor" /> : <Play size={22} fill="currentColor" />}
+                  </button>
+                  <button
+                    type="button"
+                    className="kiosk-control-btn"
+                    aria-label="大屏下一首"
+                    disabled={transportDisabled}
+                    onClick={() => onAction("next")}
+                  >
+                    <SkipForward size={20} fill="currentColor" />
+                  </button>
+                </div>
+                {queue.length > 0 ? (
+                  <div className="kiosk-up-next">
+                    <span>接下来：</span>
+                    {queue.slice(0, 3).map((entry) => (
+                      <em key={`${entry.uri}-${entry.position}`}>
+                        {entry.name}（{itemArtist(entry)}）
+                      </em>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="kiosk-up-next"><span>队列暂无待播歌曲</span></div>
+                )}
+              </div>
+            </footer>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }

@@ -4,6 +4,8 @@ import type {
   ApiErrorResponse,
   DevicesResponse,
   LeaderboardResponse,
+  LyricsResponse,
+  OfficeAutomationSettings,
   PlayerAction,
   PlayerResponse,
   QueueAddResponse,
@@ -160,9 +162,33 @@ export const jukeboxApi = {
       body: JSON.stringify(payload),
     });
   },
+
+  getLyrics(
+    trackName: string,
+    artistName: string,
+    durationMs?: number,
+    signal?: AbortSignal,
+  ) {
+    const params = new URLSearchParams({
+      trackName,
+      artistName,
+      ...(durationMs && durationMs > 0 ? { durationMs: String(Math.round(durationMs)) } : {}),
+    });
+    return request<LyricsResponse>(`/api/lyrics?${params.toString()}`, { signal });
+  },
 };
 
 export const adminApi = {
+  getAutomation(signal?: AbortSignal) {
+    return request<OfficeAutomationSettings>("/api/automation", { signal });
+  },
+
+  updateAutomation(payload: OfficeAutomationSettings) {
+    return request<OfficeAutomationSettings>("/api/automation", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  },
   getSettings(signal?: AbortSignal) {
     return request<AdminSettingsResponse>("/api/admin/settings", { signal });
   },

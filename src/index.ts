@@ -34,7 +34,12 @@ import {
 } from "./feishu-cards.js";
 import type { JukeboxReply } from "./jukebox-reply.js";
 import { JukeboxService, trackLabel } from "./jukebox-service.js";
+import { LyricsService } from "./lyrics-service.js";
 import { MusicCatalogRouter } from "./music-catalog-router.js";
+import {
+  OfficeAutomationRunner,
+  OfficeAutomationStore,
+} from "./office-automation.js";
 import { RequestLedger } from "./request-ledger.js";
 import {
   runtimeSettingsEnvironmentFromProcessEnv,
@@ -44,7 +49,16 @@ import { SettingsStore } from "./settings-store.js";
 import { SpotifyRuntime } from "./spotify-runtime.js";
 import { JsonlStructuredLogger, type StructuredLogLevel } from "./structured-logger.js";
 import { SpotifyTokenStore } from "./token-store.js";
-import type { WeComBotLogger, WeComLogMetadata } from "./wecom-bot.js";
+import type { WeComBotLogger, WeComCardActionContext, WeComLogMetadata } from "./wecom-bot.js";
+import {
+  buildWeComBatchQueuedCard,
+  buildWeComCurrentCard,
+  buildWeComNoticeCard,
+  buildWeComQueueCard,
+  buildWeComQueuedCard,
+  parseWeComCardActionKey,
+  toWeComCardOutboundReply,
+} from "./wecom-cards.js";
 import { toWeComOutboundReply } from "./wecom-replies.js";
 
 let fatalLogger: JsonlStructuredLogger | undefined;
@@ -98,10 +112,13 @@ async function main(): Promise<void> {
       info: (event) => ledgerLogger.info({ ...event }),
     },
   });
-  await Promise.all([spotify.initialize(), ledger.initialize()]);
+  const automationStore = new OfficeAutomationStore(config.dataDir);
+  await Promise.all([spotify.initialize(), ledger.initialize(), automationStore.initialize()]);
 
   let chatRuntime: ChatPlatformRuntime | undefined;
-  const catalog = new MusicCatalogRouter(spotify);
+  const catalog = new MusicCatalogRouter(spotify, {
+    proxyUrl: () => config.spotify.proxyUrl,
+  });
   const jukebox = new JukeboxService(spotify, ledger, {
     policy: config.policy,
     dingtalk: config.dingtalk,
@@ -166,14 +183,16 @@ async function main(): Promise<void> {
     wecomMessageHandler: async (rawText, context) => {
       try {
         const reply = await jukebox.executeRich(parseCommand(rawText), context, {
-          preferSearchCard: false,
+          preferSearchCard: true,
           treatUnknownAsSearch: true,
         });
-        return toWeComOutboundReply(reply);
+        return toWeComCardOutboundReply(reply);
       } catch (error) {
         return userMessage(error);
       }
     },
+    wecomCardActionHandler: (cardContext) =>
+      handleWeComCardAction(jukebox, cardContext, wecomAdministration.adminUserIds),
     feishuMessageHandler: async (rawText, context) => {
       const command = parseCommand(rawText);
       try {
@@ -239,9 +258,14 @@ async function main(): Promise<void> {
       environment: process.env.NODE_ENV ?? "production",
     },
   });
+  const lyricsService = new LyricsService({
+    proxyUrl: () => config.spotify.proxyUrl,
+  });
   const authServer = new AuthServer(config, spotify, {
     requestLedger: ledger,
     jukebox,
+    lyricsService,
+    automationStore,
     getChatState: () => chatRuntime?.getActiveState(),
     getChatPlatformStates: () => chatRuntime!.getPlatformStates(
       chatConfiguration(effectiveSettings),
@@ -318,10 +342,22 @@ async function main(): Promise<void> {
     announceTimer.unref?.();
   }
 
+  const automationRunner = new OfficeAutomationRunner({
+    store: automationStore,
+    spotify,
+    jukebox,
+    logger: {
+      info: (event) => appLogger.info(event),
+      warn: (event) => appLogger.warn(event),
+    },
+  });
+  automationRunner.start(30_000);
+
   let shuttingDown = false;
   const shutdown = (signal: string): void => {
     if (shuttingDown) return;
     shuttingDown = true;
+    automationRunner.stop();
     if (announceTimer !== undefined) {
       clearInterval(announceTimer);
       announceTimer = undefined;
@@ -870,5 +906,80 @@ async function handleFeishuCardAction(
     return {
       toast: { type: "error", content: userMessage(error) },
     };
+  }
+}
+
+async function handleWeComCardAction(
+  jukebox: JukeboxService,
+  cardContext: WeComCardActionContext,
+  adminUserIds: ReadonlySet<string>,
+) {
+  const action = parseWeComCardActionKey(cardContext.eventKey);
+  if (!action) return null;
+
+  const commandContext = {
+    platform: "wecom" as const,
+    userId: cardContext.userId,
+    userName: cardContext.userName,
+    conversationId: cardContext.conversationId,
+  };
+
+  try {
+    switch (action.action) {
+      case "select_track": {
+        const reply = await jukebox.selectSearchCandidateBySession(
+          action.sessionId,
+          action.index,
+          commandContext,
+        );
+        return reply.kind === "queued"
+          ? buildWeComQueuedCard(reply, cardContext.taskId)
+          : buildWeComNoticeCard("点歌结果", reply.text, cardContext.taskId);
+      }
+      case "cancel_search": {
+        const reply = jukebox.cancelSearchBySession(action.sessionId, {
+          userId: cardContext.userId,
+          isAdmin: adminUserIds.has(cardContext.userId),
+        });
+        return buildWeComNoticeCard("已取消选歌", reply.text, cardContext.taskId);
+      }
+      case "show_queue": {
+        const reply = await jukebox.executeRich({ kind: "queue" }, commandContext);
+        return reply.kind === "queue"
+          ? buildWeComQueueCard(reply, cardContext.taskId)
+          : buildWeComNoticeCard("播放队列", reply.text, cardContext.taskId);
+      }
+      case "show_current": {
+        const reply = await jukebox.executeRich({ kind: "current" }, commandContext);
+        return reply.kind === "current"
+          ? buildWeComCurrentCard(reply, cardContext.taskId)
+          : buildWeComNoticeCard("当前播放", reply.text, cardContext.taskId);
+      }
+      case "show_leaderboard": {
+        const reply = await jukebox.executeRich({ kind: "leaderboard" }, commandContext);
+        return buildWeComNoticeCard("🏆 办公室点歌榜", toWeComOutboundReply(reply), cardContext.taskId);
+      }
+      case "random_pick": {
+        const reply = await jukebox.executeRich({ kind: "random" }, commandContext);
+        return reply.kind === "queued"
+          ? buildWeComQueuedCard(reply, cardContext.taskId)
+          : buildWeComNoticeCard("随机点歌", reply.text, cardContext.taskId);
+      }
+      case "queue_mood": {
+        const reply = await jukebox.executeRich({ kind: "playlist", query: action.mood }, commandContext);
+        return reply.kind === "batch_queued"
+          ? buildWeComBatchQueuedCard(reply, cardContext.taskId)
+          : buildWeComNoticeCard("氛围歌单", reply.text, cardContext.taskId);
+      }
+      case "skip_track": {
+        const skipReply = await jukebox.executeRich({ kind: "skip" }, commandContext);
+        const queueReply = await jukebox.executeRich({ kind: "queue" }, commandContext).catch(() => null);
+        return queueReply?.kind === "queue"
+          ? buildWeComQueueCard(queueReply, cardContext.taskId, skipReply.text)
+          : buildWeComNoticeCard("切歌结果", skipReply.text, cardContext.taskId);
+      }
+    }
+  } catch (error) {
+    return buildWeComNoticeCard("操作提示", userMessage(error), cardContext.taskId);
   }
 }

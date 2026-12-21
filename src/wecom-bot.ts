@@ -5,6 +5,8 @@ import {
   type EventMessageWith,
   type Logger as WeComSdkLogger,
   type MixedMessage,
+  type TemplateCard,
+  type TemplateCardEventData,
   type TextMessage,
   type WsFrame,
   type WsFrameHeaders,
@@ -17,6 +19,7 @@ import {
   type ChatPlatformBot,
 } from "./chat-platform.js";
 import { redactProcessIdentifier } from "./id-redaction.js";
+import type { WeComOutboundReply } from "./wecom-cards.js";
 
 const DEFAULT_MESSAGE_ID_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS = 10_000;
@@ -40,7 +43,21 @@ export type WeComCommandContext = ChatCommandContext & {
 export type WeComMessageHandler = (
   rawText: string,
   context: WeComCommandContext,
-) => string | Promise<string>;
+) => WeComOutboundReply | Promise<WeComOutboundReply>;
+
+export interface WeComCardActionContext {
+  platform: "wecom";
+  userId: string;
+  userName: string;
+  conversationId: string;
+  chatId: string;
+  eventKey: string;
+  taskId: string;
+}
+
+export type WeComCardActionHandler = (
+  context: WeComCardActionContext,
+) => TemplateCard | null | Promise<TemplateCard | null>;
 
 export interface WeComLogMetadata {
   readonly [key: string]: unknown;
@@ -67,6 +84,9 @@ export interface WeComChannel {
   readonly isConnected: boolean;
   onMessage(handler: (message: WeComInboundMessage) => void): () => void;
   onEnterChat?(handler: (frame: WsFrame<EventMessageWith<EnterChatEvent>>) => void): () => void;
+  onTemplateCardEvent?(
+    handler: (frame: WsFrame<EventMessageWith<TemplateCardEventData>>) => void,
+  ): () => void;
   onReconnecting(handler: () => void): () => void;
   onAuthenticated(handler: () => void): () => void;
   onDisconnected(handler: (reason: string) => void): () => void;
@@ -77,6 +97,8 @@ export interface WeComChannel {
     content: string,
     finish: boolean,
   ): Promise<void>;
+  replyTemplateCard?(frame: WsFrameHeaders, card: TemplateCard): Promise<void>;
+  updateTemplateCard?(frame: WsFrameHeaders, card: TemplateCard): Promise<void>;
   replyWelcome?(frame: WsFrameHeaders, text: string): Promise<void>;
 }
 
@@ -92,6 +114,7 @@ export interface WeComBotOptions {
   botId: string;
   secret: string;
   handler: WeComMessageHandler;
+  cardActionHandler?: WeComCardActionHandler;
   logger?: WeComBotLogger;
   messageIdTtlMs?: number;
   maxRememberedMessageIds?: number;
@@ -113,6 +136,9 @@ class SdkWeComChannel implements WeComChannel {
   private client: WSClient | undefined;
   private readonly messageHandlers = new Set<(message: WeComInboundMessage) => void>();
   private readonly enterChatHandlers = new Set<(frame: WsFrame<EventMessageWith<EnterChatEvent>>) => void>();
+  private readonly templateCardHandlers = new Set<
+    (frame: WsFrame<EventMessageWith<TemplateCardEventData>>) => void
+  >();
   private readonly reconnectingHandlers = new Set<() => void>();
   private readonly authenticatedHandlers = new Set<() => void>();
   private readonly disconnectedHandlers = new Set<(reason: string) => void>();
@@ -153,6 +179,9 @@ class SdkWeComChannel implements WeComChannel {
     });
     client.on("event.enter_chat", (frame: WsFrame<EventMessageWith<EnterChatEvent>>) => {
       for (const handler of this.enterChatHandlers) handler(frame);
+    });
+    client.on("event.template_card_event", (frame: WsFrame<EventMessageWith<TemplateCardEventData>>) => {
+      for (const handler of this.templateCardHandlers) handler(frame);
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -216,6 +245,13 @@ class SdkWeComChannel implements WeComChannel {
     return () => this.enterChatHandlers.delete(handler);
   }
 
+  onTemplateCardEvent(
+    handler: (frame: WsFrame<EventMessageWith<TemplateCardEventData>>) => void,
+  ): () => void {
+    this.templateCardHandlers.add(handler);
+    return () => this.templateCardHandlers.delete(handler);
+  }
+
   onReconnecting(handler: () => void): () => void {
     this.reconnectingHandlers.add(handler);
     return () => this.reconnectingHandlers.delete(handler);
@@ -246,6 +282,16 @@ class SdkWeComChannel implements WeComChannel {
     await this.client.replyStream(frame, streamId, content, finish);
   }
 
+  async replyTemplateCard(frame: WsFrameHeaders, card: TemplateCard): Promise<void> {
+    if (!this.client) throw new Error("WeCom WSClient is not connected");
+    await this.client.replyTemplateCard(frame, card);
+  }
+
+  async updateTemplateCard(frame: WsFrameHeaders, card: TemplateCard): Promise<void> {
+    if (!this.client) throw new Error("WeCom WSClient is not connected");
+    await this.client.updateTemplateCard(frame, card);
+  }
+
   async replyWelcome(frame: WsFrameHeaders, text: string): Promise<void> {
     if (!this.client) return;
     await this.client.replyWelcome(frame, {
@@ -267,6 +313,7 @@ export class WeComBot implements ChatPlatformBot {
 
   private readonly channel: WeComChannel;
   private readonly handler: WeComMessageHandler;
+  private readonly cardActionHandler?: WeComCardActionHandler;
   private readonly logger: WeComBotLogger;
   private readonly now: () => number;
   private readonly messageIdTtlMs: number;
@@ -301,6 +348,7 @@ export class WeComBot implements ChatPlatformBot {
     if (!options.secret.trim()) throw new Error("secret must not be empty");
 
     this.handler = options.handler;
+    this.cardActionHandler = options.cardActionHandler;
     this.logger = options.logger ?? defaultLogger;
     this.now = options.now ?? Date.now;
     this.messageIdTtlMs = positiveInteger(options.messageIdTtlMs, DEFAULT_MESSAGE_ID_TTL_MS, "messageIdTtlMs");
@@ -345,6 +393,7 @@ export class WeComBot implements ChatPlatformBot {
 
     this.channel.onMessage(this.onMessage);
     this.channel.onEnterChat?.(this.onEnterChat);
+    this.channel.onTemplateCardEvent?.(this.onTemplateCardEvent);
     this.channel.onReconnecting(() => {
       if (!this.acceptingMessages) return;
       this.reconnectingFlag = true;
@@ -472,6 +521,38 @@ export class WeComBot implements ChatPlatformBot {
     void this.channel.replyWelcome(frame, this.welcomeReply).catch(() => undefined);
   };
 
+  private readonly onTemplateCardEvent = (
+    frame: WsFrame<EventMessageWith<TemplateCardEventData>>,
+  ): void => {
+    if (!this.acceptingMessages || !this.cardActionHandler || !this.channel.updateTemplateCard) return;
+    const body = frame.body;
+    const eventKey = body?.event?.event_key?.trim();
+    const taskId = body?.event?.task_id?.trim();
+    const userId = body?.from?.userid?.trim();
+    if (!eventKey || !taskId || !userId) return;
+    const chatId = body?.chattype === "group" ? (body.chatid?.trim() || userId) : userId;
+    const context: WeComCardActionContext = {
+      platform: "wecom",
+      userId,
+      userName: "",
+      conversationId: `wecom:${chatId}`,
+      chatId,
+      eventKey,
+      taskId,
+    };
+    void Promise.resolve()
+      .then(() => this.cardActionHandler!(context))
+      .then(async (nextCard) => {
+        if (!nextCard || !this.channel.updateTemplateCard) return;
+        await this.channel.updateTemplateCard(frame, { ...nextCard, task_id: taskId });
+      })
+      .catch(() => {
+        this.safeLog("error", "WECOM_CARD_ACTION_FAILED", "企业微信模板卡片事件处理失败", {
+          taskId,
+        });
+      });
+  };
+
   private readonly onMessage = (message: WeComInboundMessage): void => {
     if (!this.acceptingMessages) return;
     if (message.chatType === "single" && !this.allowDirectMessages) {
@@ -521,25 +602,44 @@ export class WeComBot implements ChatPlatformBot {
     };
 
     const streamId = generateReqId("stream");
-    const pendingText = this.pendingTextForMessage?.(cleanedText) ?? null;
-    if (pendingText) {
-      await this.channel.replyStream(message.frame, streamId, pendingText, false).catch(() => undefined);
+    let reply: WeComOutboundReply;
+    const usePendingStream = !this.channel.replyTemplateCard;
+    if (usePendingStream) {
+      const pendingText = this.pendingTextForMessage?.(cleanedText) ?? null;
+      if (pendingText) {
+        await this.channel.replyStream(message.frame, streamId, pendingText, false).catch(() => undefined);
+      }
     }
 
-    let replyText: string;
     try {
-      replyText = await this.handler(cleanedText, context);
+      reply = await this.handler(cleanedText, context);
     } catch {
       this.safeLog("error", "WECOM_COMMAND_FAILED", "企业微信点歌命令处理失败", {
         messageId: message.messageId,
       });
-      replyText = this.failureReply;
+      reply = this.failureReply;
     }
 
-    if (!replyText.trim()) return;
+    if (typeof reply !== "string") {
+      if (this.channel.replyTemplateCard) {
+        try {
+          await this.channel.replyTemplateCard(message.frame, reply.card);
+          this.safeLog("info", "WECOM_REPLY_SENT", "企业微信模板卡片已发送", {
+            messageId: message.messageId,
+            replyKind: "card",
+          });
+          return;
+        } catch {
+          // Fall back to streaming Markdown when template card reply fails.
+        }
+      }
+      reply = reply.fallbackText;
+    }
+
+    if (!reply.trim()) return;
 
     try {
-      await this.channel.replyStream(message.frame, streamId, replyText, true);
+      await this.channel.replyStream(message.frame, streamId, reply, true);
       this.safeLog("info", "WECOM_REPLY_SENT", "企业微信机器人回复已发送", {
         messageId: message.messageId,
       });

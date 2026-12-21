@@ -10,6 +10,7 @@ import {
   providerLabel,
   type MusicCatalogPort,
 } from "./music-catalog-router.js";
+import { containsMusicShareUrl } from "./music-share-resolver.js";
 import { isMusicTrackReference } from "./music-track-reference.js";
 import { parseSpotifyPlaylistReference } from "./spotify-track-reference.js";
 import type { RecentRequest, RequestLedger } from "./request-ledger.js";
@@ -369,7 +370,7 @@ export class JukeboxService {
     if (!query) {
       throw new UserVisibleError("请输入要搜索的歌名、歌手或歌曲链接。", "INVALID_SEARCH_QUERY");
     }
-    if (isMusicTrackReference(query)) {
+    if (isMusicTrackReference(query) || containsMusicShareUrl(query)) {
       const track = await this.catalog.resolveTrack(query, this.config.policy.allowExplicit);
       return [track];
     }
@@ -431,7 +432,7 @@ export class JukeboxService {
     context: CommandContext,
     preferSearchCard: boolean,
   ): Promise<JukeboxReply> {
-    if (isMusicTrackReference(query)) {
+    if (isMusicTrackReference(query) || containsMusicShareUrl(query)) {
       const track = await this.catalog.resolveTrack(query, this.config.policy.allowExplicit);
       return this.queueTrackRich(track, context);
     }

@@ -103,6 +103,15 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
     return response;
   }, [jukebox]);
 
+  const handleLoadLyrics = useCallback(async (
+    trackName: string,
+    artistName: string,
+    durationMs: number,
+    signal?: AbortSignal,
+  ) => {
+    return jukeboxApi.getLyrics(trackName, artistName, durationMs, signal);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -169,11 +178,13 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
           authorized={isAuthorized}
           loading={jukebox.loading}
           playback={jukebox.playback}
+          queue={jukebox.queue}
           deviceIssue={deviceIssue}
           busyAction={jukebox.busyAction}
           controlsDisabled={jukebox.playbackControlsDisabled}
           onAction={(action) => void jukebox.runAction(action)}
           onVolume={jukebox.updateVolume}
+          onLoadLyrics={handleLoadLyrics}
         />
         <PanelErrorBoundary
           resetKey={jukebox.sync?.resourceLastSuccessfulAt.queue ?? jukebox.queueView.estimatedAt}

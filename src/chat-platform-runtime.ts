@@ -19,6 +19,7 @@ import type { FeishuCard2 } from "./feishu-cards.js";
 import {
   WeComBot,
   type WeComBotLogger,
+  type WeComCardActionHandler,
   type WeComMessageHandler,
 } from "./wecom-bot.js";
 
@@ -73,6 +74,7 @@ export interface ChatPlatformRuntimeOptions {
   feishuReplyInThread?: boolean;
   feishuCoverProxyUrl?: string | (() => string | undefined);
   wecomMessageHandler?: WeComMessageHandler;
+  wecomCardActionHandler?: WeComCardActionHandler;
   wecomPendingTextForMessage?: (rawText: string) => string | null;
   dingtalkLogger?: DingTalkBotLogger;
   feishuLogger?: FeishuBotLogger;
@@ -132,6 +134,7 @@ export class ChatPlatformRuntime {
           handler: isProductionHandler && options.wecomMessageHandler
             ? options.wecomMessageHandler
             : handler,
+          cardActionHandler: isProductionHandler ? options.wecomCardActionHandler : undefined,
           logger: options.wecomLogger,
         });
       }

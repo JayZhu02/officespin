@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   ChevronRight,
   CircleDot,
+  Clock,
   Cloud,
   Headphones,
   Info,
@@ -25,6 +26,7 @@ import type {
   AdminSecretField,
   AdminSecretOperations,
   ChatPlatformId,
+  OfficeAutomationSettings,
   SecretOperation,
 } from "../types";
 import { useAdminSettings } from "../useAdminSettings";
@@ -53,6 +55,17 @@ const unsetSecret: AdminSecretDescriptor = {
   source: "unset",
 };
 
+const DEFAULT_AUTOMATION_SETTINGS: OfficeAutomationSettings = {
+  autoDjEnabled: false,
+  autoDjMood: "轻音乐",
+  quietHoursEnabled: false,
+  quietStart: "12:00",
+  quietEnd: "13:30",
+  quietVolume: 20,
+  autoPauseEnabled: false,
+  autoPauseTime: "19:00",
+};
+
 const settingsCategories = [
   {
     id: "integrations",
@@ -71,6 +84,12 @@ const settingsCategories = [
     label: "播放设置",
     description: "设置默认 Spotify Connect 设备和可选网络代理。",
     icon: Headphones,
+  },
+  {
+    id: "automation",
+    label: "办公自动化",
+    description: "配置歌荒自动续播（Auto-DJ）、午休降音量与下班定时暂停。",
+    icon: Clock,
   },
   {
     id: "system",
@@ -324,7 +343,41 @@ export function SettingsPage() {
   const [testingPlatform, setTestingPlatform] = useState<ChatPlatformId | null>(null);
   const [activeSection, setActiveSection] = useState<SettingsSectionId>("integrations");
   const [spotifyExpanded, setSpotifyExpanded] = useState(false);
+  const [automation, setAutomation] = useState<OfficeAutomationSettings>(DEFAULT_AUTOMATION_SETTINGS);
+  const [automationLoaded, setAutomationLoaded] = useState(false);
+  const [automationSaving, setAutomationSaving] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+
+  useEffect(() => {
+    if (activeSection !== "automation" || automationLoaded) return;
+    const controller = new AbortController();
+    void adminApi.getAutomation(controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setAutomation(data);
+          setAutomationLoaded(true);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setAutomationLoaded(true);
+      });
+    return () => controller.abort();
+  }, [activeSection, automationLoaded]);
+
+  const saveAutomation = async () => {
+    if (automationSaving) return;
+    setAutomationSaving(true);
+    try {
+      const saved = await adminApi.updateAutomation(automation);
+      setAutomation(saved);
+      setToast({ id: Date.now(), tone: "success", message: "办公自动化日程已保存并即时生效。" });
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "保存办公自动化设置失败";
+      setToast({ id: Date.now(), tone: "error", message });
+    } finally {
+      setAutomationSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (!admin.data) return;
@@ -1149,6 +1202,161 @@ export function SettingsPage() {
                   }))}
                 />
                 <FieldError message={error("spotify.proxyUrl")} />
+              </div>
+            </div>
+          </section>
+          )}
+
+          {activeSection === "automation" && (
+          <section
+            id="automation-panel"
+            className="settings-section"
+            aria-label="办公自动化"
+          >
+            <div className="settings-row">
+              <div>
+                <span>歌荒自动续播（Auto-DJ）</span>
+                <p>当队列播完且播放器空闲时，自动从 24 小时点歌历史或指定氛围歌单续播一首。</p>
+              </div>
+              <label className="switch-control">
+                <input
+                  type="checkbox"
+                  checked={automation.autoDjEnabled}
+                  onChange={(event) => setAutomation((current) => ({
+                    ...current,
+                    autoDjEnabled: event.target.checked,
+                  }))}
+                />
+                <span aria-hidden="true" />
+                {automation.autoDjEnabled ? "已开启" : "关闭"}
+              </label>
+            </div>
+            <div className="settings-row">
+              <div>
+                <label htmlFor="auto-dj-mood">兜底氛围歌单</label>
+                <p>最近 24 小时无历史或均在去重窗口时，自动按此场景续播。</p>
+              </div>
+              <div>
+                <input
+                  id="auto-dj-mood"
+                  value={automation.autoDjMood}
+                  maxLength={40}
+                  placeholder="轻音乐"
+                  onChange={(event) => setAutomation((current) => ({
+                    ...current,
+                    autoDjMood: event.target.value,
+                  }))}
+                />
+              </div>
+            </div>
+            <div className="settings-row">
+              <div>
+                <span>午休 / 静音时段自动降音量</span>
+                <p>进入时段时记住原音量并自动调低，离开时段后自动恢复。</p>
+              </div>
+              <label className="switch-control">
+                <input
+                  type="checkbox"
+                  checked={automation.quietHoursEnabled}
+                  onChange={(event) => setAutomation((current) => ({
+                    ...current,
+                    quietHoursEnabled: event.target.checked,
+                  }))}
+                />
+                <span aria-hidden="true" />
+                {automation.quietHoursEnabled ? "已开启" : "关闭"}
+              </label>
+            </div>
+            <div className="settings-row split-inputs">
+              <div>
+                <span>时段与目标音量</span>
+                <p>24 小时制（HH:MM），目标音量范围 0–100。</p>
+              </div>
+              <div>
+                <label htmlFor="quiet-start">
+                  开始时间
+                  <input
+                    id="quiet-start"
+                    type="time"
+                    value={automation.quietStart}
+                    onChange={(event) => setAutomation((current) => ({
+                      ...current,
+                      quietStart: event.target.value,
+                    }))}
+                  />
+                </label>
+                <label htmlFor="quiet-end">
+                  结束时间
+                  <input
+                    id="quiet-end"
+                    type="time"
+                    value={automation.quietEnd}
+                    onChange={(event) => setAutomation((current) => ({
+                      ...current,
+                      quietEnd: event.target.value,
+                    }))}
+                  />
+                </label>
+                <label htmlFor="quiet-volume">
+                  午休音量（%）
+                  <input
+                    id="quiet-volume"
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={automation.quietVolume}
+                    onChange={(event) => setAutomation((current) => ({
+                      ...current,
+                      quietVolume: Math.max(0, Math.min(100, Number(event.target.value) || 0)),
+                    }))}
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="settings-row">
+              <div>
+                <span>下班定时自动暂停</span>
+                <p>每天到点自动暂停公放播放，避免下班后音箱继续放歌。</p>
+              </div>
+              <label className="switch-control">
+                <input
+                  type="checkbox"
+                  checked={automation.autoPauseEnabled}
+                  onChange={(event) => setAutomation((current) => ({
+                    ...current,
+                    autoPauseEnabled: event.target.checked,
+                  }))}
+                />
+                <span aria-hidden="true" />
+                {automation.autoPauseEnabled ? "已开启" : "关闭"}
+              </label>
+            </div>
+            <div className="settings-row">
+              <div>
+                <label htmlFor="auto-pause-time">自动暂停时间</label>
+                <p>例如 19:00。</p>
+              </div>
+              <div className="inline-action">
+                <input
+                  id="auto-pause-time"
+                  type="time"
+                  value={automation.autoPauseTime}
+                  onChange={(event) => setAutomation((current) => ({
+                    ...current,
+                    autoPauseTime: event.target.value,
+                  }))}
+                />
+                <button
+                  type="button"
+                  className="primary-action"
+                  disabled={automationSaving}
+                  onClick={() => void saveAutomation()}
+                >
+                  {automationSaving
+                    ? <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                    : <Save size={15} aria-hidden="true" />}
+                  保存自动化日程
+                </button>
               </div>
             </div>
           </section>
