@@ -70,8 +70,11 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
     return response.items;
   }, []);
 
-  const handleAddToQueue = useCallback(async (track: SearchTrackItemView) => {
-    const response = await jukeboxApi.addToQueue(track.uri);
+  const handleAddToQueue = useCallback(async (
+    track: Pick<SearchTrackItemView, "uri" | "name">,
+    requestedByName?: string,
+  ) => {
+    const response = await jukeboxApi.addToQueue(track.uri, requestedByName);
     jukebox.notify("success", response.message);
     void jukebox.refreshQueue();
     return response;
@@ -81,6 +84,36 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
     const response = await jukeboxApi.getHistory(25);
     return response.items;
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (!isAuthorized || jukebox.playbackControlsDisabled || !jukebox.playback) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target
+        && (
+          target.tagName === "INPUT"
+          || target.tagName === "TEXTAREA"
+          || target.tagName === "SELECT"
+          || target.tagName === "BUTTON"
+          || target.tagName === "A"
+          || target.isContentEditable
+        )
+      ) {
+        return;
+      }
+      if (event.code === "Space") {
+        event.preventDefault();
+        void jukebox.runAction(jukebox.playback.isPlaying ? "pause" : "play");
+      } else if (event.code === "ArrowRight") {
+        event.preventDefault();
+        void jukebox.runAction("next");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isAuthorized, jukebox]);
 
   return (
     <div className="app-shell">

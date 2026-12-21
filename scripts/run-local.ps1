@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [switch]$Foreground,
+    [switch]$EnsureSpotify,
     [ValidateRange(5, 180)][int]$HealthTimeoutSeconds = 30
 )
 
@@ -51,6 +52,33 @@ function Test-JukeboxHealth {
     }
 }
 
+function Start-SpotifyIfNeeded {
+    $running = @(Get-Process -Name "Spotify" -ErrorAction SilentlyContinue)
+    if ($running.Count -gt 0) {
+        return "already_running"
+    }
+    $candidates = @(
+        (Join-Path $env:APPDATA "Spotify\Spotify.exe"),
+        (Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\Spotify.exe")
+    )
+    foreach ($candidate in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($candidate) -and (Test-Path -LiteralPath $candidate)) {
+            try {
+                Start-Process -FilePath $candidate -WindowStyle Minimized | Out-Null
+                return "started"
+            } catch {
+                # Fall through to next candidate
+            }
+        }
+    }
+    return "not_found"
+}
+
+$spotifyState = "skipped"
+if ($EnsureSpotify) {
+    $spotifyState = Start-SpotifyIfNeeded
+}
+
 $envFile = Join-Path $repoRoot ".env"
 $serverHost = Read-DotEnvValue -EnvPath $envFile -Key "SERVER_HOST" -DefaultValue "127.0.0.1"
 $portRaw = Read-DotEnvValue -EnvPath $envFile -Key "PORT" -DefaultValue "3000"
@@ -67,6 +95,7 @@ if ($null -ne $existingHealth) {
         alreadyRunning = $true
         pid            = $existingHealth.runtime.pid
         status         = $existingHealth.status
+        spotify        = $spotifyState
         healthUrl      = $healthUrl
     } | ConvertTo-Json
     return
@@ -130,6 +159,7 @@ if ($null -eq $health) {
     alreadyRunning = $false
     pid            = $process.Id
     status         = $health.status
+    spotify        = $spotifyState
     healthUrl      = $healthUrl
     stdoutLog      = $stdoutLog
     stderrLog      = $stderrLog

@@ -5,6 +5,8 @@ import {
   buildCancelledCard,
   buildCurrentCard,
   buildHelpCard,
+  buildLeaderboardCard,
+  buildMineCard,
   buildNoticeCard,
   buildProcessingCard,
   buildQueueCard,
@@ -280,4 +282,61 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   assert.ok(JSON.stringify(queueCard).includes("由 小林 切到下一首"));
   const queueSkip = collectButtons(queueCard).find((btn) => btn.element_id === "btn_skip_track");
   assert.ok(queueSkip?.confirm, "skip button on queue card must include confirm dialog");
+
+  const mineCard = buildMineCard({
+    kind: "mine",
+    text: "mine",
+    userName: "小林",
+    recentRequests: [
+      {
+        trackUri: "spotify:track:t1",
+        trackName: "晴天",
+        artists: "周杰伦",
+        requestedAt: Date.now(),
+      },
+    ],
+    queuedMatches: [
+      {
+        position: 2,
+        item: sampleTrack("t1", "晴天"),
+        estimatedWaitMs: 120_000,
+      },
+    ],
+    queueUnavailable: false,
+  });
+  assertValidCardButtons(mineCard);
+  assert.equal(mineCard.header.template, "purple");
+
+  const boardCard = buildLeaderboardCard({
+    kind: "leaderboard",
+    text: "board",
+    totalRequests: 4,
+    topTracks: [
+      { trackUri: "spotify:track:t1", trackName: "晴天", artists: "周杰伦", count: 2 },
+    ],
+    topRequesters: [{ requestedByName: "小林", count: 3 }],
+  });
+  assertValidCardButtons(boardCard);
+  assert.equal(boardCard.header.template, "yellow");
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "show_leaderboard" }),
+    { action: "show_leaderboard" },
+  );
+
+  // Spotify external URL renders as a clickable markdown link in search/current cards.
+  const linkedTrack: SpotifyTrack = {
+    ...sampleTrack("t9", "晴天"),
+    external_urls: { spotify: "https://open.spotify.com/track/t9" },
+  };
+  const linkedSearch = buildSearchResultsCard({
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_link",
+    query: "晴天",
+    tracks: [linkedTrack],
+    page: 0,
+    expiresInMinutes: 10,
+    needsChoice: true,
+  });
+  assert.ok(JSON.stringify(linkedSearch).includes("[晴天](https://open.spotify.com/track/t9)"));
 });

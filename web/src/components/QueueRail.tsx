@@ -11,6 +11,29 @@ import type {
 
 type RailTab = "queue" | "search" | "history";
 
+const REQUESTER_NAME_STORAGE_KEY = "dingbeat.webRequesterName";
+
+function readStoredRequesterName(): string {
+  try {
+    return window.localStorage.getItem(REQUESTER_NAME_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredRequesterName(value: string): void {
+  try {
+    const trimmed = value.trim();
+    if (trimmed) {
+      window.localStorage.setItem(REQUESTER_NAME_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(REQUESTER_NAME_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
 interface QueueRailProps {
   authorized: boolean;
   items: QueueItemView[];
@@ -24,7 +47,10 @@ interface QueueRailProps {
   refreshing: boolean;
   onRefresh: () => void;
   onSearchTracks?: (query: string) => Promise<SearchTrackItemView[]>;
-  onAddToQueue?: (track: SearchTrackItemView) => Promise<QueueAddResponse>;
+  onAddToQueue?: (
+    track: Pick<SearchTrackItemView, "uri" | "name">,
+    requestedByName?: string,
+  ) => Promise<QueueAddResponse>;
   onLoadHistory?: () => Promise<RequestHistoryItemView[]>;
 }
 
@@ -67,6 +93,7 @@ export function QueueRail({
 }: QueueRailProps) {
   const [activeTab, setActiveTab] = useState<RailTab>("queue");
   const [searchQuery, setSearchQuery] = useState("");
+  const [requesterName, setRequesterName] = useState<string>(() => readStoredRequesterName());
   const [searchResults, setSearchResults] = useState<SearchTrackItemView[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
@@ -127,12 +154,22 @@ export function QueueRail({
     }
   };
 
-  const handleAddTrack = async (track: SearchTrackItemView) => {
+  const handleRequesterNameChange = (value: string) => {
+    setRequesterName(value);
+    writeStoredRequesterName(value);
+  };
+
+  const handleAddTrack = async (
+    track: Pick<SearchTrackItemView, "uri" | "name">,
+    source: "search" | "history" = "search",
+  ) => {
     if (!onAddToQueue || addingUri) return;
     setAddingUri(track.uri);
-    setSearchError(null);
+    if (source === "search") setSearchError(null);
+    else setHistoryError(null);
     try {
-      await onAddToQueue(track);
+      const normalizedRequester = requesterName.trim() || undefined;
+      await onAddToQueue(track, normalizedRequester);
       setAddedUris((previous) => {
         const next = new Set(previous);
         next.add(track.uri);
@@ -142,7 +179,9 @@ export function QueueRail({
         void loadHistory();
       }
     } catch (error) {
-      setSearchError(formatErrorMessage(error, "加入队列失败，请稍后重试。"));
+      const message = formatErrorMessage(error, "加入队列失败，请稍后重试。");
+      if (source === "search") setSearchError(message);
+      else setHistoryError(message);
     } finally {
       setAddingUri(null);
     }
@@ -342,6 +381,18 @@ export function QueueRail({
                 </button>
               </form>
 
+              <label className="queue-requester-field">
+                <span>点歌署名</span>
+                <input
+                  type="text"
+                  maxLength={40}
+                  aria-label="点歌署名"
+                  placeholder="可选，留空显示「网页控制台」"
+                  value={requesterName}
+                  onChange={(event) => handleRequesterNameChange(event.target.value)}
+                />
+              </label>
+
               {searchError ? <p className="queue-search-error" role="alert">{searchError}</p> : null}
 
               {searching ? (
@@ -372,7 +423,18 @@ export function QueueRail({
                     const isAdded = addedUris.has(track.uri);
                     const secondary = [track.artists, track.album].filter(Boolean).join(" · ");
                     return (
-                      <li className="queue-search-item" key={track.uri}>
+                      <li
+                        className={`queue-search-item${track.imageUrl ? " has-cover" : ""}`}
+                        key={track.uri}
+                      >
+                        {track.imageUrl ? (
+                          <img
+                            className="queue-search-cover"
+                            src={track.imageUrl}
+                            alt=""
+                            loading="lazy"
+                          />
+                        ) : null}
                         <div className="queue-copy">
                           <strong>{track.name}</strong>
                           <span>{secondary}</span>
@@ -389,7 +451,7 @@ export function QueueRail({
                             className={`queue-add-button${isAdded ? " is-added" : ""}`}
                             disabled={Boolean(addingUri)}
                             aria-label={`将 ${track.name} 加入队列`}
-                            onClick={() => void handleAddTrack(track)}
+                            onClick={() => void handleAddTrack(track, "search")}
                           >
                             {isAdding ? (
                               <LoaderCircle className="spin" size={14} aria-hidden="true" />
@@ -427,6 +489,8 @@ export function QueueRail({
           ) : historyItems && historyItems.length > 0 ? (
             <ol className="queue-list">
               {historyItems.map((entry, index) => {
+                const isAdding = addingUri === entry.trackUri;
+                const isAdded = addedUris.has(entry.trackUri);
                 const metaParts = [
                   entry.requestedByName ? `由 ${entry.requestedByName} 点` : "点歌记录",
                   formatHistoryTime(entry.requestedAt, now),
@@ -439,6 +503,25 @@ export function QueueRail({
                       <span>{entry.artists || "未知歌手"}</span>
                       <span className="queue-request-meta">{metaParts}</span>
                     </div>
+                    {authorized && onAddToQueue ? (
+                      <button
+                        type="button"
+                        className={`queue-add-button${isAdded ? " is-added" : ""}`}
+                        disabled={Boolean(addingUri)}
+                        aria-label={`再次点播 ${entry.trackName}`}
+                        onClick={() =>
+                          void handleAddTrack({ uri: entry.trackUri, name: entry.trackName }, "history")}
+                      >
+                        {isAdding ? (
+                          <LoaderCircle className="spin" size={14} aria-hidden="true" />
+                        ) : isAdded ? (
+                          <Check size={14} aria-hidden="true" />
+                        ) : (
+                          <Plus size={14} aria-hidden="true" />
+                        )}
+                        <span>{isAdding ? "加入中" : isAdded ? "已入队" : "再点"}</span>
+                      </button>
+                    ) : null}
                   </li>
                 );
               })}

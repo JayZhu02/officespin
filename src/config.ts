@@ -25,6 +25,7 @@ export interface AppConfig {
     allowExplicit: boolean;
     duplicateWindowMinutes: number;
     searchResultMinutes: number;
+    skipCooldownSeconds?: number;
   };
   dataDir: string;
   runtime?: {
@@ -153,6 +154,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       allowExplicit: boolean("ALLOW_EXPLICIT", false),
       duplicateWindowMinutes: integer("DUPLICATE_WINDOW_MINUTES", 180, 0, 7 * 24 * 60),
       searchResultMinutes: integer("SEARCH_RESULT_MINUTES", 10, 1, 60),
+      skipCooldownSeconds: integer("SKIP_COOLDOWN_SECONDS", 0, 0, 300),
     },
     dataDir: path.resolve(optional("DATA_DIR") ?? "./data"),
     runtime: {

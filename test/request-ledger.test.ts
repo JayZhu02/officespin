@@ -377,3 +377,26 @@ test("returns recent history newest-first across all users without exposing raw 
   ]);
   assert.doesNotMatch(JSON.stringify(history), /ou_user1|ou_user2|ou_old/);
 });
+
+test("aggregates leaderboard top tracks and top requesters without exposing userId", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const hit = track("track000000000000000071");
+  const other = track("track000000000000000072");
+  const ledger = new RequestLedger(directory, { duplicateWindowMinutes: 30 });
+
+  await ledger.record("ou_a", "小林", hit, now - 30 * 60_000);
+  await ledger.record("ou_b", "阿哲", hit, now - 20 * 60_000);
+  await ledger.record("ou_a", "小林", other, now - 10 * 60_000);
+
+  const board = ledger.getLeaderboard(5, now);
+  assert.equal(board.totalRequests, 3);
+  assert.equal(board.topTracks[0]!.trackUri, hit.uri);
+  assert.equal(board.topTracks[0]!.count, 2);
+  assert.deepEqual(board.topRequesters, [
+    { requestedByName: "小林", count: 2 },
+    { requestedByName: "阿哲", count: 1 },
+  ]);
+  assert.doesNotMatch(JSON.stringify(board), /ou_a|ou_b/);
+});

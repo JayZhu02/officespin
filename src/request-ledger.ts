@@ -37,6 +37,25 @@ export interface RequestHistoryEntry extends RecentRequest {
   requestedByName: string | null;
 }
 
+export interface LeaderboardTrackEntry {
+  trackUri: string;
+  trackName: string;
+  artists: string;
+  count: number;
+  lastRequestedAt: number;
+}
+
+export interface LeaderboardRequesterEntry {
+  requestedByName: string;
+  count: number;
+}
+
+export interface RequestLeaderboard {
+  totalRequests: number;
+  topTracks: LeaderboardTrackEntry[];
+  topRequesters: LeaderboardRequesterEntry[];
+}
+
 export interface UserRequestSummary {
   recentRequests: RecentRequest[];
 }
@@ -177,6 +196,71 @@ export class RequestLedger {
         requestedByName: displayNameFor(record) ?? null,
         requestedAt: record.requestedAt,
       }));
+  }
+
+  /**
+   * Aggregates retained requests into top tracks and top requesters without exposing user IDs.
+   */
+  getLeaderboard(limit = 5, now = Date.now()): RequestLeaderboard {
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(20, Math.trunc(limit)))
+      : 5;
+    const cutoff = this.retentionCutoff(now);
+    const retained = this.requests.filter((record) => record.requestedAt > cutoff);
+
+    const trackMap = new Map<string, LeaderboardTrackEntry>();
+    const requesterMap = new Map<string, { requestedByName: string; count: number; lastRequestedAt: number }>();
+
+    for (const record of retained) {
+      const existingTrack = trackMap.get(record.trackUri);
+      if (existingTrack) {
+        existingTrack.count += 1;
+        if (record.requestedAt >= existingTrack.lastRequestedAt) {
+          existingTrack.lastRequestedAt = record.requestedAt;
+          existingTrack.trackName = record.trackName;
+          existingTrack.artists = record.artists;
+        }
+      } else {
+        trackMap.set(record.trackUri, {
+          trackUri: record.trackUri,
+          trackName: record.trackName,
+          artists: record.artists,
+          count: 1,
+          lastRequestedAt: record.requestedAt,
+        });
+      }
+
+      const name = displayNameFor(record);
+      if (name) {
+        const existingRequester = requesterMap.get(name);
+        if (existingRequester) {
+          existingRequester.count += 1;
+          if (record.requestedAt > existingRequester.lastRequestedAt) {
+            existingRequester.lastRequestedAt = record.requestedAt;
+          }
+        } else {
+          requesterMap.set(name, {
+            requestedByName: name,
+            count: 1,
+            lastRequestedAt: record.requestedAt,
+          });
+        }
+      }
+    }
+
+    const topTracks = [...trackMap.values()]
+      .sort((a, b) => (b.count - a.count) || (b.lastRequestedAt - a.lastRequestedAt))
+      .slice(0, safeLimit);
+    const topRequesters = [...requesterMap.values()]
+      .sort((a, b) => (b.count - a.count) || (b.lastRequestedAt - a.lastRequestedAt))
+      .slice(0, safeLimit)
+      .map(({ requestedByName, count }) => ({ requestedByName, count }));
+
+    return {
+      totalRequests: retained.length,
+      topTracks,
+      topRequesters,
+    };
   }
 
   /**

@@ -3,7 +3,7 @@ import { type BotCommand, helpText } from "./commands.js";
 import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { UserVisibleError } from "./errors.js";
-import type { JukeboxReply, QueueCardEntry } from "./jukebox-reply.js";
+import type { JukeboxReply, MineQueuedEntry, QueueCardEntry } from "./jukebox-reply.js";
 import {
   parseCatalogScopedQuery,
   providerLabel,
@@ -71,7 +71,7 @@ export type RequestHistoryPort = Pick<
   | "getUserSummary"
   | "findUserQueueRequests"
   | "matchQueueRequests"
-> & Partial<Pick<RequestLedger, "matchTrackRequest">>;
+> & Partial<Pick<RequestLedger, "matchTrackRequest" | "getLeaderboard">>;
 export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
   dingtalk: Pick<AppConfig["dingtalk"], "adminUserIds">;
   feishu?: {
@@ -88,6 +88,7 @@ export interface ExecuteRichOptions {
 
 export class JukeboxService {
   private requestChain: Promise<void> = Promise.resolve();
+  private lastSkipAt: number | null = null;
   private readonly searches: SearchSessionStore;
   private readonly getDingTalkState?: JukeboxServiceOptions["getDingTalkState"];
   private readonly getChatState?: JukeboxServiceOptions["getChatState"];
@@ -136,7 +137,9 @@ export class JukeboxService {
       case "queue":
         return this.queueRich();
       case "mine":
-        return { kind: "text", text: await this.mine(context) };
+        return this.mineRich(context);
+      case "leaderboard":
+        return this.leaderboardRich();
       case "identity":
         return {
           kind: "text",
@@ -149,7 +152,21 @@ export class JukeboxService {
       case "devices":
         return { kind: "text", text: await this.devices() };
       case "skip": {
+        const cooldownSeconds = this.config.policy.skipCooldownSeconds ?? 0;
+        const now = this.now();
+        if (!isAdmin && cooldownSeconds > 0 && this.lastSkipAt !== null) {
+          const elapsedMs = now - this.lastSkipAt;
+          const cooldownMs = cooldownSeconds * 1_000;
+          if (elapsedMs < cooldownMs) {
+            const remainingSeconds = Math.max(1, Math.ceil((cooldownMs - elapsedMs) / 1_000));
+            throw new UserVisibleError(
+              `刚刚才切过歌，请等待 ${remainingSeconds} 秒后再切。`,
+              "SKIP_COOLDOWN",
+            );
+          }
+        }
         await this.spotify.skipToNext();
+        this.lastSkipAt = now;
         const actor = context.userName.trim();
         return {
           kind: "skipped",
@@ -548,13 +565,22 @@ export class JukeboxService {
     };
   }
 
-  private async mine(context: CommandContext): Promise<string> {
+  private async mineRich(
+    context: CommandContext,
+  ): Promise<Extract<JukeboxReply, { kind: "mine" }>> {
     const now = this.now();
     const summary = this.ledger.getUserSummary(context.userId, now);
     const lines = ["🎧 我的点歌", "", "最近点过："];
     if (summary.recentRequests.length === 0) {
       lines.push("（暂无记录）", "", "排队中：暂无可匹配的点歌。");
-      return lines.join("\n");
+      return {
+        kind: "mine",
+        text: lines.join("\n"),
+        userName: context.userName.trim(),
+        recentRequests: [],
+        queuedMatches: [],
+        queueUnavailable: false,
+      };
     }
     summary.recentRequests.forEach((record, index) => {
       lines.push(`${index + 1}. ${recentRequestLabel(record)}`);
@@ -567,16 +593,29 @@ export class JukeboxService {
     lines.push("", "排队中：");
     if (queueResult.status === "rejected") {
       lines.push("排队信息暂不可用。");
-      return lines.join("\n");
+      return {
+        kind: "mine",
+        text: lines.join("\n"),
+        userName: context.userName.trim(),
+        recentRequests: summary.recentRequests,
+        queuedMatches: [],
+        queueUnavailable: true,
+      };
     }
 
     const queue = queueResult.value;
     const playback = playbackResult.status === "fulfilled" ? playbackResult.value : undefined;
     const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback));
     const matches = this.ledger.findUserQueueRequests(context.userId, queue.queue, now);
+    const queuedMatches: MineQueuedEntry[] = [];
     matches.forEach((match) => {
       const projected = projection.items[match.position - 1];
       if (!projected) return;
+      queuedMatches.push({
+        position: projected.position,
+        item: projected.item,
+        estimatedWaitMs: projected.estimatedWaitMs,
+      });
       const wait = projected.estimatedWaitMs === null
         ? "等待时间暂不可用"
         : `${formatRelativeWait(projected.estimatedWaitMs)}后`;
@@ -584,8 +623,50 @@ export class JukeboxService {
         `第 ${projected.position} 首 · ${trackLabel(projected.item)} · ${wait}`,
       );
     });
-    if (matches.length === 0) lines.push("暂无可可靠匹配的点歌。");
-    return lines.join("\n");
+    if (queuedMatches.length === 0) lines.push("暂无可可靠匹配的点歌。");
+    return {
+      kind: "mine",
+      text: lines.join("\n"),
+      userName: context.userName.trim(),
+      recentRequests: summary.recentRequests,
+      queuedMatches,
+      queueUnavailable: false,
+    };
+  }
+
+  private leaderboardRich(): Extract<JukeboxReply, { kind: "leaderboard" }> {
+    const board = this.ledger.getLeaderboard?.(5, this.now()) ?? {
+      totalRequests: 0,
+      topTracks: [],
+      topRequesters: [],
+    };
+    const lines = ["🏆 办公室点歌榜（最近 24 小时）"];
+    if (board.totalRequests === 0) {
+      lines.push("", "暂无点歌记录，快 @机器人 点第一首歌吧！");
+    } else {
+      lines.push(`共点歌 ${board.totalRequests} 次`, "", "🔥 热门曲目：");
+      board.topTracks.forEach((entry, index) => {
+        lines.push(`${index + 1}. ${entry.trackName} — ${entry.artists || "未知歌手"}（${entry.count} 次）`);
+      });
+      if (board.topRequesters.length > 0) {
+        lines.push("", "🌟 点歌达人：");
+        board.topRequesters.forEach((entry, index) => {
+          lines.push(`${index + 1}. ${entry.requestedByName}（${entry.count} 首）`);
+        });
+      }
+    }
+    return {
+      kind: "leaderboard",
+      text: lines.join("\n"),
+      totalRequests: board.totalRequests,
+      topTracks: board.topTracks.map(({ trackUri, trackName, artists, count }) => ({
+        trackUri,
+        trackName,
+        artists,
+        count,
+      })),
+      topRequesters: board.topRequesters,
+    };
   }
 
   private async devices(): Promise<string> {

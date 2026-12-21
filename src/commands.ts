@@ -7,6 +7,7 @@ export type BotCommand =
   | { kind: "current" }
   | { kind: "queue" }
   | { kind: "mine" }
+  | { kind: "leaderboard" }
   | { kind: "identity" }
   | { kind: "status" }
   | { kind: "cancelSelection" }
@@ -33,6 +34,10 @@ export function parseCommand(raw: string): BotCommand {
 
   const selectMatch = text.match(/^(?:(?:选择|选|第)\s*)?(\d{1,2})(?:\s*(?:首|号))?$/);
   if (selectMatch?.[1]) return { kind: "select", index: Number(selectMatch[1]) };
+
+  if (/^(?:点歌榜|热歌榜|今日热歌|热歌|排行榜|榜单|top|charts?)$/i.test(text)) {
+    return { kind: "leaderboard" };
+  }
 
   const requestMatch = text.match(/^(?:点歌|来一首|来首|播放)\s*[:：]?\s*(.+)$/i);
   if (requestMatch?.[1]?.trim()) return { kind: "request", query: requestMatch[1].trim() };
@@ -67,7 +72,7 @@ export function helpText(isAdmin: boolean): string {
     "• 点歌 歌名 歌手",
     "• 点歌 网易云 歌名 / 点歌 QQ音乐 歌名",
     "• 直接发送 Spotify、网易云或 QQ 音乐单曲链接",
-    "• 当前 / 队列 / 我的点歌 / 我的ID / 状态 / 设备 / 帮助",
+    "• 当前 / 队列 / 我的点歌 / 点歌榜 / 我的ID / 状态 / 设备 / 帮助",
     "• 取消选择",
   ];
   lines.push("• 切歌");

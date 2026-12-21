@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("Install", "Uninstall", "Status")]
     [string]$Action,
-    [string]$TaskName = "DingBeatJukebox"
+    [string]$TaskName = "DingBeatJukebox",
+    [ValidateRange(0, 60)][int]$WatchdogMinutes = 5,
+    [switch]$EnsureSpotify
 )
 
 Set-StrictMode -Version Latest
@@ -30,13 +32,19 @@ if ($Action -eq "Status") {
         return
     }
     $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
+    $firstAction = @($task.Actions)[0]
+    $actionArgs = if ($null -ne $firstAction) { [string]$firstAction.Arguments } else { "" }
+    $triggerCount = @($task.Triggers).Count
     [pscustomobject]@{
         installed      = $true
         taskName       = $TaskName
         state          = [string]$task.State
         user           = $currentUser
         launcherPath   = $launcherPath
+        triggerCount   = $triggerCount
+        ensureSpotify  = ($actionArgs -match "-EnsureSpotify")
         lastRunTime    = if ($null -ne $info) { $info.LastRunTime } else { $null }
+        nextRunTime    = if ($null -ne $info) { $info.NextRunTime } else { $null }
         lastTaskResult = if ($null -ne $info) { $info.LastTaskResult } else { $null }
     } | ConvertTo-Json
     return
@@ -71,17 +79,20 @@ if ($Action -eq "Uninstall") {
 
 # Action -eq "Install"
 $powershellExe = (Get-Command powershell.exe -ErrorAction Stop).Source
-$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcherPath`""
+$spotifyFlag = if ($EnsureSpotify) { " -EnsureSpotify" } else { "" }
+$arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcherPath`"$spotifyFlag"
 
-if (-not $PSCmdlet.ShouldProcess($TaskName, "Register current-user logon scheduled task for $launcherPath")) {
+if (-not $PSCmdlet.ShouldProcess($TaskName, "Register current-user logon + watchdog scheduled task for $launcherPath")) {
     [pscustomobject]@{
-        action       = "Install"
-        taskName     = $TaskName
-        user         = $currentUser
-        execute      = $powershellExe
-        arguments    = $arguments
-        workingDir   = $repoRoot
-        willMutate   = $false
+        action          = "Install"
+        taskName        = $TaskName
+        user            = $currentUser
+        execute         = $powershellExe
+        arguments       = $arguments
+        workingDir      = $repoRoot
+        watchdogMinutes = $WatchdogMinutes
+        ensureSpotify   = [bool]$EnsureSpotify
+        willMutate      = $false
     } | ConvertTo-Json
     return
 }
@@ -90,7 +101,16 @@ $taskAction = New-ScheduledTaskAction `
     -Execute $powershellExe `
     -Argument $arguments `
     -WorkingDirectory $repoRoot
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+
+$triggers = @()
+$triggers += New-ScheduledTaskTrigger -AtLogOn -User $currentUser
+if ($WatchdogMinutes -gt 0) {
+    $triggers += New-ScheduledTaskTrigger `
+        -Once `
+        -At ((Get-Date).AddMinutes(1)) `
+        -RepetitionInterval (New-TimeSpan -Minutes $WatchdogMinutes)
+}
+
 $principal = New-ScheduledTaskPrincipal `
     -UserId $currentUser `
     -LogonType Interactive `
@@ -100,20 +120,22 @@ $settings = New-ScheduledTaskSettingsSet `
     -DontStopIfGoingOnBatteries `
     -MultipleInstances IgnoreNew `
     -StartWhenAvailable `
-    -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
 
 Register-ScheduledTask `
     -TaskName $TaskName `
     -Action $taskAction `
-    -Trigger $trigger `
+    -Trigger $triggers `
     -Principal $principal `
     -Settings $settings `
-    -Description "Start DingBeat Feishu/DingTalk to Spotify Jukebox on user logon" `
+    -Description "Start and keep DingBeat Feishu/DingTalk to Spotify Jukebox running on user logon" `
     -Force | Out-Null
 
 [pscustomobject]@{
-    installed    = $true
-    taskName     = $TaskName
-    user         = $currentUser
-    launcherPath = $launcherPath
+    installed       = $true
+    taskName        = $TaskName
+    user            = $currentUser
+    launcherPath    = $launcherPath
+    watchdogMinutes = $WatchdogMinutes
+    ensureSpotify   = [bool]$EnsureSpotify
 } | ConvertTo-Json

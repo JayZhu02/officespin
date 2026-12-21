@@ -36,14 +36,14 @@ Local browser ── React player ───────────────�
 - `点歌 网易云 <keywords>` and `点歌 QQ音乐 <keywords>` restrict a search to one source platform; standard NetEase Cloud Music and QQ Music single-track links are also supported
 - NetEase and QQ results are conservatively matched to Spotify by title, artist, album, and duration; if no trustworthy equivalent exists, DingBeat rejects the request instead of queuing an unrelated track with the same title
 - Successful requests report the expected queue position, requester display name, and an estimated wait based on the current track's remaining time and the tracks ahead
-- `我的点歌` (aliases: `我的`, `额度`) shows the user's three most recent requests, current position, and estimated wait
-- `当前`, `队列`, `状态`, `设备`, `取消选择`, and `帮助`; every user can also run `切歌` (Feishu card skip buttons include a native confirmation dialog and show `由 xxx 切到下一首`)
+- `我的点歌` (aliases: `我的`, `额度`) renders an interactive card showing the user's three most recent requests, queue position, and estimated wait; `点歌榜` (aliases: `热歌`, `排行榜`, `top`) renders a 24-hour top-tracks and top-requesters card
+- `当前`, `队列`, `状态`, `设备`, `取消选择`, and `帮助`; every user can also run `切歌` (Feishu card skip buttons include a native confirmation dialog and show `由 xxx 切到下一首`; optional non-admin cooldown via `SKIP_COOLDOWN_SECONDS`); Feishu cards include clickable Spotify track links
 - Administrator commands: `暂停`, `继续`, and `音量 35`
 - DingTalk and Feishu configurations are saved separately, with only one platform active at a time; switching connects the new platform first and keeps the old connection if the attempt fails
 - Feishu group messages must mention the bot by default, while direct messages can contain commands without a mention; `我的ID` returns the administrator ID for the active platform
 - Explicit tracks are filtered by default; there is no per-user request quota, while recent-track deduplication and serialized message processing remain enabled
 - Spotify OAuth tokens refresh automatically and are stored only in the local `data/` directory
-- Local web player with requester attribution, in-browser song search & add-to-queue (`GET /api/search`, `POST /api/queue/add`), recent 24-hour request history (`GET /api/history`), dedicated `/settings` administration page, device selection, playback controls, queue refresh, and `/health` endpoint
+- Local web player with requester attribution, in-browser song search with album covers & optional requester signature (`GET /api/search`, `POST /api/queue/add`), 24-hour request history with one-click requeue (`GET /api/history`), desktop shortcuts (`Space` play/pause, `ArrowRight` skip), dedicated `/settings` administration page, device selection, playback controls, queue refresh, and `/health` endpoint
 - App secrets and client secrets saved through the web UI are encrypted with Windows CurrentUser DPAPI; APIs report only whether a secret is configured and never return its plaintext
 - Spotify playback, queue, and device reads are cached for 5, 15, and 60 seconds respectively; concurrent reads are coalesced, and circuit breaking plus backoff protect upstream services and logs during outages
 - The DingTalk work queue holds up to 100 messages by default; overloaded messages are still acknowledged immediately, and a group receives at most one busy notice every 60 seconds
@@ -269,18 +269,18 @@ Soak summaries measure actual `jukebox-*.jsonl` growth, Spotify failure events, 
 
 ### Persistent operation on Windows
 
-#### Option 1: One-click current-user logon autostart (recommended for office desktops)
+#### Option 1: One-click current-user logon autostart + 5-minute watchdog (recommended for office desktops)
 
-Run `npm.cmd run build` once, then register a current-user Windows Scheduled Task (no UAC elevation required; single-instance check skips startup if port `3000` is already healthy):
+Run `npm.cmd run build` once, then register a current-user Windows Scheduled Task (no UAC elevation required; runs at logon and checks every 5 minutes, skipping immediately if port `3000` is healthy and reviving the server if it stopped):
 
 ```powershell
-# Register logon autostart
+# Register logon autostart + 5-minute watchdog (optionally pass -- -EnsureSpotify to launch Spotify desktop too)
 npm.cmd run ops:autostart:install
 
-# Inspect scheduled task status
+# Inspect scheduled task and watchdog status
 npm.cmd run ops:autostart:status
 
-# Manually start a single hidden background instance from the workspace root
+# Manually start a single hidden background instance from the workspace root (supports -EnsureSpotify)
 npm.cmd run ops:run-local
 
 # Remove logon autostart

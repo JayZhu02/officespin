@@ -16,6 +16,7 @@ import {
 import {
   buildCancelledCard,
   buildCurrentCard,
+  buildLeaderboardCard,
   buildNoticeCard,
   buildQueueCard,
   buildQueuedCard,
@@ -434,6 +435,16 @@ async function handleFeishuCardAction(
           return {
             toast: { type: "info", content: "已刷新当前播放" },
             card: { type: "raw", data: buildCurrentCard(reply) },
+          };
+        }
+        return { toast: { type: "info", content: reply.text } };
+      }
+      case "show_leaderboard": {
+        const reply = await jukebox.executeRich({ kind: "leaderboard" }, commandContext);
+        if (reply.kind === "leaderboard") {
+          return {
+            toast: { type: "info", content: "点歌榜已刷新" },
+            card: { type: "raw", data: buildLeaderboardCard(reply) },
           };
         }
         return { toast: { type: "info", content: reply.text } };

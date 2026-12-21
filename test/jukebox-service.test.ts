@@ -998,3 +998,69 @@ test("supports prefix-free Feishu search, 10-track pagination, help replies, and
   assert.equal(webQueued.requestedByName, "前台同事");
   assert.equal(queued.at(-1)?.id, "track-2");
 });
+
+test("enforces optional skip cooldown for regular users while allowing admins and renders leaderboard", async () => {
+  let now = 100_000;
+  let skipCalls = 0;
+  const spotify = {
+    async skipToNext() {
+      skipCalls += 1;
+    },
+  } as unknown as SpotifyClient;
+  const ledger = {
+    getLeaderboard() {
+      return {
+        totalRequests: 3,
+        topTracks: [
+          {
+            trackUri: "spotify:track:t1",
+            trackName: "晴天",
+            artists: "周杰伦",
+            count: 2,
+            lastRequestedAt: now,
+          },
+        ],
+        topRequesters: [{ requestedByName: "小林", count: 2 }],
+      };
+    },
+  } as unknown as RequestLedger;
+  const cooldownConfig = {
+    ...config,
+    policy: {
+      ...config.policy,
+      skipCooldownSeconds: 15,
+    },
+    feishu: {
+      adminUserIds: new Set(["ou_admin"]),
+    },
+  };
+  const service = new JukeboxService(spotify, ledger, cooldownConfig, { now: () => now });
+  const regular = { platform: "feishu" as const, userId: "ou_user", userName: "小林" };
+  const admin = { platform: "feishu" as const, userId: "ou_admin", userName: "管理员" };
+
+  await service.executeRich({ kind: "skip" }, regular);
+  assert.equal(skipCalls, 1);
+
+  now += 5_000;
+  await assert.rejects(
+    service.executeRich({ kind: "skip" }, regular),
+    (error: unknown) => error instanceof UserVisibleError && error.code === "SKIP_COOLDOWN",
+  );
+  assert.equal(skipCalls, 1);
+
+  // Admin bypasses skip cooldown.
+  await service.executeRich({ kind: "skip" }, admin);
+  assert.equal(skipCalls, 2);
+
+  // Regular user succeeds once cooldown expires.
+  now += 15_000;
+  await service.executeRich({ kind: "skip" }, regular);
+  assert.equal(skipCalls, 3);
+
+  const board = await service.executeRich({ kind: "leaderboard" }, regular);
+  assert.equal(board.kind, "leaderboard");
+  assert.equal(board.totalRequests, 3);
+  assert.match(board.text, /办公室点歌榜/);
+  assert.match(board.text, /晴天/);
+  assert.match(board.text, /小林/);
+});

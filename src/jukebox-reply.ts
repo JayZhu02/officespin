@@ -11,6 +11,12 @@ export interface QueueCardEntry {
   estimatedWaitMs: number | null;
 }
 
+export interface MineQueuedEntry {
+  position: number;
+  item: SpotifyPlayableItem;
+  estimatedWaitMs: number | null;
+}
+
 export type JukeboxReply =
   | {
       kind: "text";
@@ -60,6 +66,34 @@ export type JukeboxReply =
       kind: "cancelled";
       text: string;
       cancelled: boolean;
+    }
+  | {
+      kind: "mine";
+      text: string;
+      userName: string;
+      recentRequests: readonly {
+        trackUri: string;
+        trackName: string;
+        artists: string;
+        requestedAt: number;
+      }[];
+      queuedMatches: readonly MineQueuedEntry[];
+      queueUnavailable: boolean;
+    }
+  | {
+      kind: "leaderboard";
+      text: string;
+      totalRequests: number;
+      topTracks: readonly {
+        trackUri: string;
+        trackName: string;
+        artists: string;
+        count: number;
+      }[];
+      topRequesters: readonly {
+        requestedByName: string;
+        count: number;
+      }[];
     }
   | {
       kind: "help";
