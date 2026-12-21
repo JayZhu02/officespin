@@ -187,8 +187,8 @@ const adminSettings: AdminSettingsResponse = {
   bootstrap: {
     host: "127.0.0.1",
     port: 3000,
-    dataDir: "C:\\dingbeat\\data",
-    logDir: "C:\\dingbeat\\logs",
+    dataDir: "C:\\officespin\\data",
+    logDir: "C:\\officespin\\logs",
   },
   spotifyAuthorized: true,
 };

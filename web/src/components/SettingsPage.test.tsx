@@ -58,8 +58,8 @@ function settingsFixture(): AdminSettingsResponse {
     bootstrap: {
       host: "127.0.0.1",
       port: 3000,
-      dataDir: "C:\\dingbeat\\data",
-      logDir: "C:\\dingbeat\\logs",
+      dataDir: "C:\\officespin\\data",
+      logDir: "C:\\officespin\\logs",
     },
     runtime: {
       appVersion: "0.2.0",

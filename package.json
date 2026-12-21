@@ -1,24 +1,30 @@
 {
-  "name": "dingbeat-jukebox",
+  "name": "officespin",
   "version": "0.1.0",
   "private": true,
   "license": "MIT",
-  "description": "DingBeat: a DingTalk and Feishu jukebox with a local Web admin, multi-source music discovery, and Spotify Connect playback.",
+  "description": "OfficeSpin (办公唱机): a Feishu, DingTalk, and WeCom office jukebox with a local Web console, multi-platform music discovery, and Spotify Connect playback.",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/JayZhu02/dingbeat-jukebox.git"
+    "url": "git+https://github.com/JayZhu02/officespin.git"
   },
   "bugs": {
-    "url": "https://github.com/JayZhu02/dingbeat-jukebox/issues"
+    "url": "https://github.com/JayZhu02/officespin/issues"
   },
-  "homepage": "https://github.com/JayZhu02/dingbeat-jukebox#readme",
+  "homepage": "https://github.com/JayZhu02/officespin#readme",
   "keywords": [
-    "dingtalk",
     "feishu",
     "lark",
+    "dingtalk",
+    "wecom",
     "spotify",
     "netease-cloud-music",
     "qq-music",
+    "apple-music",
+    "kugou",
+    "kuwo",
+    "bilibili",
+    "youtube-music",
     "jukebox",
     "office-music",
     "web-admin"
@@ -59,6 +65,7 @@
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "1.71.1",
+    "@wecom/aibot-node-sdk": "^1.0.7",
     "axios": "^1.18.1",
     "dingtalk-stream": "2.1.6-beta.1",
     "dotenv": "^17.4.2",

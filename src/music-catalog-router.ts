@@ -6,8 +6,13 @@ import {
 } from "./chinese-music-matching.js";
 import { UserVisibleError } from "./errors.js";
 import {
+  AppleMusicCatalog,
+  BilibiliMusicCatalog,
+  KugouMusicCatalog,
+  KuwoMusicCatalog,
   NeteaseMusicCatalog,
   QqMusicCatalog,
+  YoutubeMusicCatalog,
   type ExternalCatalogTrack,
   type ExternalMusicCatalog,
 } from "./external-music-catalog.js";
@@ -51,6 +56,11 @@ export class MusicCatalogRouter implements MusicCatalogPort {
     this.catalogs = {
       netease: options.catalogs?.netease ?? new NeteaseMusicCatalog(),
       qq: options.catalogs?.qq ?? new QqMusicCatalog(),
+      apple: options.catalogs?.apple ?? new AppleMusicCatalog(),
+      kugou: options.catalogs?.kugou ?? new KugouMusicCatalog(),
+      kuwo: options.catalogs?.kuwo ?? new KuwoMusicCatalog(),
+      bilibili: options.catalogs?.bilibili ?? new BilibiliMusicCatalog(),
+      youtube: options.catalogs?.youtube ?? new YoutubeMusicCatalog(),
     };
   }
 
@@ -221,19 +231,60 @@ export class MusicCatalogRouter implements MusicCatalogPort {
 
 export function parseCatalogScopedQuery(value: string): CatalogScopedQuery | null {
   const input = value.trim();
-  const netease = input.match(
-    /^(?:\[?(?:网易云音乐|网易云|网易|163|netease)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
-  );
-  if (netease?.[1]?.trim()) return { provider: "netease", query: netease[1].trim() };
-
-  const qq = input.match(
-    /^(?:\[?(?:QQ\s*音乐|QQ|qqmusic)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
-  );
-  return qq?.[1]?.trim() ? { provider: "qq", query: qq[1].trim() } : null;
+  const patterns: Array<{ provider: ExternalMusicProvider; regex: RegExp }> = [
+    {
+      provider: "netease",
+      regex: /^(?:\[?(?:网易云音乐|网易云|网易|163|netease)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+    {
+      provider: "qq",
+      regex: /^(?:\[?(?:QQ\s*音乐|QQ|qqmusic)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+    {
+      provider: "apple",
+      regex: /^(?:\[?(?:Apple\s*Music|苹果音乐|apple|itunes)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+    {
+      provider: "kugou",
+      regex: /^(?:\[?(?:酷狗音乐|酷狗|kugou)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+    {
+      provider: "kuwo",
+      regex: /^(?:\[?(?:酷我音乐|酷我|kuwo)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+    {
+      provider: "bilibili",
+      regex: /^(?:\[?(?:B站音乐|B站|哔哩哔哩|bilibili|bili)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+    {
+      provider: "youtube",
+      regex: /^(?:\[?(?:YouTube\s*Music|YouTube|油管|ytm|yt)\]?)\s*(?:(?:[:：])\s*|\s+)(.+)$/i,
+    },
+  ];
+  for (const { provider, regex } of patterns) {
+    const match = input.match(regex);
+    if (match?.[1]?.trim()) return { provider, query: match[1].trim() };
+  }
+  return null;
 }
 
 export function providerLabel(provider: ExternalMusicProvider): string {
-  return provider === "netease" ? "网易云音乐" : "QQ 音乐";
+  switch (provider) {
+    case "netease":
+      return "网易云音乐";
+    case "qq":
+      return "QQ 音乐";
+    case "apple":
+      return "Apple Music";
+    case "kugou":
+      return "酷狗音乐";
+    case "kuwo":
+      return "酷我音乐";
+    case "bilibili":
+      return "B站音乐";
+    case "youtube":
+      return "YouTube Music";
+  }
 }
 
 function selectBestMatch(
@@ -276,7 +327,7 @@ function matchScore(source: ExternalCatalogTrack, candidate: SpotifyTrack): numb
     if (difference <= 4_000) durationScore = 25;
     else if (difference <= 12_000) durationScore = 10;
   }
-  if (!exactTitle && durationScore < 25) return Number.NEGATIVE_INFINITY;
+  if (!exactTitle && source.durationMs > 0 && durationScore < 25) return Number.NEGATIVE_INFINITY;
   score += durationScore;
   return score;
 }

@@ -1,31 +1,31 @@
 <p align="center">
-  <img src="./web/public/dingbeat-mark.svg" width="96" height="96" alt="DingBeat icon">
+  <img src="./web/public/officespin-mark.svg" width="96" height="96" alt="OfficeSpin icon">
 </p>
 
 <p align="center"><a href="./README.md">简体中文</a> · <strong>English</strong></p>
 
-<h1 align="center">DingBeat</h1>
+<h1 align="center">OfficeSpin</h1>
 
 <p align="center"><strong>Request in chat. Play on desktop.</strong></p>
-<p align="center">DingTalk / Feishu collaboration · Spotify / NetEase Cloud Music / QQ Music sources · Spotify Connect playback</p>
+<p align="center">Feishu / DingTalk / WeCom long-connection jukebox · 8 music discovery sources · Spotify Connect playback</p>
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-63DB8D.svg" alt="MIT License"></a>
 </p>
 
-DingBeat (叮歌台) is a local application designed to run on an office Windows playback computer. Coworkers can request songs in a DingTalk or Feishu group with messages such as `@bot 点歌 稻香 周杰伦`, choose NetEase Cloud Music or QQ Music as the request source, or paste a single-track link from any of the three supported music platforms. The application receives commands through official long-connection SDKs, applies conservative track matching, rate limits, deduplication, and content filtering, and then adds a trustworthy Spotify equivalent to a selected Spotify Connect device. The playback computer also hosts a dark web console for configuring the chat platform and Spotify, completing authorization, inspecting the queue, selecting devices, and controlling playback.
+OfficeSpin (办公唱机) is a local application designed to run on an office Windows playback computer. Coworkers can request songs in a **Feishu, DingTalk, or WeCom** group with messages such as `@bot 晴天 周杰伦`, search across **Spotify, Apple Music, NetEase Cloud Music, QQ Music, KuGou, KuWo, and Bilibili**, or paste single-track links from any of the 8 supported platforms (including **YouTube / YouTube Music**). The application receives commands through official WebSocket long-connection SDKs (no public server required), applies Simplified/Traditional Chinese & C-pop artist-alias matching, deduplication, and content filtering, and queues a trustworthy Spotify equivalent on a selected Spotify Connect device. The playback computer also hosts a dark web console with live queue, search, 24-hour charts, history, mood presets, device selection, and playback controls.
 
 The bot command vocabulary is currently Chinese. Command examples in this document are intentionally left untranslated so they can be copied and used as written.
 
 See [Brand and icon](./docs/brand.en.md) for the project name, icon rationale, and usage rules.
 
 ```text
-NetEase / QQ public metadata ── conservative matching ──┐
-DingTalk / Feishu @request-bot ── long connection ──────┤
-                                                        ├── Node console/API ── Spotify Web API
-Local browser ── React player ──────────────────────────┘                         │
-                                                                                  ▼
-                                                                       Spotify desktop app
+Apple Music / NetEase / QQ / KuGou / KuWo / Bilibili / YouTube ── matching ──┐
+Feishu / DingTalk / WeCom @request-bot ── official long connection ──────────┤
+                                                                             ├── Node console/API ── Spotify Web API
+Local browser ── React player (Queue / Search / History / Charts) ───────────┘                         │
+                                                                                                       ▼
+                                                                                            Spotify desktop app
 ```
 
 ## Implemented features
@@ -35,13 +35,13 @@ Local browser ── React player ───────────────�
 - Empty `@bot` mention on Feishu replies with a quick-help interactive card featuring an inline search form plus **Now Playing**, **Queue**, **Charts**, **Random**, and **Skip** buttons
 - **Optional vote-to-skip & now-playing announcements:** set `SKIP_VOTE_THRESHOLD=2` (or higher) to require N distinct non-admin votes before skipping, and `FEISHU_ANNOUNCE_NOW_PLAYING=true` to announce when a colleague's requested track starts playing in Feishu
 - `点歌 <title/artist/Spotify URL>` queues Spotify, NetEase, and QQ single-track links directly behind the current track; keyword requests on Feishu open the interactive search card first (DingTalk keeps high-confidence auto-queueing with five candidates on ambiguity)
-- `点歌 网易云 <keywords>` and `点歌 QQ音乐 <keywords>` restrict a search to one source platform; standard NetEase Cloud Music and QQ Music single-track links are also supported
-- NetEase and QQ results are conservatively matched to Spotify by title, artist, album, and duration; if no trustworthy equivalent exists, DingBeat rejects the request instead of queuing an unrelated track with the same title
+- `点歌 网易云/QQ音乐/Apple Music/酷狗/酷我/B站 <keywords>` restricts a search to one source platform; single-track URLs from **Spotify, Apple Music, NetEase Cloud Music, QQ Music, KuGou, KuWo, Bilibili (`BV` / `au`), and YouTube / YouTube Music** are supported directly
+- External results are conservatively matched to Spotify by title, artist, album, and duration; if no trustworthy equivalent exists, OfficeSpin rejects the request instead of queuing an unrelated track with the same title
 - Successful requests report the expected queue position, requester display name, and an estimated wait based on the current track's remaining time and the tracks ahead
 - `我的点歌` (aliases: `我的`, `额度`) renders an interactive card showing the user's three most recent requests, queue position, and estimated wait; `点歌榜` (aliases: `热歌`, `排行榜`, `top`) renders a 24-hour top-tracks and top-requesters card
 - `当前`, `队列`, `状态`, `设备`, `取消选择`, and `帮助`; every user can also run `切歌` (Feishu card skip buttons include a native confirmation dialog and show `由 xxx 切到下一首`; optional non-admin cooldown via `SKIP_COOLDOWN_SECONDS`); Feishu cards include clickable Spotify track links
 - Administrator commands: `暂停`, `继续`, and `音量 35`
-- DingTalk and Feishu configurations are saved separately, with only one platform active at a time; switching connects the new platform first and keeps the old connection if the attempt fails
+- Feishu, DingTalk, and WeCom configurations are saved separately, with only one platform active at a time; switching connects the new platform first and keeps the old connection if the attempt fails
 - Feishu group messages must mention the bot by default, while direct messages can contain commands without a mention; `我的ID` returns the administrator ID for the active platform
 - Explicit tracks are filtered by default; there is no per-user request quota, while recent-track deduplication and serialized message processing remain enabled
 - Spotify OAuth tokens refresh automatically and are stored only in the local `data/` directory
@@ -54,7 +54,7 @@ Local browser ── React player ───────────────�
 
 - Node.js **20.19 or later**; recent Node.js 22 and 24 LTS releases are also supported
 - A Spotify Premium account, a Spotify Developer application, and an online Spotify Connect device
-- A DingTalk internal enterprise application in Stream mode or a custom Feishu application using a long connection
+- A custom Feishu application (long connection), a DingTalk enterprise application (Stream mode), or a WeCom AI Bot (WebSocket long connection)
 - Outbound access from the playback computer to the Spotify API and the enabled chat platform's WebSocket service
 - When using Chinese music-platform sources, access to the public track-metadata endpoints at `music.163.com` and `c.y.qq.com`
 
@@ -73,11 +73,11 @@ Spotify limits its regular service to personal, non-commercial use and restricts
 3. Save the Client ID and Client Secret.
 4. Install and sign in to Spotify on the playback computer. It is helpful to play one track manually so the computer appears as an active device.
 
-Spotify Development Mode may restrict application ownership, Premium eligibility, and the number of authorized users. DingBeat only needs authorization for the office playback account.
+Spotify Development Mode may restrict application ownership, Premium eligibility, and the number of authorized users. OfficeSpin only needs authorization for the office playback account.
 
 ## 2. Prepare a chat bot
 
-DingTalk and Feishu can both be configured, but only one is active at runtime. You can switch safely later from `/settings`.
+Feishu, DingTalk, and WeCom can all be configured, with one active at runtime. You can switch safely later from `/settings`.
 
 ### DingTalk
 
@@ -89,7 +89,7 @@ DingTalk and Feishu can both be configured, but only one is active at runtime. Y
 
 Official reference: [DingTalk Stream bot tutorial](https://opensource.dingtalk.com/developerpedia/docs/explore/tutorials/stream/overview/).
 
-The project pins `dingtalk-stream@2.1.6-beta.1`. Although the upstream repository has a `v2.1.6` tag, npm does not currently provide an installable stable `2.1.6` package. The pinned npm release includes exponential backoff and concurrency protection for reconnect storms. DingBeat observes the SDK connection state and does not layer a second reconnect loop on top of it.
+The project pins `dingtalk-stream@2.1.6-beta.1`. Although the upstream repository has a `v2.1.6` tag, npm does not currently provide an installable stable `2.1.6` package. The pinned npm release includes exponential backoff and concurrency protection for reconnect storms. OfficeSpin observes the SDK connection state and does not layer a second reconnect loop on top of it.
 
 ### Feishu (default)
 
@@ -109,6 +109,12 @@ The project pins `dingtalk-stream@2.1.6-beta.1`. Although the upstream repositor
 
 The Feishu integration uses the official [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk). See the [official Feishu long-connection guide](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode) for platform configuration.
 
+### WeCom (WebSocket long connection)
+
+1. Create an **AI Bot** in the WeCom admin console and choose **API Mode -> Long Connection** (no public callback URL or AES key required).
+2. Save the **Bot ID** (`WECOM_BOT_ID`) and **Secret** (`WECOM_BOT_SECRET`).
+3. Add the bot to a group or DM it directly; powered by the official [`@wecom/aibot-node-sdk`](https://github.com/WecomTeam/aibot-node-sdk) with streaming Markdown replies, heartbeat, and automatic reconnect. Configure and test it directly from `/settings`.
+
 ## 3. Configure the environment
 
 Run the following commands in PowerShell:
@@ -120,7 +126,7 @@ npm.cmd ci
 
 There are two supported configuration paths:
 
-1. **Web settings (recommended):** leave credentials empty, start DingBeat, and open `http://127.0.0.1:3000/settings`. Enter DingTalk or Feishu and Spotify credentials, test the chat-platform connection, and then select **Save and enable**.
+1. **Web settings (recommended):** leave credentials empty, start OfficeSpin, and open `http://127.0.0.1:3000/settings`. Enter Feishu, DingTalk, or WeCom and Spotify credentials, test the chat-platform connection, and then select **Save and enable**.
 2. **Environment variables:** provide Spotify credentials and one set of DingTalk or Feishu credentials in `.env`. For example:
 
 ```dotenv
@@ -184,7 +190,7 @@ Search results are isolated by group and user. They remain valid for ten minutes
 
 ### Requesting from NetEase Cloud Music and QQ Music
 
-No NetEase or QQ account or cookie is required, and DingBeat does not retrieve, proxy, or cache audio from either platform. They act only as request sources: the server reads public track metadata and passes a high-confidence Spotify equivalent to Spotify Connect for playback.
+No account or cookie is required for external discovery sources, and OfficeSpin does not retrieve, proxy, or cache audio from third-party platforms. They act only as metadata sources: the server reads public track metadata and passes a high-confidence Spotify equivalent to Spotify Connect for playback.
 
 ```text
 @点歌机器人 点歌 网易云 晴天 周杰伦
@@ -195,7 +201,7 @@ No NetEase or QQ account or cookie is required, and DingBeat does not retrieve, 
 
 Supported single-track URLs include NetEase `music.163.com/song?id=...` and `y.music.163.com/m/song?id=...`, plus QQ Music `y.qq.com/n/ryqq/songDetail/...` and `i.y.qq.com/v8/playsong.html?songmid=...`. Playlists, albums, user pages, and short links without a track ID are not treated as single tracks.
 
-Playback still depends on the Spotify account's region, licensing, and Explicit-content policy. If a track exists only on NetEase or QQ Music and Spotify has no trustworthy equivalent, the bot reports that it cannot match the track. DingBeat does not bypass subscriptions or licensing restrictions to obtain audio.
+Playback still depends on the Spotify account's region, licensing, and Explicit-content policy. If a track has no trustworthy Spotify equivalent, the bot reports that it cannot match the track. OfficeSpin does not bypass subscriptions or licensing restrictions to obtain audio.
 
 ## Network-outage and synchronization behavior
 
@@ -303,7 +309,7 @@ You may also use an organization-approved PM2 or Windows service manager, but ke
 
 ## Local-access security boundary
 
-DingBeat is designed for one office Windows computer. Keep `SERVER_HOST=127.0.0.1`: the console must bind only to the loopback interface, not `0.0.0.0`, a LAN address, or a public address. The web administration page has no separate login because it is reachable only from the local computer. The service does not enable CORS, all write operations must be same-origin, Spotify tokens remain local, and secrets saved through the web UI are encrypted with Windows CurrentUser DPAPI.
+OfficeSpin is designed for one office Windows computer. Keep `SERVER_HOST=127.0.0.1`: the console must bind only to the loopback interface, not `0.0.0.0`, a LAN address, or a public address. The web administration page has no separate login because it is reachable only from the local computer. The service does not enable CORS, all write operations must be same-origin, Spotify tokens remain local, and secrets saved through the web UI are encrypted with Windows CurrentUser DPAPI.
 
 Do not expose ports `3000` or `3001` to a LAN or the internet through port forwarding, a reverse proxy, or router mapping. Any future multi-user web deployment must first add authentication, authorization, HTTPS, CSRF protection, secret management, and auditing rather than simply widening the bind address.
 
@@ -317,15 +323,15 @@ Do not expose ports `3000` or `3001` to a LAN or the internet through port forwa
 - **429 or synchronization failure:** check the UI countdown or `/health` value at `spotify.nextRetryAt`, then wait for the window to end. Do not run multiple instances against the same account. The refresh control does not bypass rate limits.
 - **Spotify is unreachable:** verify internet access. If a proxy is required, configure `SPOTIFY_PROXY_URL`; the proxy must support HTTP CONNECT. `SPOTIFY_NETWORK_FAILURE` is logged only for the first failure, ongoing outages are summarized every 60 seconds, and recovery records the outage duration and cumulative failure count.
 - **NetEase or QQ search is temporarily unavailable:** confirm that the playback computer can reach `music.163.com` and `c.y.qq.com`. These sources are queried only for matching commands or links and do not affect ordinary Spotify requests or player controls.
-- **The bot says that Spotify has no reliable match:** the source title or artist differs from Spotify candidates, or the version is unavailable in the Spotify account's region. Use a Spotify URL or another version. DingBeat will not automatically select a low-confidence track with the same title.
-- **The bot receives no messages:** confirm that the application is published, the bot is in the group, and the message mentions `@bot`. DingTalk requires Stream mode; Feishu requires a long connection and the `im.message.receive_v1` subscription. Check the active platform's status in `/health`. Logs contain only redacted connection state and never raw user, group, or message IDs.
-- **A secret saved through the web UI cannot be read:** confirm that DingBeat is still running on the same computer under the same Windows user who originally saved it. After changing users or moving computers, enter the credentials again in `/settings`.
+- **The bot says that Spotify has no reliable match:** the source title or artist differs from Spotify candidates, or the version is unavailable in the Spotify account's region. Use a Spotify URL or another version. OfficeSpin will not automatically select a low-confidence track with the same title.
+- **The bot receives no messages:** confirm that the application is published, the bot is in the group, and the message mentions `@bot`. DingTalk requires Stream mode; Feishu requires a long connection and `im.message.receive_v1`; WeCom requires AI Bot long-connection mode. Check the active platform's status in `/health`. Logs contain only redacted connection state and never raw user, group, or message IDs.
+- **A secret saved through the web UI cannot be read:** confirm that OfficeSpin is still running on the same computer under the same Windows user who originally saved it. After changing users or moving computers, enter the credentials again in `/settings`.
 - **The production page is blank or returns 404:** run `npm.cmd run build`, confirm that `web-dist/index.html` exists, and start the application from the project root.
 - **`dist/index.js` does not exist:** the production backend has not been built. Run `npm.cmd run build:server`; for a full release, run `npm.cmd run check`.
 - **Administrator commands are unavailable:** send `我的ID`, then add the returned ID to the corresponding platform's administrator list in the web settings. When using environment variables, set `DINGTALK_ADMIN_USER_IDS` or `FEISHU_ADMIN_USER_IDS` and restart. `切歌` does not require administrator permission.
 
 ## Open source and contributing
 
-DingBeat is released under the [MIT License](./LICENSE). Report ordinary problems through [Issues](https://github.com/JayZhu02/dingbeat-jukebox/issues), or follow [CONTRIBUTING.en.md](./CONTRIBUTING.en.md) to propose an improvement.
+OfficeSpin is released under the [MIT License](./LICENSE). Report ordinary problems through [Issues](https://github.com/JayZhu02/officespin/issues), or follow [CONTRIBUTING.en.md](./CONTRIBUTING.en.md) to propose an improvement.
 
-For security issues, follow [SECURITY.en.md](./SECURITY.en.md) and do not disclose vulnerability details or real credentials in a public issue. DingTalk, Feishu, and Spotify are third-party services integrated by this project; their trademarks, terms of service, and content licenses remain with their respective owners.
+For security issues, follow [SECURITY.en.md](./SECURITY.en.md) and do not disclose vulnerability details or real credentials in a public issue. Feishu, DingTalk, WeCom, and Spotify are third-party services integrated by this project; their trademarks, terms of service, and content licenses remain with their respective owners.

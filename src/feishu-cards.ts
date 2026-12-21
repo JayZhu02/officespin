@@ -933,8 +933,8 @@ export function buildHelpCard(
 ): FeishuCard2 {
   const lines = [
     "• **直接搜歌**：`@机器人 晴天 周杰伦`（或在下方输入框直接搜歌）",
-    "• **多源搜歌**：`点歌 网易云 歌名` / `点歌 QQ音乐 歌名`",
-    "• **单曲链接**：直接发送 Spotify、网易云或 QQ 音乐单曲链接（兼容富文本）",
+    "• **多源搜歌**：`点歌 网易云/QQ音乐/Apple Music/酷狗/酷我/B站 歌名`",
+    "• **单曲链接**：直接发 Spotify / 网易云 / QQ / Apple Music / 酷狗 / 酷我 / B站 / YouTube 链接",
     "• **歌单批量**：`来点轻音乐` / `午休歌单` / `歌单 <Spotify 歌单链接>`（一次入队 3 首）",
     "• **常用命令**：`当前` / `队列` / `切歌` / `我的点歌` / `点歌榜` / `随机` / `状态`",
   ];
@@ -1380,7 +1380,7 @@ function inlineSearchForm(): Record<string, unknown> {
 
 function sourceSwitchButtons(rawQuery: string): Record<string, unknown>[] {
   const scoped = parseCatalogScopedQuery(rawQuery);
-  const activeProvider: "spotify" | "netease" | "qq" = scoped?.provider ?? "spotify";
+  const activeProvider: string = scoped?.provider ?? "spotify";
   const baseQuery = (scoped?.query ?? rawQuery).trim();
   if (!baseQuery || /^https?:\/\//i.test(baseQuery) || baseQuery.startsWith("spotify:")) {
     return [];

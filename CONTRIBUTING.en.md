@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./CONTRIBUTING.md)
 
-Thank you for helping improve DingBeat. Before submitting code, understand the project's operating boundary: DingBeat is designed for one office Windows playback computer, and its web console binds to the loopback interface by default. It must not be exposed directly to a LAN or the internet.
+Thank you for helping improve OfficeSpin. Before submitting code, understand the project's operating boundary: OfficeSpin is designed for one office Windows playback computer, and its web console binds to the loopback interface by default. It must not be exposed directly to a LAN or the internet.
 
 ## Set up a development environment
 

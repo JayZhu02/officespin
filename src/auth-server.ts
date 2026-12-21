@@ -327,6 +327,9 @@ export class AuthServer {
       const feishu = activeChat?.platform === "feishu"
         ? botConnectionView(() => activeChat.state, "feishu")
         : null;
+      const wecom = activeChat?.platform === "wecom"
+        ? botConnectionView(() => activeChat.state, "wecom")
+        : null;
       const runtimeChatPlatforms = this.getChatPlatformStates?.();
       const chatPlatforms = runtimeChatPlatforms?.map((entry) => ({
         platform: entry.platform,
@@ -335,7 +338,7 @@ export class AuthServer {
         queuedMessages: entry.queuedMessages,
         droppedMessages: entry.droppedMessages,
         status: entry.status,
-      })) ?? [dingtalk, feishu].filter((entry) => entry !== null);
+      })) ?? [dingtalk, feishu, wecom].filter((entry) => entry !== null);
       const storage = storageHealthFor(this.requestLedger);
       const degraded = !spotifyAuthorized
         || syncIsDependencyDegraded(spotifySync)
@@ -366,6 +369,7 @@ export class AuthServer {
         },
         dingtalk,
         feishu,
+        wecom,
         chatPlatforms,
         storage,
         runtime: {
@@ -430,13 +434,13 @@ export class AuthServer {
       return;
     }
 
-    const chatAdminRoute = /^\/api\/admin\/chat-platforms\/(dingtalk|feishu)\/(test|activate)$/.exec(
+    const chatAdminRoute = /^\/api\/admin\/chat-platforms\/(dingtalk|feishu|wecom)\/(test|activate)$/.exec(
       url.pathname,
     );
     if (chatAdminRoute && this.adminSettings) {
       requireApiMethod(request, response, ["POST"]);
       assertSameOrigin(request);
-      const platform = chatAdminRoute[1] as "dingtalk" | "feishu";
+      const platform = chatAdminRoute[1] as "dingtalk" | "feishu" | "wecom";
       const action = chatAdminRoute[2];
       const body = await readJsonObject(request);
       if (action === "test") {
@@ -843,7 +847,7 @@ export class AuthServer {
       response,
       200,
       page(
-        "叮歌台",
+        "办公唱机",
         `<p class="status ${authorized ? "connected" : "disconnected"}">${escapeHtml(statusText)}</p>
          <p>${escapeHtml(explanation)}</p>
          <p><a class="button" href="/auth/spotify">${escapeHtml(action)}</a></p>`,

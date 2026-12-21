@@ -1,6 +1,6 @@
 import type { CommandContext } from "./jukebox-service.js";
 
-export type ChatPlatform = "dingtalk" | "feishu";
+export type ChatPlatform = "dingtalk" | "feishu" | "wecom";
 
 export type ChatConnectionStatus =
   | "stopped"

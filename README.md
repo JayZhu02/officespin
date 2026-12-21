@@ -1,29 +1,29 @@
 <p align="center">
-  <img src="./web/public/dingbeat-mark.svg" width="96" height="96" alt="叮歌台图标">
+  <img src="./web/public/officespin-mark.svg" width="96" height="96" alt="办公唱机图标">
 </p>
 
 <p align="center"><strong>简体中文</strong> · <a href="./README.en.md">English</a></p>
 
-<h1 align="center">叮歌台</h1>
+<h1 align="center">办公唱机（OfficeSpin）</h1>
 
 <p align="center"><strong>群里点歌，桌面开唱。</strong></p>
-<p align="center">钉钉 / 飞书协作点歌 · Spotify / 网易云 / QQ 音乐来源 · Spotify Connect 播放</p>
+<p align="center">飞书 / 钉钉 / 企业微信长连接点歌 · 8 大音乐平台搜歌与链接解析 · Spotify Connect 公放</p>
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-63DB8D.svg" alt="MIT 许可证"></a>
 </p>
 
-叮歌台（DingBeat）是一个运行在办公室 Windows 播放电脑上的本机应用：同事可以在钉钉或飞书群里 `@机器人 点歌 稻香 周杰伦`，也可以指定网易云/QQ 音乐或粘贴三家平台的单曲链接。应用通过官方长连接 SDK 接收命令，经曲目匹配、限流、去重和内容过滤后，将可信的 Spotify 对应版本加入指定 Spotify Connect 设备。播放电脑同时提供深色网页控制台，用于配置聊天平台与 Spotify、完成授权、查看队列、切换设备和控制播放。
+办公唱机（OfficeSpin）是一个运行在办公室 Windows 播放电脑上的本机应用：同事可以在**飞书、钉钉或企业微信**群里直接 `@机器人 晴天 周杰伦`，也可以指定 **Spotify、Apple Music、网易云音乐、QQ 音乐、酷狗音乐、酷我音乐、B站音乐/视频、YouTube / YouTube Music** 的来源或粘贴单曲链接。应用通过三大办公平台的官方 WebSocket 长连接 SDK 接收命令（无需公网服务器），经简繁/华语歌手别名匹配、限流、去重和内容过滤后，将可信的 Spotify 对应版本加入指定 Spotify Connect 设备。播放电脑同时提供深色网页控制台，用于配置聊天平台与 Spotify、搜索点歌、查看 24 小时点歌榜与最近点歌、切换设备和控制播放。
 
 项目的命名、图标含义和使用规范见[品牌与图标](./docs/brand.md)。
 
 ```text
-网易云 / QQ 音乐公开元数据 ── 保守曲目匹配 ──┐
-钉钉 / 飞书 @点歌机器人 ── 长连接 ──────────┤
-                                            ├── Node 控制台/API ── Spotify Web API
-本机浏览器 ── React 播放台 ──────────────────┘                         │
-                                                                     ▼
-                                                          Spotify 桌面客户端
+Apple Music / 网易云 / QQ / 酷狗 / 酷我 / B站 / YouTube 元数据 ── 保守曲目匹配 ──┐
+飞书 / 钉钉 / 企业微信 @点歌机器人 ── 官方长连接 SDK ────────────────────────────┤
+                                                                                 ├── Node 控制台/API ── Spotify Web API
+本机浏览器 ── React 播放台（队列 / 搜歌 / 历史 / 点歌榜）─────────────────────────┘                         │
+                                                                                                           ▼
+                                                                                                Spotify 桌面客户端
 ```
 
 ## 已实现
@@ -33,13 +33,13 @@
 - 空 `@机器人`：飞书群只 `@机器人` 不输入文字时，直接回复快捷帮助卡片（附「当前播放」「查看队列」「点歌榜」「随机一首」「切歌」按钮及卡片内搜歌框）
 - **可选投票切歌 & 开播播报**：`.env` 支持 `SKIP_VOTE_THRESHOLD`（设为 `2+` 需 N 位不同同事投票才切歌，管理员直切）及 `FEISHU_ANNOUNCE_NOW_PLAYING=true`（点播歌曲轮到播放时在原飞书群发送开播提醒卡片）
 - `点歌 <歌名/歌手/Spotify 链接>`：Spotify/网易云/QQ 单曲链接直接入队排到当前歌曲之后；飞书群关键词点歌会先弹出搜索结果卡片供选择（钉钉保持高置信自动入队，歧义结果转为 5 个候选）
-- `点歌 网易云 <关键词>`、`点歌 QQ音乐 <关键词>`：限定来源平台搜索；也支持直接发送网易云、QQ 音乐的标准单曲链接
-- 网易云/QQ 结果会按歌名、歌手、专辑和时长保守匹配 Spotify；找不到可信对应版本时明确拒绝，不会把同名歌曲误加入队列
+- `点歌 网易云/QQ音乐/Apple Music/酷狗/酷我/B站 <关键词>`：限定来源平台搜索；并支持直接发送 **Spotify、Apple Music、网易云、QQ 音乐、酷狗、酷我、B站（BV/au）与 YouTube / YouTube Music** 的单曲链接
+- 所有外部音乐来源均按歌名、歌手、专辑和时长保守匹配 Spotify；找不到可信对应版本时明确拒绝，不会把同名歌曲误加入队列
 - 入队成功后反馈预计第几首轮到，以及按当前曲目剩余时长和前方队列估算的等待分钟数；飞书卡片和网页播放台都会展示点歌人姓名
 - `我的点歌`（别名 `我的`、`额度`）：以交互卡片查看最近 3 首、当前排位和预计等待时间；`点歌榜`（别名 `热歌`、`排行榜`、`top`）以卡片展示最近 24 小时热门曲目与点歌达人
 - `当前`、`队列`、`状态`、`设备`、`取消选择`、`帮助`；所有人可用 `切歌`（飞书卡片上的「切歌」带二次确认防误触弹窗，并显示「由 xxx 切到下一首」；可通过 `SKIP_COOLDOWN_SECONDS` 可选开启非管理员切歌冷却）；飞书卡片曲目自动附带 Spotify 直达链接
 - 管理员命令：`暂停`、`继续`、`音量 35`
-- 钉钉与飞书配置分别保存，同一时间只启用一个平台；切换时先连接新平台，失败则保留旧连接
+- 飞书、钉钉与企业微信配置分别保存，同一时间只启用一个平台；切换时先连接新平台，失败则保留旧连接
 - 飞书群消息默认必须 `@机器人`，私聊可直接发送命令；使用 `我的ID` 可查询当前平台的管理员 ID
 - 默认过滤 Explicit 曲目，取消每人点歌数量限制，同时保留最近曲目去重和消息串行处理
 - Spotify OAuth 自动刷新；token 仅保存在本机 `data/`
@@ -52,7 +52,7 @@
 
 - Node.js **20.19 或更高版本**（也支持较新的 Node.js 22/24 LTS）
 - Spotify Premium 账号、Spotify Developer 应用和保持在线的 Spotify Connect 设备
-- 钉钉企业内部应用（Stream 模式）或飞书自建应用（长连接模式）
+- 飞书自建应用（长连接模式）、钉钉企业内部应用（Stream 模式）或企业微信智能机器人（WebSocket 长连接模式）
 - 播放电脑能够访问 Spotify API，以及所启用聊天平台的出站 WebSocket
 - 使用国内平台来源时，播放电脑还需要能够访问 `music.163.com` 和 `c.y.qq.com` 的公开歌曲元数据接口
 
@@ -109,6 +109,12 @@ Spotify Development Mode 对应用所有者、Premium 状态及授权用户数�
 > 交互卡片行为：在飞书群里直接发 `@机器人 晴天 周杰伦`（兼容富文本 `post` 消息），机器人会先秒回「🔎 正在搜歌…」占位卡再原地刷新为带「换一批（6-10）」与「改搜网易云 / 改搜QQ音乐」切源按钮的搜索卡片（取消按钮仅发起人或管理员可点）；空 `@机器人` 弹出的帮助卡片与队列/当前播放/点歌榜卡片底部均内嵌「卡片内搜歌框」，可置顶当群固定点歌台；`点歌榜` 与 `我的点歌` 卡片支持一键「再点」；`当前` 卡片带文本进度条及管理员「暂停/继续」「音量 ±10%」控台；如需防群刷屏可在 `.env` 开启 `FEISHU_REPLY_IN_THREAD=true`。
 
 飞书接入使用官方 [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk)；长连接配置可参考[飞书官方长连接模式说明](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode)。
+
+### 企业微信（WebSocket 长连接）
+
+1. 在企业微信管理后台创建 **智能机器人**，选择 **API 模式 → 使用长连接**，无需配置公网回调 URL 或加解密密钥。
+2. 记下机器人 **Bot ID**（对应 `WECOM_BOT_ID`）和 **Secret**（对应 `WECOM_BOT_SECRET`）。
+3. 将机器人拉入目标群聊或在单聊中发消息即可点歌；内置官方 [`@wecom/aibot-node-sdk`](https://github.com/WecomTeam/aibot-node-sdk) 实现流式 Markdown 回复、心跳保活与自动重连，可在 `/settings` 中填写并测试连接。
 
 ## 3. 配置环境
 
@@ -327,6 +333,6 @@ npm.cmd run ops:autostart:uninstall
 
 ## 开源与贡献
 
-叮歌台采用 [MIT License](./LICENSE) 开源。欢迎通过 [Issues](https://github.com/JayZhu02/dingbeat-jukebox/issues) 反馈问题，或按 [CONTRIBUTING.md](./CONTRIBUTING.md) 提交改进。
+办公唱机（OfficeSpin）采用 [MIT License](./LICENSE) 开源。欢迎通过 [Issues](https://github.com/JayZhu02/officespin/issues) 反馈问题，或按 [CONTRIBUTING.md](./CONTRIBUTING.md) 提交改进。
 
-发现安全问题时请遵循 [SECURITY.md](./SECURITY.md)，不要在公开 Issue 中披露漏洞细节或真实凭证。钉钉、飞书与 Spotify 是本项目集成的第三方服务，各自的商标、服务条款和内容许可仍归其权利人所有。
+发现安全问题时请遵循 [SECURITY.md](./SECURITY.md)，不要在公开 Issue 中披露漏洞细节或真实凭证。飞书、钉钉、企业微信与 Spotify 等是本项目集成的第三方服务，各自的商标、服务条款和内容许可仍归其权利人所有。

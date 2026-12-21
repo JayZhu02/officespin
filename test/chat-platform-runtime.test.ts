@@ -149,6 +149,7 @@ test("reports configured inactive platforms without creating connections", () =>
     [
       { platform: "dingtalk", configured: true, active: false, status: "stopped" },
       { platform: "feishu", configured: true, active: false, status: "stopped" },
+      { platform: "wecom", configured: false, active: false, status: "stopped" },
     ],
   );
 });

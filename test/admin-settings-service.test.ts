@@ -81,6 +81,11 @@ test("GET exposes only secret descriptors and never returns environment or store
       source: "web",
       environmentConfigured: false,
     },
+    "wecom.secret": {
+      configured: false,
+      source: "unset",
+      environmentConfigured: false,
+    },
     "spotify.clientSecret": {
       configured: true,
       source: "environment",
@@ -114,6 +119,11 @@ test("a complete PUT persists every editable field, increments revision, and app
       queueLimit: 321,
       busyCooldownSeconds: 17,
     },
+    wecom: {
+      botId: "aib_wecom",
+      allowDirectMessages: false,
+      adminUserIds: ["wecom-admin-1"],
+    },
     spotify: {
       clientId: "spotify-web-client",
       deviceName: "Office speaker",
@@ -132,6 +142,7 @@ test("a complete PUT persists every editable field, increments revision, and app
     secrets: {
       "dingtalk.clientSecret": { mode: "replace", value: "ding-web-secret" },
       "feishu.appSecret": { mode: "replace", value: "feishu-web-secret" },
+      "wecom.secret": { mode: "replace", value: "wecom-web-secret" },
       "spotify.clientSecret": { mode: "replace", value: "spotify-web-secret" },
     },
   });
@@ -148,6 +159,9 @@ test("a complete PUT persists every editable field, increments revision, and app
   assert.equal(applied[0]?.activeChatPlatform, "feishu");
   assert.equal(applied[0]?.dingtalk.clientSecret, "ding-web-secret");
   assert.equal(applied[0]?.feishu.appSecret, "feishu-web-secret");
+  assert.equal(applied[0]?.wecom.secret, "wecom-web-secret");
+  assert.equal(applied[0]?.wecom.botId, "aib_wecom");
+  assert.deepEqual(applied[0]?.wecom.adminUserIds, ["wecom-admin-1"]);
   assert.equal(applied[0]?.spotify.clientSecret, "spotify-web-secret");
   assert.equal(applied[0]?.dingtalk.busyReplyCooldownMs, 17_000);
   assert.deepEqual(applied[0]?.feishu.adminUserIds, ["ou_admin_a", "ou_admin_b"]);
@@ -456,6 +470,11 @@ function editableSettings(
       adminIds: [],
       queueLimit: 100,
       busyCooldownSeconds: 60,
+    },
+    wecom: overrides.wecom ?? {
+      botId: "",
+      allowDirectMessages: true,
+      adminUserIds: [],
     },
     spotify: overrides.spotify ?? {
       clientId: "",

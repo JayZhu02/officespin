@@ -63,7 +63,11 @@ export function Header({
       : "等待 Spotify 授权";
   const spotifyHealthy = authorized === true && (syncStatus === "fresh" || syncStatus === "recovered");
   const botHealthy = bot?.connected === true && !bot.reconnecting;
-  const botPlatformName = bot?.platform === "feishu" ? "飞书" : "钉钉";
+  const botPlatformName = bot?.platform === "feishu"
+    ? "飞书"
+    : bot?.platform === "wecom"
+      ? "企业微信"
+      : "钉钉";
   const botStatusText = bot === null
     ? "聊天平台未启动"
     : bot.reconnecting
@@ -102,14 +106,14 @@ export function Header({
         <a
           className="brand"
           href="/"
-          aria-label="叮歌台首页"
+          aria-label="办公唱机首页"
           onClick={(event) => interceptNavigation(event, "player")}
         >
           <span className="brand-mark" aria-hidden="true">
-            <img src="/dingbeat-mark.svg" alt="" width="38" height="38" />
+            <img src="/officespin-mark.svg" alt="" width="38" height="38" />
           </span>
           <span className="brand-copy">
-            <strong>叮歌台</strong>
+            <strong>办公唱机</strong>
           </span>
         </a>
 

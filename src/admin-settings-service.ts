@@ -21,6 +21,7 @@ import {
 export type AdminSecretField =
   | "dingtalk.clientSecret"
   | "feishu.appSecret"
+  | "wecom.secret"
   | "spotify.clientSecret";
 
 export type AdminSecretSource = "environment" | "web" | "unset";
@@ -50,6 +51,11 @@ export interface AdminEditableSettings {
     adminIds: string[];
     queueLimit: number;
     busyCooldownSeconds: number;
+  };
+  wecom?: {
+    botId: string;
+    allowDirectMessages: boolean;
+    adminUserIds: string[];
   };
   spotify: {
     clientId: string;
@@ -259,6 +265,10 @@ export class AdminSettingsService {
           view.feishu.appSecret,
           this.environment.feishu?.appSecret,
         ),
+        "wecom.secret": secretDescriptor(
+          view.wecom.secret,
+          this.environment.wecom?.secret,
+        ),
         "spotify.clientSecret": secretDescriptor(
           view.spotify.clientSecret,
           this.environment.spotify?.clientSecret,
@@ -313,11 +323,18 @@ function parseTestRequest(value: unknown): Omit<ParsedAdminUpdate, "revision"> {
 }
 
 function parseEditableSettings(value: unknown): AdminEditableSettings {
-  const root = exactObject(
-    value,
-    ["activeChatPlatform", "feishu", "dingtalk", "spotify", "requestPolicy"],
-    "settings",
-  );
+  const root = objectValue(value, "settings");
+  const allowedRoot = new Set(["activeChatPlatform", "feishu", "dingtalk", "wecom", "spotify", "requestPolicy"]);
+  for (const key of Object.keys(root)) {
+    if (!allowedRoot.has(key)) {
+      throw new AdminSettingsRequestError(`settings 字段不完整或包含未知字段。`);
+    }
+  }
+  for (const requiredKey of ["activeChatPlatform", "feishu", "dingtalk", "spotify", "requestPolicy"]) {
+    if (!(requiredKey in root)) {
+      throw new AdminSettingsRequestError(`settings 字段不完整或包含未知字段。`);
+    }
+  }
   const activeChatPlatform = chatPlatform(root.activeChatPlatform, "activeChatPlatform");
   const feishu = exactObject(
     root.feishu,
@@ -329,6 +346,13 @@ function parseEditableSettings(value: unknown): AdminEditableSettings {
     ["clientId", "adminIds", "queueLimit", "busyCooldownSeconds"],
     "dingtalk",
   );
+  const wecom = root.wecom === undefined
+    ? undefined
+    : exactObject(
+        root.wecom,
+        ["botId", "allowDirectMessages", "adminUserIds"],
+        "wecom",
+      );
   const spotify = exactObject(
     root.spotify,
     ["clientId", "deviceName", "proxyUrl"],
@@ -362,6 +386,18 @@ function parseEditableSettings(value: unknown): AdminEditableSettings {
         3_600,
       ),
     },
+    ...(wecom
+      ? {
+          wecom: {
+            botId: boundedString(wecom.botId, "wecom.botId", 512),
+            allowDirectMessages: booleanValue(
+              wecom.allowDirectMessages,
+              "wecom.allowDirectMessages",
+            ),
+            adminUserIds: identifierList(wecom.adminUserIds, "wecom.adminUserIds"),
+          },
+        }
+      : {}),
     spotify: {
       clientId: boundedString(spotify.clientId, "spotify.clientId", 512),
       deviceName: boundedString(spotify.deviceName, "spotify.deviceName", 256),
@@ -392,6 +428,7 @@ function parseSecretOperations(
   const allowed: AdminSecretField[] = [
     "dingtalk.clientSecret",
     "feishu.appSecret",
+    "wecom.secret",
     "spotify.clientSecret",
   ];
   for (const key of Object.keys(record)) {
@@ -438,6 +475,15 @@ function settingsPatchFor(settings: AdminEditableSettings): RuntimeSettingsOverr
       requireMention: replace(settings.feishu.requireMention),
       allowDirectMessages: replace(settings.feishu.allowDirectMessages),
     },
+    ...(settings.wecom
+      ? {
+          wecom: {
+            botId: optionalStringOverride(settings.wecom.botId),
+            adminUserIds: replace(settings.wecom.adminUserIds),
+            allowDirectMessages: replace(settings.wecom.allowDirectMessages),
+          },
+        }
+      : {}),
     spotify: {
       clientId: optionalStringOverride(settings.spotify.clientId),
       deviceName: optionalStringOverride(settings.spotify.deviceName),
@@ -457,6 +503,7 @@ function secretPatchFor(
   const patch: RuntimeSecretOverridesPatch = {};
   applySecretOperation(patch, "dingtalk", "clientSecret", operations["dingtalk.clientSecret"]);
   applySecretOperation(patch, "feishu", "appSecret", operations["feishu.appSecret"]);
+  applySecretOperation(patch, "wecom", "secret", operations["wecom.secret"]);
   applySecretOperation(patch, "spotify", "clientSecret", operations["spotify.clientSecret"]);
   return Object.keys(patch).length > 0 ? patch : undefined;
 }
@@ -510,6 +557,20 @@ function candidateRuntimeSettings(
       requireMention: settings.feishu.requireMention,
       allowDirectMessages: settings.feishu.allowDirectMessages,
     },
+    wecom: {
+      botId: settings.wecom ? (settings.wecom.botId || null) : current.wecom.botId,
+      secret: candidateSecret(
+        secrets["wecom.secret"],
+        current.wecom.secret,
+        environment.wecom?.secret,
+      ),
+      adminUserIds: settings.wecom ? settings.wecom.adminUserIds : current.wecom.adminUserIds,
+      maxQueuedMessages: current.wecom.maxQueuedMessages,
+      busyReplyCooldownMs: current.wecom.busyReplyCooldownMs,
+      allowDirectMessages: settings.wecom
+        ? settings.wecom.allowDirectMessages
+        : current.wecom.allowDirectMessages,
+    },
     spotify: {
       clientId: settings.spotify.clientId || null,
       clientSecret: candidateSecret(
@@ -558,6 +619,13 @@ export function chatConfiguration(
       requireMention: settings.feishu.requireMention,
       allowDirectMessages: settings.feishu.allowDirectMessages,
     },
+    wecom: {
+      botId: settings.wecom.botId,
+      secret: settings.wecom.secret,
+      maxQueuedMessages: settings.wecom.maxQueuedMessages,
+      busyReplyCooldownMs: settings.wecom.busyReplyCooldownMs,
+      allowDirectMessages: settings.wecom.allowDirectMessages,
+    },
   };
 }
 
@@ -575,6 +643,11 @@ function editableSettingsFrom(view: RuntimeSettingsView): AdminEditableSettings 
       adminIds: [...view.dingtalk.adminUserIds.value],
       queueLimit: view.dingtalk.maxQueuedMessages.value,
       busyCooldownSeconds: Math.round(view.dingtalk.busyReplyCooldownMs.value / 1_000),
+    },
+    wecom: {
+      botId: view.wecom.botId.value ?? "",
+      allowDirectMessages: view.wecom.allowDirectMessages.value,
+      adminUserIds: [...view.wecom.adminUserIds.value],
     },
     spotify: {
       clientId: view.spotify.clientId.value ?? "",
@@ -715,8 +788,8 @@ function booleanValue(value: unknown, field: string): boolean {
 }
 
 function chatPlatform(value: unknown, field: string): ChatPlatform {
-  if (value === "dingtalk" || value === "feishu") return value;
-  throw new AdminSettingsRequestError(`${field} 必须是 dingtalk 或 feishu。`);
+  if (value === "dingtalk" || value === "feishu" || value === "wecom") return value;
+  throw new AdminSettingsRequestError(`${field} 必须是 dingtalk、feishu 或 wecom。`);
 }
 
 function optionalStringOverride(value: string): RuntimeSettingOverride<string> {
@@ -728,7 +801,9 @@ function replace<T>(value: T): RuntimeSettingOverride<T> {
 }
 
 function platformLabel(platform: ChatPlatform): string {
-  return platform === "dingtalk" ? "钉钉" : "飞书";
+  if (platform === "dingtalk") return "钉钉";
+  if (platform === "wecom") return "企业微信";
+  return "飞书";
 }
 
 function safeErrorCode(error: unknown): string {

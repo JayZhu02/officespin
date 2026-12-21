@@ -34,8 +34,15 @@ import { Toast } from "./Toast";
 const secretFields: AdminSecretField[] = [
   "feishu.appSecret",
   "dingtalk.clientSecret",
+  "wecom.secret",
   "spotify.clientSecret",
 ];
+
+const DEFAULT_WECOM_SETTINGS = {
+  botId: "",
+  allowDirectMessages: true,
+  adminUserIds: [] as string[],
+};
 
 const keepSecrets = (): AdminSecretOperations => Object.fromEntries(
   secretFields.map((field) => [field, { mode: "keep" }]),
@@ -149,6 +156,18 @@ const validationErrorLocations: Record<string, ValidationErrorLocation> = {
     label: "钉钉配置",
     platform: "dingtalk",
   },
+  "wecom.botId": {
+    section: "integrations",
+    focusId: "wecom-bot-id",
+    label: "企业微信配置",
+    platform: "wecom",
+  },
+  "wecom.secret": {
+    section: "integrations",
+    focusId: "wecom-bot-secret-mode",
+    label: "企业微信配置",
+    platform: "wecom",
+  },
   "spotify.clientId": {
     section: "integrations",
     focusId: "spotify-client-id",
@@ -207,6 +226,14 @@ function validateSettings(
     if (!settings.dingtalk.clientId.trim()) errors["dingtalk.clientId"] = "请输入钉钉 Client ID";
     if (!secretAvailable("dingtalk.clientSecret")) {
       errors["dingtalk.clientSecret"] = "启用钉钉前需要配置 Client Secret";
+    }
+  }
+
+  if (checkedPlatform === "wecom") {
+    const wecom = settings.wecom ?? DEFAULT_WECOM_SETTINGS;
+    if (!wecom.botId.trim()) errors["wecom.botId"] = "请输入企业微信 Bot ID";
+    if (!secretAvailable("wecom.secret")) {
+      errors["wecom.secret"] = "启用企业微信前需要配置机器人 Secret";
     }
   }
 
@@ -291,6 +318,7 @@ export function SettingsPage() {
   const [secretOperations, setSecretOperations] = useState<AdminSecretOperations>(keepSecrets);
   const [feishuAdminText, setFeishuAdminText] = useState("");
   const [dingTalkAdminText, setDingTalkAdminText] = useState("");
+  const [wecomAdminText, setWecomAdminText] = useState("");
   const [showValidation, setShowValidation] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingPlatform, setTestingPlatform] = useState<ChatPlatformId | null>(null);
@@ -305,6 +333,7 @@ export function SettingsPage() {
     setSecretOperations(keepSecrets());
     setFeishuAdminText(asIdText(admin.data.settings.feishu.adminOpenIds));
     setDingTalkAdminText(asIdText(admin.data.settings.dingtalk.adminIds));
+    setWecomAdminText(asIdText(admin.data.settings.wecom?.adminUserIds ?? []));
     setShowValidation(false);
     setSpotifyExpanded(false);
   }, [admin.data]);
@@ -385,14 +414,22 @@ export function SettingsPage() {
           activeChatPlatform: platform,
           feishu: draft.feishu,
         }
-      : {
-          ...persisted,
-          activeChatPlatform: platform,
-          dingtalk: draft.dingtalk,
-        };
+      : platform === "wecom"
+        ? {
+            ...persisted,
+            activeChatPlatform: platform,
+            wecom: draft.wecom ?? DEFAULT_WECOM_SETTINGS,
+          }
+        : {
+            ...persisted,
+            activeChatPlatform: platform,
+            dingtalk: draft.dingtalk,
+          };
     const platformSecretField: AdminSecretField = platform === "feishu"
       ? "feishu.appSecret"
-      : "dingtalk.clientSecret";
+      : platform === "wecom"
+        ? "wecom.secret"
+        : "dingtalk.clientSecret";
     setTestingPlatform(platform);
     try {
       const result = await adminApi.testChatPlatform(platform, {
@@ -452,7 +489,7 @@ export function SettingsPage() {
           id: Date.now(),
           tone: restartMessage ? "error" : "success",
           message: restartMessage
-            ?? `${draft.activeChatPlatform === "feishu" ? "飞书" : "钉钉"}配置已保存并启用。`,
+            ?? `${draft.activeChatPlatform === "feishu" ? "飞书" : draft.activeChatPlatform === "wecom" ? "企业微信" : "钉钉"}配置已保存并启用。`,
         });
       } catch (reason) {
         if (reason instanceof ApiError && reason.code === "SETTINGS_REVISION_CONFLICT") {
@@ -494,6 +531,7 @@ export function SettingsPage() {
     setSecretOperations(keepSecrets());
     setFeishuAdminText(asIdText(baseline.feishu.adminOpenIds));
     setDingTalkAdminText(asIdText(baseline.dingtalk.adminIds));
+    setWecomAdminText(asIdText(baseline.wecom?.adminUserIds ?? []));
     setShowValidation(false);
   };
 
@@ -594,9 +632,13 @@ export function SettingsPage() {
 
             <fieldset className="platform-choice">
               <legend>当前聊天平台</legend>
-              {(["dingtalk", "feishu"] as const).map((platform) => {
+              {(["dingtalk", "feishu", "wecom"] as const).map((platform) => {
                 const status = platformState(platform);
-                const label = platform === "dingtalk" ? "钉钉" : "飞书";
+                const label = platform === "dingtalk"
+                  ? "钉钉"
+                  : platform === "wecom"
+                    ? "企业微信"
+                    : "飞书";
                 return (
                   <label
                     key={platform}
@@ -725,6 +767,99 @@ export function SettingsPage() {
                     />
                     <span aria-hidden="true" />
                     允许私聊点歌
+                  </label>
+                </div>
+              </div>
+            </div>
+            )}
+
+            {draft.activeChatPlatform === "wecom" && (
+            <div className="integration-group" aria-labelledby="wecom-heading">
+              <div className="integration-heading">
+                <div>
+                  <span className="integration-monogram">企</span>
+                  <div>
+                    <h3 id="wecom-heading">企业微信智能机器人</h3>
+                    <p>通过官方 WebSocket 长连接接收群聊与单聊点歌指令，无需公网回调地址。</p>
+                  </div>
+                </div>
+                <button
+                  className="secondary-action"
+                  type="button"
+                  disabled={testingPlatform !== null}
+                  onClick={() => void testPlatform("wecom")}
+                >
+                  {testingPlatform === "wecom"
+                    ? <LoaderCircle className="spin" size={15} aria-hidden="true" />
+                    : <TestTube2 size={15} aria-hidden="true" />}
+                  测试连接
+                </button>
+              </div>
+              <div className="settings-row">
+                <div><label htmlFor="wecom-bot-id">Bot ID</label><p>企业微信管理后台智能机器人（API 长连接模式）Bot ID。</p></div>
+                <div>
+                  <input
+                    id="wecom-bot-id"
+                    value={(draft.wecom ?? DEFAULT_WECOM_SETTINGS).botId}
+                    aria-invalid={Boolean(error("wecom.botId"))}
+                    placeholder="aib_xxxxxxxxxxxxxxxx"
+                    onChange={(event) => updateDraft((settings) => ({
+                      ...settings,
+                      wecom: { ...(settings.wecom ?? DEFAULT_WECOM_SETTINGS), botId: event.target.value },
+                    }))}
+                  />
+                  <FieldError message={error("wecom.botId")} />
+                </div>
+              </div>
+              <div className="settings-row secret-row">
+                <div><span>机器人 Secret</span><p>密钥仅写入服务端，不会回显。</p></div>
+                <SecretField
+                  id="wecom-bot-secret"
+                  label="企业微信 Secret"
+                  descriptor={descriptor("wecom.secret")}
+                  operation={operation("wecom.secret")}
+                  error={error("wecom.secret")}
+                  onChange={(value) => setSecret("wecom.secret", value)}
+                />
+              </div>
+              <div className="settings-row">
+                <div><label htmlFor="wecom-admin-ids">管理员 UserID</label><p>每行或逗号分隔，可执行管理命令。</p></div>
+                <div>
+                  <textarea
+                    id="wecom-admin-ids"
+                    rows={3}
+                    value={wecomAdminText}
+                    aria-invalid={Boolean(error("wecom.adminUserIds"))}
+                    placeholder="zhangsan"
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      setWecomAdminText(value);
+                      updateDraft((settings) => ({
+                        ...settings,
+                        wecom: { ...(settings.wecom ?? DEFAULT_WECOM_SETTINGS), adminUserIds: parseIds(value) },
+                      }));
+                    }}
+                  />
+                  <FieldError message={error("wecom.adminUserIds")} />
+                </div>
+              </div>
+              <div className="settings-row paired-toggles">
+                <div><span>消息范围</span><p>控制机器人在单聊会话中是否响应。</p></div>
+                <div>
+                  <label className="switch-control">
+                    <input
+                      type="checkbox"
+                      checked={(draft.wecom ?? DEFAULT_WECOM_SETTINGS).allowDirectMessages}
+                      onChange={(event) => updateDraft((settings) => ({
+                        ...settings,
+                        wecom: {
+                          ...(settings.wecom ?? DEFAULT_WECOM_SETTINGS),
+                          allowDirectMessages: event.target.checked,
+                        },
+                      }))}
+                    />
+                    <span aria-hidden="true" />
+                    允许单聊点歌
                   </label>
                 </div>
               </div>

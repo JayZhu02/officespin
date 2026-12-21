@@ -44,6 +44,8 @@ import { SettingsStore } from "./settings-store.js";
 import { SpotifyRuntime } from "./spotify-runtime.js";
 import { JsonlStructuredLogger, type StructuredLogLevel } from "./structured-logger.js";
 import { SpotifyTokenStore } from "./token-store.js";
+import type { WeComBotLogger, WeComLogMetadata } from "./wecom-bot.js";
+import { toWeComOutboundReply } from "./wecom-replies.js";
 
 let fatalLogger: JsonlStructuredLogger | undefined;
 const APP_VERSION = "0.1.0";
@@ -71,6 +73,7 @@ async function main(): Promise<void> {
   const ledgerLogger = loggerFor("ledger");
   const dingTalkStructuredLogger = loggerFor("dingtalk");
   const feishuStructuredLogger = loggerFor("feishu");
+  const wecomStructuredLogger = loggerFor("wecom");
   fatalLogger = appLogger;
   installSafeConsoleBridge(appLogger);
 
@@ -81,7 +84,8 @@ async function main(): Promise<void> {
   await settingsStore.initialize();
   let effectiveSettings = await settingsStore.resolveForRuntime();
   const feishuAdministration = { adminUserIds: new Set<string>() };
-  applyResolvedConfiguration(config, feishuAdministration, effectiveSettings);
+  const wecomAdministration = { adminUserIds: new Set<string>() };
+  applyResolvedConfiguration(config, feishuAdministration, wecomAdministration, effectiveSettings);
 
   const spotify = new SpotifyRuntime(
     config.spotify,
@@ -102,6 +106,7 @@ async function main(): Promise<void> {
     policy: config.policy,
     dingtalk: config.dingtalk,
     feishu: feishuAdministration,
+    wecom: wecomAdministration,
   }, {
     catalog,
     getChatState: () => chatRuntime?.getActiveState(),
@@ -110,6 +115,7 @@ async function main(): Promise<void> {
   chatRuntime = new ChatPlatformRuntime({
     dingtalkLogger: dingTalkLogger(dingTalkStructuredLogger),
     feishuLogger: feishuLogger(feishuStructuredLogger),
+    wecomLogger: wecomLogger(wecomStructuredLogger),
     logger: chatRuntimeLogger(appLogger),
     feishuReplyInThread: config.feishu?.replyInThread ?? false,
     feishuCoverProxyUrl: () => config.spotify.proxyUrl,
@@ -140,6 +146,30 @@ async function main(): Promise<void> {
           treatUnknownAsSearch: true,
         });
         return toDingTalkOutboundReply(reply);
+      } catch (error) {
+        return userMessage(error);
+      }
+    },
+    wecomPendingTextForMessage: (rawText) => {
+      const command = parseCommand(rawText);
+      if (command.kind === "request" || command.kind === "search" || command.kind === "playlist") {
+        return `🔎 正在为您检索「${command.query}」，请稍候…`;
+      }
+      if (
+        command.kind === "unknown"
+        && !/^(?:音量|volume)(?:\s|[:：]|$)/i.test(command.original)
+      ) {
+        return `🔎 正在为您检索「${command.original}」，请稍候…`;
+      }
+      return null;
+    },
+    wecomMessageHandler: async (rawText, context) => {
+      try {
+        const reply = await jukebox.executeRich(parseCommand(rawText), context, {
+          preferSearchCard: false,
+          treatUnknownAsSearch: true,
+        });
+        return toWeComOutboundReply(reply);
       } catch (error) {
         return userMessage(error);
       }
@@ -189,7 +219,7 @@ async function main(): Promise<void> {
     isSpotifyAuthorized: () => spotify.isAuthorized(),
     applyRuntimeSettings: async (settings) => {
       const nextSpotifyConfiguration = spotifyConfiguration(config, settings);
-      applyResolvedConfiguration(config, feishuAdministration, settings);
+      applyResolvedConfiguration(config, feishuAdministration, wecomAdministration, settings);
       effectiveSettings = settings;
       jukebox.refreshConfiguration();
       await spotify.reconfigure(nextSpotifyConfiguration);
@@ -362,6 +392,24 @@ function feishuLogger(logger: JsonlStructuredLogger): FeishuBotLogger {
   };
 }
 
+function wecomLogger(logger: JsonlStructuredLogger): WeComBotLogger {
+  const write = (
+    level: "info" | "warn" | "error",
+    message: string,
+    metadata: WeComLogMetadata = {},
+  ): void => {
+    const eventCode = typeof metadata.eventCode === "string"
+      ? metadata.eventCode
+      : "WECOM_UNSPECIFIED";
+    logger[level]({ ...metadata, eventCode, message });
+  };
+  return {
+    info: (message, metadata) => write("info", message, metadata),
+    warn: (message, metadata) => write("warn", message, metadata),
+    error: (message, metadata) => write("error", message, metadata),
+  };
+}
+
 function chatRuntimeLogger(logger: JsonlStructuredLogger): ChatPlatformRuntimeLogger {
   return {
     info: (event) => logger.info(event),
@@ -386,6 +434,7 @@ function spotifyConfiguration(
 function applyResolvedConfiguration(
   config: AppConfig,
   feishu: { adminUserIds: Set<string> },
+  wecom: { adminUserIds: Set<string> },
   settings: RuntimeSettings,
 ): void {
   config.dingtalk.clientId = settings.dingtalk.clientId ?? "";
@@ -394,6 +443,7 @@ function applyResolvedConfiguration(
   config.dingtalk.maxQueuedMessages = settings.dingtalk.maxQueuedMessages;
   config.dingtalk.busyReplyCooldownMs = settings.dingtalk.busyReplyCooldownMs;
   feishu.adminUserIds = new Set(settings.feishu.adminUserIds);
+  wecom.adminUserIds = new Set(settings.wecom.adminUserIds);
 
   Object.assign(config.spotify, spotifyConfiguration(config, settings));
   config.policy.allowExplicit = settings.policy.allowExplicit;

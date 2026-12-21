@@ -88,7 +88,7 @@ export type BotConnectionStatus =
   | "disconnected";
 
 export interface BotConnectionView {
-  platform?: "dingtalk" | "feishu";
+  platform?: "dingtalk" | "feishu" | "wecom";
   connected: boolean;
   reconnecting: boolean;
   queuedMessages: number;
@@ -148,6 +148,7 @@ export interface HealthResponse {
   };
   dingtalk: BotConnectionView | null;
   feishu?: BotConnectionView | null;
+  wecom?: BotConnectionView | null;
   chatPlatforms?: BotConnectionView[];
   storage: StorageHealthView;
   runtime: RuntimeInfoView;

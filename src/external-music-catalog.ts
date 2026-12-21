@@ -5,7 +5,7 @@ import type { ExternalMusicProvider } from "./spotify-types.js";
 
 const DEFAULT_TIMEOUT_MS = 8_000;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const USER_AGENT = "DingBeat/0.1 music-metadata-resolver";
+const USER_AGENT = "OfficeSpin/0.1 music-metadata-resolver";
 
 export interface ExternalCatalogTrack {
   provider: ExternalMusicProvider;
@@ -143,6 +143,261 @@ export class QqMusicCatalog implements ExternalMusicCatalog {
   }
 }
 
+export class AppleMusicCatalog implements ExternalMusicCatalog {
+  readonly provider = "apple" as const;
+  private readonly httpClient: CatalogHttpClient;
+  private readonly timeoutMs: number;
+
+  constructor(options: ExternalCatalogOptions = {}) {
+    this.httpClient = options.httpClient ?? defaultHttpClient;
+    this.timeoutMs = positiveTimeout(options.timeoutMs);
+  }
+
+  async searchTracks(query: string, limit: number): Promise<ExternalCatalogTrack[]> {
+    const normalized = query.trim();
+    if (!normalized) return [];
+    const url = new URL("/search", "https://itunes.apple.com");
+    url.search = new URLSearchParams({
+      term: normalized,
+      media: "music",
+      entity: "song",
+      limit: String(safeLimit(limit)),
+    }).toString();
+    const data = await this.request(url);
+    return arrayAt(asRecord(data), "results").map(toAppleTrack).filter(isTrack);
+  }
+
+  async getTrack(id: string): Promise<ExternalCatalogTrack | undefined> {
+    if (!/^\d{5,20}$/.test(id)) return undefined;
+    const url = new URL("/lookup", "https://itunes.apple.com");
+    url.search = new URLSearchParams({ id, entity: "song" }).toString();
+    const data = await this.request(url);
+    return arrayAt(asRecord(data), "results").map(toAppleTrack).find(isTrack);
+  }
+
+  private request(url: URL): Promise<unknown> {
+    return requestCatalogJson(
+      this.provider,
+      "Apple Music",
+      this.httpClient,
+      {
+        url: url.toString(),
+        headers: {
+          Accept: "application/json",
+          "User-Agent": USER_AGENT,
+        },
+        timeoutMs: this.timeoutMs,
+      },
+    );
+  }
+}
+
+export class KugouMusicCatalog implements ExternalMusicCatalog {
+  readonly provider = "kugou" as const;
+  private readonly httpClient: CatalogHttpClient;
+  private readonly timeoutMs: number;
+
+  constructor(options: ExternalCatalogOptions = {}) {
+    this.httpClient = options.httpClient ?? defaultHttpClient;
+    this.timeoutMs = positiveTimeout(options.timeoutMs);
+  }
+
+  async searchTracks(query: string, limit: number): Promise<ExternalCatalogTrack[]> {
+    const normalized = query.trim();
+    if (!normalized) return [];
+    const url = new URL("/api/v3/search/song", "https://mobilecdn.kugou.com");
+    url.search = new URLSearchParams({
+      format: "json",
+      keyword: normalized,
+      page: "1",
+      pagesize: String(safeLimit(limit)),
+    }).toString();
+    const data = await this.request(url);
+    const list = arrayAt(recordAt(asRecord(data), "data"), "info");
+    return list.map(toKugouSearchTrack).filter(isTrack);
+  }
+
+  async getTrack(id: string): Promise<ExternalCatalogTrack | undefined> {
+    const hash = id.trim().toUpperCase();
+    if (!/^[A-F0-9]{32}$/.test(hash)) return undefined;
+    const url = new URL("/app/i/getSongInfo.php", "https://m.kugou.com");
+    url.search = new URLSearchParams({ cmd: "playInfo", hash }).toString();
+    const data = await this.request(url);
+    return toKugouInfoTrack(data, hash) ?? undefined;
+  }
+
+  private request(url: URL): Promise<unknown> {
+    return requestCatalogJson(
+      this.provider,
+      "酷狗音乐",
+      this.httpClient,
+      {
+        url: url.toString(),
+        headers: {
+          Accept: "application/json",
+          Referer: "https://www.kugou.com/",
+          "User-Agent": USER_AGENT,
+        },
+        timeoutMs: this.timeoutMs,
+      },
+    );
+  }
+}
+
+export class KuwoMusicCatalog implements ExternalMusicCatalog {
+  readonly provider = "kuwo" as const;
+  private readonly httpClient: CatalogHttpClient;
+  private readonly timeoutMs: number;
+
+  constructor(options: ExternalCatalogOptions = {}) {
+    this.httpClient = options.httpClient ?? defaultHttpClient;
+    this.timeoutMs = positiveTimeout(options.timeoutMs);
+  }
+
+  async searchTracks(query: string, limit: number): Promise<ExternalCatalogTrack[]> {
+    const normalized = query.trim();
+    if (!normalized) return [];
+    const url = new URL("/r.s", "https://search.kuwo.cn");
+    url.search = new URLSearchParams({
+      all: normalized,
+      ft: "music",
+      rformat: "json",
+      encoding: "utf8",
+      rn: String(safeLimit(limit)),
+      pn: "0",
+      vipver: "1",
+    }).toString();
+    const raw = await this.request(url);
+    const parsed = parseLooseJson(raw);
+    return arrayAt(asRecord(parsed), "abslist").map(toKuwoSearchTrack).filter(isTrack);
+  }
+
+  async getTrack(id: string): Promise<ExternalCatalogTrack | undefined> {
+    if (!/^\d{1,20}$/.test(id)) return undefined;
+    const url = new URL("/newh5/singles/songinfoandlrc", "https://m.kuwo.cn");
+    url.search = new URLSearchParams({ musicId: id }).toString();
+    const data = await this.request(url);
+    const songInfo = recordAt(recordAt(asRecord(data), "data"), "songinfo");
+    return toKuwoDetailTrack(songInfo, id) ?? undefined;
+  }
+
+  private request(url: URL): Promise<unknown> {
+    return requestCatalogJson(
+      this.provider,
+      "酷我音乐",
+      this.httpClient,
+      {
+        url: url.toString(),
+        headers: {
+          Accept: "application/json",
+          Referer: "https://www.kuwo.cn/",
+          "User-Agent": USER_AGENT,
+        },
+        timeoutMs: this.timeoutMs,
+      },
+    );
+  }
+}
+
+export class BilibiliMusicCatalog implements ExternalMusicCatalog {
+  readonly provider = "bilibili" as const;
+  private readonly httpClient: CatalogHttpClient;
+  private readonly timeoutMs: number;
+
+  constructor(options: ExternalCatalogOptions = {}) {
+    this.httpClient = options.httpClient ?? defaultHttpClient;
+    this.timeoutMs = positiveTimeout(options.timeoutMs);
+  }
+
+  async searchTracks(query: string, limit: number): Promise<ExternalCatalogTrack[]> {
+    const normalized = query.trim();
+    if (!normalized) return [];
+    const url = new URL("/x/web-interface/search/type", "https://api.bilibili.com");
+    url.search = new URLSearchParams({
+      search_type: "video",
+      keyword: normalized,
+      page_size: String(safeLimit(limit)),
+      tids: "3",
+    }).toString();
+    const data = await this.request(url);
+    const items = arrayAt(recordAt(asRecord(data), "data"), "result");
+    return items.map(toBilibiliVideoTrack).filter(isTrack);
+  }
+
+  async getTrack(id: string): Promise<ExternalCatalogTrack | undefined> {
+    if (/^au\d{1,16}$/i.test(id)) {
+      const sid = id.slice(2);
+      const url = new URL("/audio/music-service-c/web/song/info", "https://www.bilibili.com");
+      url.search = new URLSearchParams({ sid }).toString();
+      const data = await this.request(url);
+      return toBilibiliAudioTrack(recordAt(asRecord(data), "data"), id.toLowerCase()) ?? undefined;
+    }
+    if (/^BV[0-9A-Za-z]{10}$/.test(id)) {
+      const url = new URL("/x/web-interface/view", "https://api.bilibili.com");
+      url.search = new URLSearchParams({ bvid: id }).toString();
+      const data = await this.request(url);
+      return toBilibiliVideoTrack(recordAt(asRecord(data), "data")) ?? undefined;
+    }
+    return undefined;
+  }
+
+  private request(url: URL): Promise<unknown> {
+    return requestCatalogJson(
+      this.provider,
+      "B站音乐",
+      this.httpClient,
+      {
+        url: url.toString(),
+        headers: {
+          Accept: "application/json",
+          Referer: "https://www.bilibili.com/",
+          "User-Agent": USER_AGENT,
+        },
+        timeoutMs: this.timeoutMs,
+      },
+    );
+  }
+}
+
+export class YoutubeMusicCatalog implements ExternalMusicCatalog {
+  readonly provider = "youtube" as const;
+  private readonly httpClient: CatalogHttpClient;
+  private readonly timeoutMs: number;
+
+  constructor(options: ExternalCatalogOptions = {}) {
+    this.httpClient = options.httpClient ?? defaultHttpClient;
+    this.timeoutMs = positiveTimeout(options.timeoutMs);
+  }
+
+  async searchTracks(_query: string, _limit: number): Promise<ExternalCatalogTrack[]> {
+    throw new UserVisibleError(
+      "YouTube / YouTube Music 请直接发送单曲或视频链接（如 https://music.youtube.com/watch?v=...）；关键词搜歌可直接发歌名或指定 Apple Music / 网易云 / QQ音乐 / 酷狗 / 酷我。",
+      "YOUTUBE_SEARCH_UNSUPPORTED",
+    );
+  }
+
+  async getTrack(id: string): Promise<ExternalCatalogTrack | undefined> {
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return undefined;
+    const watchUrl = `https://www.youtube.com/watch?v=${id}`;
+    const url = new URL("/oembed", "https://www.youtube.com");
+    url.search = new URLSearchParams({ url: watchUrl, format: "json" }).toString();
+    const data = await requestCatalogJson(
+      this.provider,
+      "YouTube Music",
+      this.httpClient,
+      {
+        url: url.toString(),
+        headers: {
+          Accept: "application/json",
+          "User-Agent": USER_AGENT,
+        },
+        timeoutMs: this.timeoutMs,
+      },
+    );
+    return toYoutubeTrack(asRecord(data), id) ?? undefined;
+  }
+}
+
 async function defaultHttpClient(request: CatalogHttpRequest): Promise<CatalogHttpResponse> {
   const response = await axios.request<unknown>({
     url: request.url,
@@ -168,14 +423,14 @@ async function requestCatalogJson(
   } catch (error) {
     throw new UserVisibleError(
       `暂时无法连接${label}，请稍后再试。`,
-      provider === "netease" ? "NETEASE_MUSIC_NETWORK" : "QQ_MUSIC_NETWORK",
+      `${provider.toUpperCase()}_MUSIC_NETWORK`,
       { cause: error },
     );
   }
   if (!Number.isInteger(response.status) || response.status < 200 || response.status >= 300) {
     throw new UserVisibleError(
       `${label}查询暂时失败（HTTP ${safeStatus(response.status)}），请稍后再试。`,
-      provider === "netease" ? "NETEASE_MUSIC_UPSTREAM" : "QQ_MUSIC_UPSTREAM",
+      `${provider.toUpperCase()}_MUSIC_UPSTREAM`,
     );
   }
   return response.data;
@@ -225,6 +480,252 @@ function toQqTrack(value: unknown): ExternalCatalogTrack | null {
     album,
     externalUrl: `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(id)}`,
   };
+}
+
+function toAppleTrack(value: unknown): ExternalCatalogTrack | null {
+  const track = asRecord(value);
+  if (track?.wrapperType && track.wrapperType !== "track") return null;
+  const id = identifier(track?.trackId);
+  const name = text(track?.trackName);
+  const artistRaw = text(track?.artistName);
+  if (!id || !name || !artistRaw) return null;
+  const artists = splitArtistNames(artistRaw);
+  if (artists.length === 0) return null;
+  const externalUrl = text(track?.trackViewUrl) ?? `https://music.apple.com/song/${encodeURIComponent(id)}`;
+  return {
+    provider: "apple",
+    id,
+    name,
+    durationMs: nonNegativeNumber(track?.trackTimeMillis),
+    artists,
+    album: text(track?.collectionName),
+    externalUrl,
+  };
+}
+
+function toKugouSearchTrack(value: unknown): ExternalCatalogTrack | null {
+  const track = asRecord(value);
+  const hash = text(track?.hash)?.toUpperCase();
+  const name = text(track?.songname ?? track?.songname_original);
+  const singerRaw = text(track?.singername);
+  if (!hash || !/^[A-F0-9]{32}$/.test(hash) || !name || !singerRaw) return null;
+  const artists = splitArtistNames(singerRaw);
+  if (artists.length === 0) return null;
+  return {
+    provider: "kugou",
+    id: hash,
+    name,
+    durationMs: nonNegativeNumber(track?.duration) * 1_000,
+    artists,
+    album: text(track?.album_name),
+    externalUrl: `https://www.kugou.com/song/#hash=${encodeURIComponent(hash)}`,
+  };
+}
+
+function toKugouInfoTrack(value: unknown, hash: string): ExternalCatalogTrack | null {
+  const track = asRecord(value);
+  const name = text(track?.songName ?? track?.fileName);
+  const singerRaw = text(track?.singerName ?? track?.choricSinger);
+  if (!name || !singerRaw) return null;
+  const artists = splitArtistNames(singerRaw);
+  if (artists.length === 0) return null;
+  return {
+    provider: "kugou",
+    id: hash,
+    name,
+    durationMs: nonNegativeNumber(track?.timeLength) * 1_000,
+    artists,
+    externalUrl: `https://www.kugou.com/song/#hash=${encodeURIComponent(hash)}`,
+  };
+}
+
+function toKuwoSearchTrack(value: unknown): ExternalCatalogTrack | null {
+  const track = asRecord(value);
+  const rawRid = text(track?.MUSICRID ?? track?.DC_TARGETID);
+  const id = rawRid?.replace(/^MUSIC_/i, "");
+  const name = text(track?.SONGNAME ?? track?.NAME);
+  const artistRaw = text(track?.ARTIST);
+  if (!id || !/^\d{1,20}$/.test(id) || !name || !artistRaw) return null;
+  const artists = splitArtistNames(artistRaw);
+  if (artists.length === 0) return null;
+  const durationSeconds = parseNumericField(track?.DURATION);
+  return {
+    provider: "kuwo",
+    id,
+    name,
+    durationMs: durationSeconds * 1_000,
+    artists,
+    album: text(track?.ALBUM),
+    externalUrl: `https://www.kuwo.cn/play_detail/${encodeURIComponent(id)}`,
+  };
+}
+
+function toKuwoDetailTrack(
+  value: Record<string, unknown> | undefined,
+  id: string,
+): ExternalCatalogTrack | null {
+  if (!value) return null;
+  const name = text(value.songName);
+  const artistRaw = text(value.artist);
+  if (!name || !artistRaw) return null;
+  const artists = splitArtistNames(artistRaw);
+  if (artists.length === 0) return null;
+  return {
+    provider: "kuwo",
+    id,
+    name,
+    durationMs: parseNumericField(value.duration) * 1_000,
+    artists,
+    album: text(value.album),
+    externalUrl: `https://www.kuwo.cn/play_detail/${encodeURIComponent(id)}`,
+  };
+}
+
+function toBilibiliAudioTrack(
+  value: Record<string, unknown> | undefined,
+  id: string,
+): ExternalCatalogTrack | null {
+  if (!value) return null;
+  const rawTitle = text(value.title);
+  const rawAuthor = text(value.author ?? value.uname);
+  if (!rawTitle) return null;
+  const parsed = parseVideoMusicTitle(rawTitle, rawAuthor);
+  if (!parsed) return null;
+  return {
+    provider: "bilibili",
+    id,
+    name: parsed.name,
+    durationMs: parseNumericField(value.duration) * 1_000,
+    artists: parsed.artists,
+    externalUrl: `https://www.bilibili.com/audio/${encodeURIComponent(id)}`,
+  };
+}
+
+function toBilibiliVideoTrack(value: unknown): ExternalCatalogTrack | null {
+  const item = asRecord(value);
+  const bvid = text(item?.bvid);
+  const rawTitle = text(item?.title);
+  const ownerName = text(asRecord(item?.owner)?.name ?? item?.author);
+  if (!bvid || !/^BV[0-9A-Za-z]{10}$/.test(bvid) || !rawTitle) return null;
+  const parsed = parseVideoMusicTitle(rawTitle, ownerName);
+  if (!parsed) return null;
+  const durationSeconds = typeof item?.duration === "string"
+    ? parseColonDurationSeconds(item.duration)
+    : parseNumericField(item?.duration);
+  return {
+    provider: "bilibili",
+    id: bvid,
+    name: parsed.name,
+    durationMs: durationSeconds * 1_000,
+    artists: parsed.artists,
+    externalUrl: `https://www.bilibili.com/video/${encodeURIComponent(bvid)}`,
+  };
+}
+
+function toYoutubeTrack(
+  value: Record<string, unknown> | undefined,
+  videoId: string,
+): ExternalCatalogTrack | null {
+  if (!value) return null;
+  const rawTitle = text(value.title);
+  const rawAuthor = text(value.author_name)?.replace(/\s*-\s*Topic$/i, "").trim();
+  if (!rawTitle) return null;
+  const parsed = parseVideoMusicTitle(rawTitle, rawAuthor);
+  if (!parsed) return null;
+  return {
+    provider: "youtube",
+    id: videoId,
+    name: parsed.name,
+    durationMs: 0,
+    artists: parsed.artists,
+    externalUrl: `https://music.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
+  };
+}
+
+/**
+ * Extracts canonical song title + artist(s) from video titles such as
+ * "周杰伦 - 晴天 (Official MV)", "【MV】陈奕迅《富士山下》", or YouTube Topic entries.
+ */
+export function parseVideoMusicTitle(
+  rawTitle: string,
+  fallbackAuthor?: string,
+): { name: string; artists: string[] } | null {
+  const cleaned = rawTitle
+    .replace(/【[^】]*(?:mv|pv|官方|高清|无损|纯享|现场|live|歌词|audio|video|music)[^】]*】/gi, " ")
+    .replace(/\[[^\]]*(?:mv|pv|official|audio|video|lyrics|hd|4k|hq)[^\]]*\]/gi, " ")
+    .replace(/\((?:official\s+)?(?:music\s+)?(?:video|audio|mv|lyric\s*video|hd|4k)\)/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+
+  // Pattern 1: "Artist《Title》" or "《Title》- Artist"
+  const bookTitleMatch = cleaned.match(/^([^《》]{1,40})《([^《》]{1,80})》/);
+  if (bookTitleMatch?.[1] && bookTitleMatch?.[2]) {
+    const artist = bookTitleMatch[1].replace(/[-—–/|·]+$/g, "").trim();
+    const title = bookTitleMatch[2].trim();
+    if (title && artist) {
+      return { name: title, artists: splitArtistNames(artist) };
+    }
+  }
+  const reverseBookMatch = cleaned.match(/《([^《》]{1,80})》\s*[-—–/|]\s*(.{1,40})$/);
+  if (reverseBookMatch?.[1] && reverseBookMatch?.[2]) {
+    return {
+      name: reverseBookMatch[1].trim(),
+      artists: splitArtistNames(reverseBookMatch[2]),
+    };
+  }
+
+  // Pattern 2: "Artist - Title"
+  const dashMatch = cleaned.match(/^(.{1,50}?)\s+[-—–]\s+(.{1,100})$/);
+  if (dashMatch?.[1] && dashMatch?.[2]) {
+    return {
+      name: dashMatch[2].trim(),
+      artists: splitArtistNames(dashMatch[1]),
+    };
+  }
+
+  // Pattern 3: fallback to channel/uploader name (e.g. YouTube Music "- Topic" or official artist channel)
+  const author = fallbackAuthor?.replace(/\s*(?:VEVO|Official|官方频道)$/i, "").trim();
+  if (author) {
+    return { name: cleaned, artists: splitArtistNames(author) };
+  }
+  return null;
+}
+
+function splitArtistNames(raw: string): string[] {
+  return raw
+    .split(/\s*(?:、|\/|&|＆|,|，|\bfeat\.?\b|\bft\.?\b|\bx\b)\s*/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function parseLooseJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    try {
+      return JSON.parse(value.replace(/'/g, "\""));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function parseNumericField(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, value);
+  if (typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value.trim())) {
+    return Math.max(0, Number(value.trim()));
+  }
+  return 0;
+}
+
+function parseColonDurationSeconds(value: string): number {
+  const parts = value.trim().split(":").map((part) => Number(part));
+  if (parts.some((num) => !Number.isFinite(num) || num < 0)) return 0;
+  if (parts.length === 2) return parts[0]! * 60 + parts[1]!;
+  if (parts.length === 3) return parts[0]! * 3600 + parts[1]! * 60 + parts[2]!;
+  return 0;
 }
 
 function safeLimit(value: number): number {

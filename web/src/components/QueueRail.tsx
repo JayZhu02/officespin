@@ -31,11 +31,14 @@ const MOOD_PRESET_CHIPS = [
   { label: "华语经典", query: "华语经典" },
 ] as const;
 
-const REQUESTER_NAME_STORAGE_KEY = "dingbeat.webRequesterName";
+const REQUESTER_NAME_STORAGE_KEY = "officespin.webRequesterName";
+const LEGACY_REQUESTER_NAME_STORAGE_KEY = "dingbeat.webRequesterName";
 
 function readStoredRequesterName(): string {
   try {
-    return window.localStorage.getItem(REQUESTER_NAME_STORAGE_KEY) ?? "";
+    return window.localStorage.getItem(REQUESTER_NAME_STORAGE_KEY)
+      ?? window.localStorage.getItem(LEGACY_REQUESTER_NAME_STORAGE_KEY)
+      ?? "";
   } catch {
     return "";
   }
@@ -318,7 +321,7 @@ export function QueueRail({
         : "接下来";
 
   const headerSubtitle = activeTab === "search"
-    ? "支持 Spotify、网易云/QQ 关键词及单曲链接"
+    ? "支持 Spotify、Apple Music、网易云、QQ、酷狗、酷我、B站、YouTube 链接与搜歌"
     : activeTab === "history"
       ? `最近 24 小时共 ${historyItems?.length ?? 0} 条记录`
       : activeTab === "leaderboard"
@@ -546,7 +549,7 @@ export function QueueRail({
                   type="search"
                   className="queue-search-input"
                   aria-label="搜索歌曲"
-                  placeholder="搜歌名/歌手，支持「网易云 歌名」或链接（按 / 快捷聚焦）"
+                  placeholder="搜歌名/歌手，支持「网易云/Apple Music/酷狗 歌名」或链接（按 / 聚焦）"
                   value={searchQuery}
                   onChange={(event) => setSearchQuery(event.target.value)}
                   onKeyDown={(event) => {
@@ -599,7 +602,7 @@ export function QueueRail({
                 <div className="queue-empty" role="status">
                   <Search size={32} strokeWidth={1.35} aria-hidden="true" />
                   <strong>搜一首想听的歌</strong>
-                  <p>输入歌名、歌手，或粘贴 Spotify / 网易云 / QQ 音乐单曲链接。</p>
+                  <p>输入歌名、歌手，或粘贴 Spotify / Apple Music / 网易云 / QQ / 酷狗 / 酷我 / B站 / YouTube 链接。</p>
                 </div>
               ) : searchResults.length === 0 ? (
                 <div className="queue-empty" role="status">

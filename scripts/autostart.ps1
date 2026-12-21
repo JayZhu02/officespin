@@ -3,7 +3,7 @@ param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("Install", "Uninstall", "Status")]
     [string]$Action,
-    [string]$TaskName = "DingBeatJukebox",
+    [string]$TaskName = "OfficeSpinJukebox",
     [ValidateRange(0, 60)][int]$WatchdogMinutes = 5,
     [switch]$EnsureSpotify
 )
@@ -128,7 +128,7 @@ Register-ScheduledTask `
     -Trigger $triggers `
     -Principal $principal `
     -Settings $settings `
-    -Description "Start and keep DingBeat Feishu/DingTalk to Spotify Jukebox running on user logon" `
+    -Description "Start and keep OfficeSpin (Feishu/DingTalk/WeCom to Spotify Jukebox) running on user logon" `
     -Force | Out-Null
 
 [pscustomobject]@{

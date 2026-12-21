@@ -202,7 +202,7 @@ function nullableBot(value: unknown): BotConnectionView | null {
   const source = record(value);
   const platform = source.platform === undefined
     ? undefined
-    : oneOf<"dingtalk" | "feishu">(source.platform, ["dingtalk", "feishu"]);
+    : oneOf<"dingtalk" | "feishu" | "wecom">(source.platform, ["dingtalk", "feishu", "wecom"]);
   return {
     ...(platform ? { platform } : {}),
     connected: boolean(source.connected),

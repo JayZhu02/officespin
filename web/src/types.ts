@@ -41,13 +41,14 @@ export type DeviceIssue = "no-device" | "select-device" | "offline" | "restricte
 
 export type AppView = "player" | "settings";
 
-export type ChatPlatformId = "dingtalk" | "feishu";
+export type ChatPlatformId = "dingtalk" | "feishu" | "wecom";
 
 export type SecretSource = "environment" | "web" | "unset";
 
 export type AdminSecretField =
   | "dingtalk.clientSecret"
   | "feishu.appSecret"
+  | "wecom.secret"
   | "spotify.clientSecret";
 
 export interface AdminSecretDescriptor {
@@ -76,6 +77,12 @@ export interface DingTalkAdminSettings {
   busyCooldownSeconds: number;
 }
 
+export interface WeComAdminSettings {
+  botId: string;
+  allowDirectMessages: boolean;
+  adminUserIds: string[];
+}
+
 export interface SpotifyAdminSettings {
   clientId: string;
   deviceName: string;
@@ -92,6 +99,7 @@ export interface AdminEditableSettings {
   activeChatPlatform: ChatPlatformId;
   feishu: FeishuAdminSettings;
   dingtalk: DingTalkAdminSettings;
+  wecom?: WeComAdminSettings;
   spotify: SpotifyAdminSettings;
   requestPolicy: RequestPolicyAdminSettings;
 }

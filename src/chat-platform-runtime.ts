@@ -16,6 +16,11 @@ import {
   type FeishuMessageHandler,
 } from "./feishu-bot.js";
 import type { FeishuCard2 } from "./feishu-cards.js";
+import {
+  WeComBot,
+  type WeComBotLogger,
+  type WeComMessageHandler,
+} from "./wecom-bot.js";
 
 export interface ChatPlatformRuntimeConfiguration {
   activeChatPlatform: ChatPlatform | null;
@@ -31,6 +36,13 @@ export interface ChatPlatformRuntimeConfiguration {
     maxQueuedMessages: number;
     busyReplyCooldownMs: number;
     requireMention: boolean;
+    allowDirectMessages: boolean;
+  };
+  wecom?: {
+    botId: string | null;
+    secret: string | null;
+    maxQueuedMessages: number;
+    busyReplyCooldownMs: number;
     allowDirectMessages: boolean;
   };
 }
@@ -60,8 +72,11 @@ export interface ChatPlatformRuntimeOptions {
   feishuPendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   feishuReplyInThread?: boolean;
   feishuCoverProxyUrl?: string | (() => string | undefined);
+  wecomMessageHandler?: WeComMessageHandler;
+  wecomPendingTextForMessage?: (rawText: string) => string | null;
   dingtalkLogger?: DingTalkBotLogger;
   feishuLogger?: FeishuBotLogger;
+  wecomLogger?: WeComBotLogger;
   logger?: ChatPlatformRuntimeLogger;
   botFactory?: (
     platform: ChatPlatform,
@@ -94,6 +109,30 @@ export class ChatPlatformRuntime {
             ? options.dingtalkMessageHandler
             : handler,
           logger: options.dingtalkLogger,
+        });
+      }
+      if (platform === "wecom") {
+        const settings = configuration.wecom ?? {
+          botId: null,
+          secret: null,
+          maxQueuedMessages: 100,
+          busyReplyCooldownMs: 60_000,
+          allowDirectMessages: true,
+        };
+        const isProductionHandler = handler === options.handler;
+        return new WeComBot({
+          botId: settings.botId ?? "",
+          secret: settings.secret ?? "",
+          maxQueuedMessages: settings.maxQueuedMessages,
+          busyReplyCooldownMs: settings.busyReplyCooldownMs,
+          allowDirectMessages: settings.allowDirectMessages,
+          pendingTextForMessage: isProductionHandler
+            ? options.wecomPendingTextForMessage
+            : undefined,
+          handler: isProductionHandler && options.wecomMessageHandler
+            ? options.wecomMessageHandler
+            : handler,
+          logger: options.wecomLogger,
         });
       }
       const settings = configuration.feishu;
@@ -155,7 +194,7 @@ export class ChatPlatformRuntime {
   getPlatformStates(
     configuration: ChatPlatformRuntimeConfiguration,
   ): ChatPlatformStatusView[] {
-    return (["dingtalk", "feishu"] as const).map((platform) => {
+    return (["dingtalk", "feishu", "wecom"] as const).map((platform) => {
       const bot = this.activeBot?.platform === platform ? this.activeBot : undefined;
       const state = bot?.connectionState ?? stoppedState();
       return {
@@ -302,6 +341,12 @@ function isConfigured(
       && configuration.dingtalk.clientSecret?.trim(),
     );
   }
+  if (platform === "wecom") {
+    return Boolean(
+      configuration.wecom?.botId?.trim()
+      && configuration.wecom?.secret?.trim(),
+    );
+  }
   return Boolean(
     configuration.feishu.appId?.trim()
     && configuration.feishu.appSecret?.trim(),
@@ -313,8 +358,12 @@ function assertConfigured(
   configuration: ChatPlatformRuntimeConfiguration,
 ): void {
   if (isConfigured(platform, configuration)) return;
-  const label = platform === "dingtalk" ? "钉钉" : "飞书";
-  const error = new Error(`${label} App ID/Secret 尚未完整配置。`);
+  const label = platform === "dingtalk"
+    ? "钉钉"
+    : platform === "wecom"
+      ? "企业微信"
+      : "飞书";
+  const error = new Error(`${label}机器人凭据尚未完整配置。`);
   error.name = "ChatPlatformConfigurationError";
   throw error;
 }
@@ -325,7 +374,9 @@ function configurationFingerprint(
 ): string {
   const value = platform === "dingtalk"
     ? configuration.dingtalk
-    : configuration.feishu;
+    : platform === "wecom"
+      ? configuration.wecom
+      : configuration.feishu;
   return JSON.stringify(value);
 }
 

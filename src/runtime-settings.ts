@@ -1,6 +1,6 @@
 export const RUNTIME_SETTINGS_SCHEMA_VERSION = 1 as const;
 
-export type ChatPlatform = "dingtalk" | "feishu";
+export type ChatPlatform = "dingtalk" | "feishu" | "wecom";
 export type RuntimeOverrideMode = "inherit" | "replace" | "clear";
 export type RuntimeSettingSource = "environment" | "stored" | "default" | "cleared";
 
@@ -27,6 +27,14 @@ export interface RuntimeSettings {
     requireMention: boolean;
     allowDirectMessages: boolean;
   };
+  wecom: {
+    botId: string | null;
+    secret: string | null;
+    adminUserIds: readonly string[];
+    maxQueuedMessages: number;
+    busyReplyCooldownMs: number;
+    allowDirectMessages: boolean;
+  };
   spotify: {
     clientId: string | null;
     clientSecret: string | null;
@@ -44,6 +52,7 @@ export interface RuntimeSettingsEnvironment {
   activeChatPlatform?: ChatPlatform | null;
   dingtalk?: Partial<RuntimeSettings["dingtalk"]>;
   feishu?: Partial<RuntimeSettings["feishu"]>;
+  wecom?: Partial<RuntimeSettings["wecom"]>;
   spotify?: Partial<RuntimeSettings["spotify"]>;
   policy?: Partial<RuntimeSettings["policy"]>;
 }
@@ -62,6 +71,13 @@ export interface RuntimeSettingsOverrides {
     maxQueuedMessages: RuntimeSettingOverride<number>;
     busyReplyCooldownMs: RuntimeSettingOverride<number>;
     requireMention: RuntimeSettingOverride<boolean>;
+    allowDirectMessages: RuntimeSettingOverride<boolean>;
+  };
+  wecom: {
+    botId: RuntimeSettingOverride<string>;
+    adminUserIds: RuntimeSettingOverride<readonly string[]>;
+    maxQueuedMessages: RuntimeSettingOverride<number>;
+    busyReplyCooldownMs: RuntimeSettingOverride<number>;
     allowDirectMessages: RuntimeSettingOverride<boolean>;
   };
   spotify: {
@@ -83,6 +99,9 @@ export interface RuntimeSecretOverrides {
   feishu: {
     appSecret: RuntimeSettingOverride<string>;
   };
+  wecom: {
+    secret: RuntimeSettingOverride<string>;
+  };
   spotify: {
     clientSecret: RuntimeSettingOverride<string>;
   };
@@ -92,6 +111,7 @@ export interface RuntimeSettingsOverridesPatch {
   activeChatPlatform?: RuntimeSettingOverride<ChatPlatform>;
   dingtalk?: Partial<RuntimeSettingsOverrides["dingtalk"]>;
   feishu?: Partial<RuntimeSettingsOverrides["feishu"]>;
+  wecom?: Partial<RuntimeSettingsOverrides["wecom"]>;
   spotify?: Partial<RuntimeSettingsOverrides["spotify"]>;
   policy?: Partial<RuntimeSettingsOverrides["policy"]>;
 }
@@ -99,6 +119,7 @@ export interface RuntimeSettingsOverridesPatch {
 export interface RuntimeSecretOverridesPatch {
   dingtalk?: Partial<RuntimeSecretOverrides["dingtalk"]>;
   feishu?: Partial<RuntimeSecretOverrides["feishu"]>;
+  wecom?: Partial<RuntimeSecretOverrides["wecom"]>;
   spotify?: Partial<RuntimeSecretOverrides["spotify"]>;
 }
 
@@ -140,6 +161,14 @@ export interface RuntimeSettingsView {
     requireMention: RuntimeValueView<boolean>;
     allowDirectMessages: RuntimeValueView<boolean>;
   };
+  wecom: {
+    botId: RuntimeValueView<string | null>;
+    secret: RuntimeSecretView;
+    adminUserIds: RuntimeValueView<readonly string[]>;
+    maxQueuedMessages: RuntimeValueView<number>;
+    busyReplyCooldownMs: RuntimeValueView<number>;
+    allowDirectMessages: RuntimeValueView<boolean>;
+  };
   spotify: {
     clientId: RuntimeValueView<string | null>;
     clientSecret: RuntimeSecretView;
@@ -169,6 +198,14 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
     maxQueuedMessages: 100,
     busyReplyCooldownMs: 60_000,
     requireMention: true,
+    allowDirectMessages: true,
+  },
+  wecom: {
+    botId: null,
+    secret: null,
+    adminUserIds: [],
+    maxQueuedMessages: 100,
+    busyReplyCooldownMs: 60_000,
     allowDirectMessages: true,
   },
   spotify: {
@@ -214,6 +251,13 @@ export function createInheritedRuntimeSettingsOverrides(): RuntimeSettingsOverri
       requireMention: inherit(),
       allowDirectMessages: inherit(),
     },
+    wecom: {
+      botId: inherit(),
+      adminUserIds: inherit(),
+      maxQueuedMessages: inherit(),
+      busyReplyCooldownMs: inherit(),
+      allowDirectMessages: inherit(),
+    },
     spotify: {
       clientId: inherit(),
       deviceName: inherit(),
@@ -231,6 +275,7 @@ export function createInheritedRuntimeSecretOverrides(): RuntimeSecretOverrides 
   return {
     dingtalk: { clientSecret: inherit() },
     feishu: { appSecret: inherit() },
+    wecom: { secret: inherit() },
     spotify: { clientSecret: inherit() },
   };
 }
@@ -242,12 +287,15 @@ export function runtimeSettingsEnvironmentFromProcessEnv(
   const dingtalkClientSecret = optionalString(env.DINGTALK_CLIENT_SECRET);
   const feishuAppId = optionalString(env.FEISHU_APP_ID);
   const feishuAppSecret = optionalString(env.FEISHU_APP_SECRET);
+  const wecomBotId = optionalString(env.WECOM_BOT_ID);
+  const wecomSecret = optionalString(env.WECOM_BOT_SECRET);
 
   return compactEnvironment({
     activeChatPlatform: readActivePlatform(
       env.ACTIVE_CHAT_PLATFORM,
       Boolean(dingtalkClientId || dingtalkClientSecret),
       Boolean(feishuAppId || feishuAppSecret),
+      Boolean(wecomBotId || wecomSecret),
     ),
     dingtalk: {
       clientId: dingtalkClientId,
@@ -284,6 +332,25 @@ export function runtimeSettingsEnvironmentFromProcessEnv(
         "FEISHU_ALLOW_DIRECT_MESSAGES",
       ),
     },
+    wecom: {
+      botId: wecomBotId,
+      secret: wecomSecret,
+      adminUserIds: optionalCsv(env.WECOM_ADMIN_USER_IDS),
+      maxQueuedMessages: optionalInteger(
+        env.WECOM_MAX_QUEUED_MESSAGES,
+        "WECOM_MAX_QUEUED_MESSAGES",
+        1,
+        10_000,
+      ),
+      busyReplyCooldownMs: optionalSecondsAsMilliseconds(
+        env.WECOM_BUSY_REPLY_COOLDOWN_SECONDS,
+        "WECOM_BUSY_REPLY_COOLDOWN_SECONDS",
+      ),
+      allowDirectMessages: optionalBoolean(
+        env.WECOM_ALLOW_DIRECT_MESSAGES,
+        "WECOM_ALLOW_DIRECT_MESSAGES",
+      ),
+    },
     spotify: {
       clientId: optionalString(env.SPOTIFY_CLIENT_ID),
       clientSecret: optionalString(env.SPOTIFY_CLIENT_SECRET),
@@ -310,9 +377,13 @@ export function runtimeSettingsEnvironmentFromProcessEnv(
 
 export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOverrides {
   const root = objectAt(value, "settings");
-  assertKeys(root, ["activeChatPlatform", "dingtalk", "feishu", "spotify", "policy"], "settings");
+  assertKnownKeys(root, ["activeChatPlatform", "dingtalk", "feishu", "wecom", "spotify", "policy"], "settings");
+  for (const requiredKey of ["activeChatPlatform", "dingtalk", "feishu", "spotify", "policy"]) {
+    if (!Object.hasOwn(root, requiredKey)) throw invalid(`settings.${requiredKey}`, "缺少该字段。");
+  }
   const dingtalk = objectAt(root.dingtalk, "settings.dingtalk");
   const feishu = objectAt(root.feishu, "settings.feishu");
+  const wecomRaw = root.wecom === undefined ? undefined : objectAt(root.wecom, "settings.wecom");
   const spotify = objectAt(root.spotify, "settings.spotify");
   const policy = objectAt(root.policy, "settings.policy");
   assertKeys(
@@ -332,6 +403,19 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
     ],
     "settings.feishu",
   );
+  if (wecomRaw) {
+    assertKeys(
+      wecomRaw,
+      [
+        "botId",
+        "adminUserIds",
+        "maxQueuedMessages",
+        "busyReplyCooldownMs",
+        "allowDirectMessages",
+      ],
+      "settings.wecom",
+    );
+  }
   assertKeys(spotify, ["clientId", "deviceName", "proxyUrl"], "settings.spotify");
   assertKeys(
     policy,
@@ -391,6 +475,31 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
         (entry) => parseBoolean(entry, "feishu.allowDirectMessages"),
       ),
     },
+    wecom: wecomRaw
+      ? {
+          botId: parseOverride(wecomRaw.botId, "wecom.botId", parseIdentifier),
+          adminUserIds: parseOverride(
+            wecomRaw.adminUserIds,
+            "wecom.adminUserIds",
+            parseAdminUserIds,
+          ),
+          maxQueuedMessages: parseOverride(
+            wecomRaw.maxQueuedMessages,
+            "wecom.maxQueuedMessages",
+            (entry) => parseInteger(entry, "wecom.maxQueuedMessages", 1, 10_000),
+          ),
+          busyReplyCooldownMs: parseOverride(
+            wecomRaw.busyReplyCooldownMs,
+            "wecom.busyReplyCooldownMs",
+            (entry) => parseInteger(entry, "wecom.busyReplyCooldownMs", 1_000, 3_600_000),
+          ),
+          allowDirectMessages: parseOverride(
+            wecomRaw.allowDirectMessages,
+            "wecom.allowDirectMessages",
+            (entry) => parseBoolean(entry, "wecom.allowDirectMessages"),
+          ),
+        }
+      : createInheritedRuntimeSettingsOverrides().wecom,
     spotify: {
       clientId: parseOverride(spotify.clientId, "spotify.clientId", parseIdentifier),
       deviceName: parseOverride(spotify.deviceName, "spotify.deviceName", (entry) =>
@@ -417,12 +526,17 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
 
 export function parseRuntimeSecretOverrides(value: unknown): RuntimeSecretOverrides {
   const root = objectAt(value, "secrets");
-  assertKeys(root, ["dingtalk", "feishu", "spotify"], "secrets");
+  assertKnownKeys(root, ["dingtalk", "feishu", "wecom", "spotify"], "secrets");
+  for (const requiredKey of ["dingtalk", "feishu", "spotify"]) {
+    if (!Object.hasOwn(root, requiredKey)) throw invalid(`secrets.${requiredKey}`, "缺少该字段。");
+  }
   const dingtalk = objectAt(root.dingtalk, "secrets.dingtalk");
   const feishu = objectAt(root.feishu, "secrets.feishu");
+  const wecomRaw = root.wecom === undefined ? undefined : objectAt(root.wecom, "secrets.wecom");
   const spotify = objectAt(root.spotify, "secrets.spotify");
   assertKeys(dingtalk, ["clientSecret"], "secrets.dingtalk");
   assertKeys(feishu, ["appSecret"], "secrets.feishu");
+  if (wecomRaw) assertKeys(wecomRaw, ["secret"], "secrets.wecom");
   assertKeys(spotify, ["clientSecret"], "secrets.spotify");
 
   return {
@@ -436,6 +550,11 @@ export function parseRuntimeSecretOverrides(value: unknown): RuntimeSecretOverri
     feishu: {
       appSecret: parseOverride(feishu.appSecret, "feishu.appSecret", parseSecret),
     },
+    wecom: wecomRaw
+      ? {
+          secret: parseOverride(wecomRaw.secret, "wecom.secret", parseSecret),
+        }
+      : { secret: inherit() },
     spotify: {
       clientSecret: parseOverride(
         spotify.clientSecret,
@@ -455,6 +574,7 @@ export function mergeRuntimeSettingsOverrides(
     activeChatPlatform: normalized.activeChatPlatform ?? current.activeChatPlatform,
     dingtalk: { ...current.dingtalk, ...normalized.dingtalk },
     feishu: { ...current.feishu, ...normalized.feishu },
+    wecom: { ...current.wecom, ...normalized.wecom },
     spotify: { ...current.spotify, ...normalized.spotify },
     policy: { ...current.policy, ...normalized.policy },
   };
@@ -468,6 +588,7 @@ export function mergeRuntimeSecretOverrides(
   return {
     dingtalk: { ...current.dingtalk, ...normalized.dingtalk },
     feishu: { ...current.feishu, ...normalized.feishu },
+    wecom: { ...current.wecom, ...normalized.wecom },
     spotify: { ...current.spotify, ...normalized.spotify },
   };
 }
@@ -509,6 +630,14 @@ export function createRuntimeSettingsView(
       busyReplyCooldownMs: resolved.views.feishu.busyReplyCooldownMs,
       requireMention: resolved.views.feishu.requireMention,
       allowDirectMessages: resolved.views.feishu.allowDirectMessages,
+    },
+    wecom: {
+      botId: resolved.views.wecom.botId,
+      secret: secretView(resolved.views.wecom.secret),
+      adminUserIds: resolved.views.wecom.adminUserIds,
+      maxQueuedMessages: resolved.views.wecom.maxQueuedMessages,
+      busyReplyCooldownMs: resolved.views.wecom.busyReplyCooldownMs,
+      allowDirectMessages: resolved.views.wecom.allowDirectMessages,
     },
     spotify: {
       clientId: resolved.views.spotify.clientId,
@@ -594,6 +723,36 @@ function buildResolvedViews(
     environment.feishu?.allowDirectMessages,
     DEFAULT_RUNTIME_SETTINGS.feishu.allowDirectMessages,
   );
+  const wecomBotId = resolveValue(
+    overrides.wecom.botId,
+    environment.wecom?.botId,
+    DEFAULT_RUNTIME_SETTINGS.wecom.botId,
+  );
+  const wecomSecret = resolveValue(
+    secretOverrides.wecom.secret,
+    environment.wecom?.secret,
+    DEFAULT_RUNTIME_SETTINGS.wecom.secret,
+  );
+  const wecomAdminUserIds = resolveValue(
+    overrides.wecom.adminUserIds,
+    environment.wecom?.adminUserIds,
+    DEFAULT_RUNTIME_SETTINGS.wecom.adminUserIds,
+  );
+  const wecomMaxQueuedMessages = resolveValue(
+    overrides.wecom.maxQueuedMessages,
+    environment.wecom?.maxQueuedMessages,
+    DEFAULT_RUNTIME_SETTINGS.wecom.maxQueuedMessages,
+  );
+  const wecomBusyReplyCooldownMs = resolveValue(
+    overrides.wecom.busyReplyCooldownMs,
+    environment.wecom?.busyReplyCooldownMs,
+    DEFAULT_RUNTIME_SETTINGS.wecom.busyReplyCooldownMs,
+  );
+  const wecomAllowDirectMessages = resolveValue(
+    overrides.wecom.allowDirectMessages,
+    environment.wecom?.allowDirectMessages,
+    DEFAULT_RUNTIME_SETTINGS.wecom.allowDirectMessages,
+  );
   const spotifyClientId = resolveValue(
     overrides.spotify.clientId,
     environment.spotify?.clientId,
@@ -649,6 +808,14 @@ function buildResolvedViews(
         requireMention: feishuRequireMention.value,
         allowDirectMessages: feishuAllowDirectMessages.value,
       },
+      wecom: {
+        botId: wecomBotId.value,
+        secret: wecomSecret.value,
+        adminUserIds: [...wecomAdminUserIds.value],
+        maxQueuedMessages: wecomMaxQueuedMessages.value,
+        busyReplyCooldownMs: wecomBusyReplyCooldownMs.value,
+        allowDirectMessages: wecomAllowDirectMessages.value,
+      },
       spotify: {
         clientId: spotifyClientId.value,
         clientSecret: spotifyClientSecret.value,
@@ -679,6 +846,14 @@ function buildResolvedViews(
         requireMention: feishuRequireMention,
         allowDirectMessages: feishuAllowDirectMessages,
       },
+      wecom: {
+        botId: wecomBotId,
+        secret: wecomSecret,
+        adminUserIds: cloneArrayView(wecomAdminUserIds),
+        maxQueuedMessages: wecomMaxQueuedMessages,
+        busyReplyCooldownMs: wecomBusyReplyCooldownMs,
+        allowDirectMessages: wecomAllowDirectMessages,
+      },
       spotify: {
         clientId: spotifyClientId,
         clientSecret: spotifyClientSecret,
@@ -698,7 +873,7 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
   const root = objectAt(patch, "settings");
   assertKnownKeys(
     root,
-    ["activeChatPlatform", "dingtalk", "feishu", "spotify", "policy"],
+    ["activeChatPlatform", "dingtalk", "feishu", "wecom", "spotify", "policy"],
     "settings",
   );
   const normalized: RuntimeSettingsOverridesPatch = {};
@@ -778,6 +953,43 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
       ),
     });
   }
+  if (root.wecom !== undefined) {
+    const value = objectAt(root.wecom, "settings.wecom");
+    assertKnownKeys(
+      value,
+      [
+        "botId",
+        "adminUserIds",
+        "maxQueuedMessages",
+        "busyReplyCooldownMs",
+        "allowDirectMessages",
+      ],
+      "settings.wecom",
+    );
+    normalized.wecom = compactPatch({
+      botId: optionalOverride(value.botId, "wecom.botId", parseIdentifier),
+      adminUserIds: optionalOverride(
+        value.adminUserIds,
+        "wecom.adminUserIds",
+        parseAdminUserIds,
+      ),
+      maxQueuedMessages: optionalOverride(
+        value.maxQueuedMessages,
+        "wecom.maxQueuedMessages",
+        (entry) => parseInteger(entry, "wecom.maxQueuedMessages", 1, 10_000),
+      ),
+      busyReplyCooldownMs: optionalOverride(
+        value.busyReplyCooldownMs,
+        "wecom.busyReplyCooldownMs",
+        (entry) => parseInteger(entry, "wecom.busyReplyCooldownMs", 1_000, 3_600_000),
+      ),
+      allowDirectMessages: optionalOverride(
+        value.allowDirectMessages,
+        "wecom.allowDirectMessages",
+        (entry) => parseBoolean(entry, "wecom.allowDirectMessages"),
+      ),
+    });
+  }
   if (root.spotify !== undefined) {
     const value = objectAt(root.spotify, "settings.spotify");
     assertKnownKeys(value, ["clientId", "deviceName", "proxyUrl"], "settings.spotify");
@@ -816,7 +1028,7 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
 
 function normalizeSecretPatch(patch: RuntimeSecretOverridesPatch): RuntimeSecretOverridesPatch {
   const root = objectAt(patch, "secrets");
-  assertKnownKeys(root, ["dingtalk", "feishu", "spotify"], "secrets");
+  assertKnownKeys(root, ["dingtalk", "feishu", "wecom", "spotify"], "secrets");
   const normalized: RuntimeSecretOverridesPatch = {};
   if (root.dingtalk !== undefined) {
     const value = objectAt(root.dingtalk, "secrets.dingtalk");
@@ -834,6 +1046,13 @@ function normalizeSecretPatch(patch: RuntimeSecretOverridesPatch): RuntimeSecret
     assertKnownKeys(value, ["appSecret"], "secrets.feishu");
     normalized.feishu = compactPatch({
       appSecret: optionalOverride(value.appSecret, "feishu.appSecret", parseSecret),
+    });
+  }
+  if (root.wecom !== undefined) {
+    const value = objectAt(root.wecom, "secrets.wecom");
+    assertKnownKeys(value, ["secret"], "secrets.wecom");
+    normalized.wecom = compactPatch({
+      secret: optionalOverride(value.secret, "wecom.secret", parseSecret),
     });
   }
   if (root.spotify !== undefined) {
@@ -924,8 +1143,8 @@ function optionalOverride<T>(
 }
 
 function parseChatPlatform(value: unknown): ChatPlatform {
-  if (value === "dingtalk" || value === "feishu") return value;
-  throw invalid("activeChatPlatform", "必须是 dingtalk 或 feishu。");
+  if (value === "dingtalk" || value === "feishu" || value === "wecom") return value;
+  throw invalid("activeChatPlatform", "必须是 dingtalk、feishu 或 wecom。");
 }
 
 function parseIdentifier(value: unknown): string {
@@ -989,6 +1208,7 @@ function compactEnvironment(value: RuntimeSettingsEnvironment): RuntimeSettingsE
       : {}),
     dingtalk: compactPatch(value.dingtalk ?? {}),
     feishu: compactPatch(value.feishu ?? {}),
+    wecom: compactPatch(value.wecom ?? {}),
     spotify: compactPatch(value.spotify ?? {}),
     policy: compactPatch(value.policy ?? {}),
   };
@@ -1047,10 +1267,12 @@ function readActivePlatform(
   raw: string | undefined,
   hasDingTalkCredentials: boolean,
   hasFeishuCredentials: boolean,
+  hasWecomCredentials = false,
 ): ChatPlatform | undefined {
   const value = optionalString(raw)?.toLowerCase();
   if (value !== undefined) return parseChatPlatform(value);
   if (hasFeishuCredentials) return "feishu";
+  if (hasWecomCredentials) return "wecom";
   if (hasDingTalkCredentials) return "dingtalk";
   return undefined;
 }

@@ -83,6 +83,9 @@ export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
     adminUserIds?: ReadonlySet<string>;
     replyInThread?: boolean;
   };
+  wecom?: {
+    adminUserIds?: ReadonlySet<string>;
+  };
 };
 
 export interface ExecuteRichOptions {
@@ -149,11 +152,17 @@ export class JukeboxService {
         return this.leaderboardRich();
       case "random":
         return this.serializeRequest(() => this.randomPickRich(context));
-      case "identity":
+      case "identity": {
+        const label = context.platform === "feishu"
+          ? "飞书 Open ID"
+          : context.platform === "wecom"
+            ? "企业微信 UserID"
+            : "钉钉用户 ID";
         return {
           kind: "text",
-          text: `${context.platform === "feishu" ? "飞书 Open ID" : "钉钉用户 ID"}：${context.userId}`,
+          text: `${label}：${context.userId}`,
         };
+      }
       case "status":
         return { kind: "text", text: this.status() };
       case "cancelSelection":
@@ -982,7 +991,11 @@ export class JukeboxService {
     const sync = this.spotify.getSyncState();
     const activeChat = this.getChatState?.();
     const bot = activeChat?.state ?? this.getDingTalkState?.();
-    const platformLabel = activeChat?.platform === "feishu" ? "飞书" : "钉钉";
+    const platformLabel = activeChat?.platform === "feishu"
+      ? "飞书"
+      : activeChat?.platform === "wecom"
+        ? "企业微信"
+        : "钉钉";
     const syncLabel = {
       fresh: "已同步",
       stale: "等待刷新",
@@ -1029,7 +1042,9 @@ export class JukeboxService {
   private isAdminContext(context: CommandContext): boolean {
     const adminUserIds = context.platform === "feishu"
       ? this.config.feishu?.adminUserIds
-      : this.config.dingtalk.adminUserIds;
+      : context.platform === "wecom"
+        ? this.config.wecom?.adminUserIds
+        : this.config.dingtalk.adminUserIds;
     return Boolean(context.isLocalAdmin || adminUserIds?.has(context.userId));
   }
 

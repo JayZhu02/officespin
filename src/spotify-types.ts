@@ -9,7 +9,14 @@ export interface SpotifyImage {
   width?: number | null;
 }
 
-export type ExternalMusicProvider = "netease" | "qq";
+export type ExternalMusicProvider =
+  | "netease"
+  | "qq"
+  | "apple"
+  | "kugou"
+  | "kuwo"
+  | "bilibili"
+  | "youtube";
 
 /** Records the catalog entry that was conservatively matched to this Spotify track. */
 export interface ExternalMusicSource {
