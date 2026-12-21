@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   buildCancelledCard,
   buildCurrentCard,
+  buildHelpCard,
   buildNoticeCard,
   buildProcessingCard,
   buildQueueCard,
@@ -206,4 +207,77 @@ test("toFeishuOutboundReply maps interactive replies to cards and utility replie
 
   const textReply = toFeishuOutboundReply({ kind: "text", text: "帮助文本" });
   assert.deepEqual(textReply, { kind: "text", text: "帮助文本" });
+
+  const helpOutbound = toFeishuOutboundReply({ kind: "help", text: "帮助文本", isAdmin: false });
+  assert.equal(helpOutbound.kind, "card");
+});
+
+test("paginates search cards beyond 5 tracks, adds skip confirmations, and builds help cards", () => {
+  const tenTracks = Array.from({ length: 8 }, (_, idx) =>
+    sampleTrack(`t${idx + 1}`, `晴天 ${idx + 1}`),
+  );
+  const pageZero = buildSearchResultsCard({
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_page",
+    query: "晴天",
+    tracks: tenTracks,
+    page: 0,
+    expiresInMinutes: 10,
+    needsChoice: true,
+  });
+  assertValidCardButtons(pageZero);
+  const pageZeroButtons = collectButtons(pageZero);
+  // 5 select buttons + 1 page button + 1 cancel button
+  assert.equal(pageZeroButtons.length, 7);
+  const nextPageBtn = pageZeroButtons.find((btn) => btn.element_id === "btn_page_search");
+  assert.ok(nextPageBtn);
+  assert.deepEqual(
+    parseFeishuCardAction(((nextPageBtn.behaviors as Array<Record<string, unknown>>)[0]!).value),
+    { action: "page_search", sessionId: "sess_page", page: 1 },
+  );
+
+  const pageOne = buildSearchResultsCard({
+    kind: "search_results",
+    text: "fallback",
+    sessionId: "sess_page",
+    query: "晴天",
+    tracks: tenTracks,
+    page: 1,
+    expiresInMinutes: 10,
+    needsChoice: false,
+  });
+  assertValidCardButtons(pageOne);
+  const pageOneButtons = collectButtons(pageOne);
+  // 3 select buttons (6, 7, 8) + 1 prev-page button + 1 cancel button
+  assert.equal(pageOneButtons.length, 5);
+  assert.equal(pageOneButtons[0]!.element_id, "btn_select_6");
+  const prevPageBtn = pageOneButtons.find((btn) => btn.element_id === "btn_page_search");
+  assert.ok(prevPageBtn);
+  assert.deepEqual(
+    parseFeishuCardAction(((prevPageBtn.behaviors as Array<Record<string, unknown>>)[0]!).value),
+    { action: "page_search", sessionId: "sess_page", page: 0 },
+  );
+  assert.equal(parseFeishuCardAction({ action: "page_search", sessionId: "s1", page: "2" }), null);
+
+  const helpCard = buildHelpCard({ kind: "help", text: "help", isAdmin: true });
+  assertValidCardButtons(helpCard);
+  const helpButtons = collectButtons(helpCard);
+  const helpSkip = helpButtons.find((btn) => btn.element_id === "btn_skip_track");
+  assert.ok(helpSkip?.confirm, "skip button on help card must include confirm dialog");
+
+  const queueCard = buildQueueCard(
+    {
+      kind: "queue",
+      text: "queue",
+      currentlyPlaying: sampleTrack("cur", "七里香"),
+      upcoming: [],
+      totalUpcoming: 0,
+    },
+    "⏭️ 由 小林 切到下一首。",
+  );
+  assertValidCardButtons(queueCard);
+  assert.ok(JSON.stringify(queueCard).includes("由 小林 切到下一首"));
+  const queueSkip = collectButtons(queueCard).find((btn) => btn.element_id === "btn_skip_track");
+  assert.ok(queueSkip?.confirm, "skip button on queue card must include confirm dialog");
 });

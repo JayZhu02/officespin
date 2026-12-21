@@ -727,6 +727,40 @@ test("resolves Feishu open_id via channel.resolveUserName, caches it, and falls 
   await bot.stop();
 });
 
+test("dispatches empty text when the bot is explicitly mentioned so help cards can reply", async () => {
+  const channel = new FakeChannel();
+  const logger = new CapturingLogger();
+  const received: string[] = [];
+  const bot = new FeishuBot({
+    appId: "cli_empty_mention",
+    appSecret: "empty-secret",
+    connectionStatePollMs: 60_000,
+    logger,
+    channel,
+    handler(text) {
+      received.push(text);
+      return "help card";
+    },
+  });
+
+  await bot.start();
+  channel.emitMessage(message("empty-mention", "   ", {
+    rawContentType: "text",
+    mentionedBot: true,
+  }));
+  // Direct message with empty text and no bot mention should still be rejected as invalid.
+  channel.emitMessage(message("empty-dm", "   ", {
+    chatType: "p2p",
+    rawContentType: "text",
+    mentionedBot: false,
+  }));
+  await waitFor(() => bot.queuedMessageCount === 0 && channel.sent.length === 1);
+
+  assert.deepEqual(received, [""]);
+  assert.equal(eventCount(logger, "FEISHU_MESSAGE_INVALID"), 1);
+  await bot.stop();
+});
+
 function message(
   messageId: string,
   content: string,

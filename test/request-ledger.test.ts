@@ -344,3 +344,36 @@ test("matches the most recent requester attribution for a currently playing trac
   assert.equal(ledger.matchTrackRequest(played, now + 60 * 60_000), null);
   assert.equal(ledger.matchTrackRequest(null, now), null);
 });
+
+test("returns recent history newest-first across all users without exposing raw userId", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const now = Date.now();
+  const older = track("track000000000000000061");
+  const newer = track("track000000000000000062");
+  const expired = track("track000000000000000063");
+  const ledger = new RequestLedger(directory, { duplicateWindowMinutes: 30 });
+
+  await ledger.record("ou_old", "Alice", expired, now - 25 * 60 * 60_000);
+  await ledger.record("ou_user1", "Alice", older, now - 15 * 60_000);
+  await ledger.record("ou_user2", "Bob", newer, now - 5 * 60_000);
+
+  const history = ledger.getRecentHistory(10, now);
+  assert.deepEqual(history, [
+    {
+      trackUri: newer.uri,
+      trackName: newer.name,
+      artists: "Artist",
+      requestedByName: "Bob",
+      requestedAt: now - 5 * 60_000,
+    },
+    {
+      trackUri: older.uri,
+      trackName: older.name,
+      artists: "Artist",
+      requestedByName: "Alice",
+      requestedAt: now - 15 * 60_000,
+    },
+  ]);
+  assert.doesNotMatch(JSON.stringify(history), /ou_user1|ou_user2|ou_old/);
+});

@@ -1,5 +1,6 @@
 import { AlertTriangle, RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { jukeboxApi } from "./api";
 import { Header } from "./components/Header";
 import { NowPlaying } from "./components/NowPlaying";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
@@ -7,7 +8,13 @@ import { QueueRail } from "./components/QueueRail";
 import { SettingsPage } from "./components/SettingsPage";
 import { SyncBanner } from "./components/SyncBanner";
 import { Toast } from "./components/Toast";
-import type { AppView, DeviceIssue, DeviceView, PlaybackView } from "./types";
+import type {
+  AppView,
+  DeviceIssue,
+  DeviceView,
+  PlaybackView,
+  SearchTrackItemView,
+} from "./types";
 import { useJukebox } from "./useJukebox";
 
 export function getDeviceIssue(
@@ -57,6 +64,23 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
     jukebox.selectedDeviceId,
     jukebox.playback,
   );
+
+  const handleSearchTracks = useCallback(async (query: string) => {
+    const response = await jukeboxApi.searchTracks(query);
+    return response.items;
+  }, []);
+
+  const handleAddToQueue = useCallback(async (track: SearchTrackItemView) => {
+    const response = await jukeboxApi.addToQueue(track.uri);
+    jukebox.notify("success", response.message);
+    void jukebox.refreshQueue();
+    return response;
+  }, [jukebox]);
+
+  const handleLoadHistory = useCallback(async () => {
+    const response = await jukeboxApi.getHistory(25);
+    return response.items;
+  }, []);
 
   return (
     <div className="app-shell">
@@ -125,6 +149,9 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
             loading={jukebox.loading}
             refreshing={jukebox.refreshing}
             onRefresh={() => void jukebox.refreshQueue()}
+            onSearchTracks={handleSearchTracks}
+            onAddToQueue={handleAddToQueue}
+            onLoadHistory={handleLoadHistory}
           />
         </PanelErrorBoundary>
       </main>

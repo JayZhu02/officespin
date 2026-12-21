@@ -17,8 +17,12 @@ import type {
   DevicesResponse,
   PlayerAction,
   PlayerResponse,
+  QueueAddResponse,
   QueueView,
+  RequestHistoryResponse,
   RuntimeInfoView,
+  SearchTrackItemView,
+  SearchTracksResponse,
   SpotifyRuntimeMetricsView,
   StorageHealthView,
   SyncState,
@@ -29,6 +33,8 @@ import {
   SecretStoreError,
 } from "./dpapi-secret-store.js";
 import { UserVisibleError } from "./errors.js";
+import type { JukeboxService } from "./jukebox-service.js";
+import { providerLabel } from "./music-catalog-router.js";
 import { toDeviceViews, toPlaybackView, toQueueView } from "./player-view.js";
 import type { RequestLedger } from "./request-ledger.js";
 import {
@@ -76,7 +82,9 @@ export interface AuthServerOptions {
   host?: string;
   /** Optional local request history used for conservative queue attribution. */
   requestLedger?: Pick<RequestLedger, "matchQueueRequests">
-    & Partial<Pick<RequestLedger, "getStorageHealth" | "matchTrackRequest">>;
+    & Partial<Pick<RequestLedger, "getStorageHealth" | "matchTrackRequest" | "getRecentHistory">>;
+  /** Optional jukebox service enabling in-browser search and queue-add endpoints. */
+  jukebox?: Pick<JukeboxService, "searchTracksForWeb" | "queueTrackForWeb">;
   /** Read lazily so health reflects the live SDK-owned reconnect state. */
   getDingTalkState?: () => DingTalkConnectionState;
   getChatState?: () => ActiveChatPlatformState | undefined;
@@ -116,6 +124,7 @@ export class AuthServer {
   private readonly port: number;
   private readonly trustedHostnames: ReadonlySet<string>;
   private readonly requestLedger?: AuthServerOptions["requestLedger"];
+  private readonly jukebox?: AuthServerOptions["jukebox"];
   private readonly getDingTalkState?: () => DingTalkConnectionState;
   private readonly getChatState?: () => ActiveChatPlatformState | undefined;
   private readonly getChatPlatformStates?: () => ChatPlatformStatusView[];
@@ -139,6 +148,7 @@ export class AuthServer {
     this.host = normalizeListenHost(options.host ?? config.server.host);
     this.port = options.port ?? config.server.port;
     this.requestLedger = options.requestLedger;
+    this.jukebox = options.jukebox;
     this.getDingTalkState = options.getDingTalkState;
     this.getChatState = options.getChatState;
     this.getChatPlatformStates = options.getChatPlatformStates;
@@ -474,6 +484,112 @@ export class AuthServer {
       }
       const queue = await this.spotify.getQueue();
       const result: QueueView = this.snapshotService.queueView(queue);
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/history") {
+      requireApiMethod(request, response, ["GET"]);
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit === null ? 20 : Number(rawLimit);
+      const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 50
+        ? parsedLimit
+        : 20;
+      const records = this.requestLedger?.getRecentHistory?.(limit, this.now()) ?? [];
+      const result: RequestHistoryResponse = {
+        items: records.map((record) => ({
+          trackUri: record.trackUri,
+          trackName: record.trackName,
+          artists: record.artists,
+          requestedByName: record.requestedByName,
+          requestedAt: new Date(record.requestedAt).toISOString(),
+        })),
+      };
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/search") {
+      requireApiMethod(request, response, ["GET"]);
+      assertAuthorized(this.spotify);
+      if (!this.jukebox) {
+        throw new HttpError(501, "当前服务未启用网页搜歌功能。", "SEARCH_UNAVAILABLE");
+      }
+      const query = (url.searchParams.get("q") ?? "").trim();
+      if (!query || query.length > 200) {
+        throw new HttpError(400, "请输入 1 到 200 字的搜索关键词或歌曲链接。", "INVALID_SEARCH_QUERY");
+      }
+      let items: SearchTrackItemView[] = [];
+      try {
+        const tracks = await this.jukebox.searchTracksForWeb(query);
+        items = tracks.map((track) => ({
+          id: track.id,
+          uri: track.uri,
+          name: track.name,
+          artists: track.artists.map((artist) => artist.name).join("、") || "未知歌手",
+          album: track.album?.name ?? null,
+          imageUrl: track.album?.images?.[0]?.url ?? null,
+          durationMs: track.duration_ms,
+          externalUrl: track.external_urls?.spotify ?? null,
+          explicit: Boolean(track.explicit),
+          sourceLabel: track.catalog_source
+            ? providerLabel(track.catalog_source.provider)
+            : null,
+        }));
+      } catch (error) {
+        if (!(error instanceof UserVisibleError && error.code === "TRACK_NOT_FOUND")) {
+          throw error;
+        }
+      }
+      const result: SearchTracksResponse = { query, items };
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/queue/add") {
+      requireApiMethod(request, response, ["POST"]);
+      assertAuthorized(this.spotify);
+      assertSameOrigin(request);
+      if (!this.jukebox) {
+        throw new HttpError(501, "当前服务未启用网页点歌功能。", "QUEUE_ADD_UNAVAILABLE");
+      }
+      const body = await readJsonObject(request);
+      const allowedKeys = new Set(["uri", "requestedByName"]);
+      for (const key of Object.keys(body)) {
+        if (!allowedKeys.has(key)) {
+          throw new HttpError(400, "请求参数包含不支持的字段。", "INVALID_PAYLOAD");
+        }
+      }
+      const uri = typeof body.uri === "string" ? body.uri.trim() : "";
+      if (!uri || uri.length > 500) {
+        throw new HttpError(400, "缺少有效的歌曲链接或 URI。", "INVALID_TRACK_URI");
+      }
+      let requestedByName: string | undefined;
+      if (body.requestedByName !== undefined) {
+        if (typeof body.requestedByName !== "string") {
+          throw new HttpError(400, "点歌人名称格式无效。", "INVALID_REQUESTER_NAME");
+        }
+        const trimmed = body.requestedByName.trim();
+        if (trimmed.length > 40) {
+          throw new HttpError(400, "点歌人名称不能超过 40 个字符。", "INVALID_REQUESTER_NAME");
+        }
+        requestedByName = trimmed || undefined;
+      }
+      const queued = await this.jukebox.queueTrackForWeb(uri, requestedByName);
+      const artists = queued.track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+      const result: QueueAddResponse = {
+        ok: true,
+        alreadyQueued: queued.alreadyQueued,
+        trackName: queued.track.name,
+        artists,
+        deviceName: queued.deviceName,
+        requestedByName: queued.requestedByName ?? null,
+        position: queued.position,
+        estimatedWaitMs: queued.estimatedWaitMs,
+        message: queued.alreadyQueued
+          ? `“${queued.track.name}”已在队列中${queued.requestedByName ? `（由 ${queued.requestedByName} 点播）` : ""}`
+          : `已将“${queued.track.name}”加入播放队列`,
+      };
       sendJson(response, 200, result);
       return;
     }
@@ -1214,7 +1330,8 @@ function spotifyErrorStatus(code: string): number {
     code === "NO_ACTIVE_DEVICE" ||
     code === "DEVICE_NOT_FOUND" ||
     code === "DEVICE_RESTRICTED" ||
-    code === "SPOTIFY_PLAYER_NOT_FOUND"
+    code === "SPOTIFY_PLAYER_NOT_FOUND" ||
+    code === "DUPLICATE_TRACK"
   ) {
     return 409;
   }

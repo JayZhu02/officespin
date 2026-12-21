@@ -119,10 +119,7 @@ export class SearchSessionStore {
     return selectTrackFromSession(session, index);
   }
 
-  getBySessionId(
-    sessionId: string,
-    index: number,
-  ): { session: SearchSession; track: SpotifyTrack } {
+  getSessionById(sessionId: string): SearchSession {
     const now = this.readNow();
     const entry = this.sessionsById.get(sessionId);
 
@@ -144,11 +141,16 @@ export class SearchSessionStore {
     }
 
     this.pruneExpired(now, entry.ownerKey, sessionId);
-    const track = cloneTrack(selectTrackFromSession(entry.session, index));
-    return {
-      session: cloneSession(entry.session),
-      track,
-    };
+    return cloneSession(entry.session);
+  }
+
+  getBySessionId(
+    sessionId: string,
+    index: number,
+  ): { session: SearchSession; track: SpotifyTrack } {
+    const session = this.getSessionById(sessionId);
+    const track = cloneTrack(selectTrackFromSession(session, index));
+    return { session, track };
   }
 
   consume(context: SearchSessionContext): void {

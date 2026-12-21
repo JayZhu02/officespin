@@ -19,6 +19,7 @@ import {
   buildNoticeCard,
   buildQueueCard,
   buildQueuedCard,
+  buildSearchResultsCard,
   parseFeishuCardAction,
   toFeishuOutboundReply,
   type FeishuCardCallbackResponse,
@@ -112,6 +113,7 @@ async function main(): Promise<void> {
       try {
         const reply = await jukebox.executeRich(parseCommand(rawText), context, {
           preferSearchCard: true,
+          treatUnknownAsSearch: true,
         });
         return toFeishuOutboundReply(reply);
       } catch (error) {
@@ -150,6 +152,7 @@ async function main(): Promise<void> {
   });
   const authServer = new AuthServer(config, spotify, {
     requestLedger: ledger,
+    jukebox,
     getChatState: () => chatRuntime?.getActiveState(),
     getChatPlatformStates: () => chatRuntime!.getPlatformStates(
       chatConfiguration(effectiveSettings),
@@ -372,6 +375,37 @@ async function handleFeishuCardAction(
           };
         }
       }
+      case "page_search": {
+        try {
+          const reply = jukebox.getSearchPageBySession(action.sessionId, action.page);
+          return {
+            toast: {
+              type: "info",
+              content: (reply.page ?? 0) === 0 ? "已切回第 1–5 条结果" : "已切换到更多搜索结果",
+            },
+            card: {
+              type: "raw",
+              data: buildSearchResultsCard(reply),
+            },
+          };
+        } catch (error) {
+          if (
+            error instanceof UserVisibleError
+            && (error.code === "SEARCH_SESSION_NOT_FOUND" || error.code === "SEARCH_SESSION_EXPIRED")
+          ) {
+            return {
+              toast: { type: "warning", content: error.message },
+              card: {
+                type: "raw",
+                data: buildNoticeCard("搜索卡片已失效", error.message, "orange"),
+              },
+            };
+          }
+          return {
+            toast: { type: "error", content: userMessage(error) },
+          };
+        }
+      }
       case "cancel_search": {
         const reply = jukebox.cancelSearchBySession(action.sessionId);
         return {
@@ -405,23 +439,23 @@ async function handleFeishuCardAction(
         return { toast: { type: "info", content: reply.text } };
       }
       case "skip_track": {
-        await jukebox.executeRich({ kind: "skip" }, commandContext);
+        const skipReply = await jukebox.executeRich({ kind: "skip" }, commandContext);
         try {
           const queueReply = await jukebox.executeRich({ kind: "queue" }, commandContext);
           if (queueReply.kind === "queue") {
             return {
-              toast: { type: "success", content: "⏭️ 已切到下一首" },
-              card: { type: "raw", data: buildQueueCard(queueReply) },
+              toast: { type: "success", content: skipReply.text },
+              card: { type: "raw", data: buildQueueCard(queueReply, skipReply.text) },
             };
           }
         } catch {
           // Skip already succeeded; avoid failing the whole action if queue refresh fails.
         }
         return {
-          toast: { type: "success", content: "⏭️ 已切到下一首" },
+          toast: { type: "success", content: skipReply.text },
           card: {
             type: "raw",
-            data: buildNoticeCard("⏭️ 已切到下一首", "已切到下一首，队列刷新暂不可用。", "green"),
+            data: buildNoticeCard("⏭️ 已切到下一首", `${skipReply.text}\n队列刷新暂不可用。`, "green"),
           },
         };
       }

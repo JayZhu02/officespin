@@ -148,6 +148,22 @@ test("expires and evicts sessionId entries cleanly", () => {
   );
 });
 
+test("getSessionById returns active sessions for pagination and enforces expiration", () => {
+  let now = 10_000;
+  const store = new SearchSessionStore(1, {
+    now: () => now,
+    createSessionId: () => "sess_page",
+  });
+  const saved = store.save(session("user-1"), "周杰伦", [track("t1"), track("t2")]);
+  assert.equal(store.getSessionById(saved.sessionId).tracks.length, 2);
+
+  now = 70_000;
+  assert.throws(
+    () => store.getSessionById(saved.sessionId),
+    (error: unknown) => isSearchError(error, "SEARCH_SESSION_EXPIRED"),
+  );
+});
+
 function session(userId: string, conversationId = "group"): SearchSessionContext {
   return { userId, conversationId };
 }

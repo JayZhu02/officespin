@@ -82,6 +82,8 @@ export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
 export interface ExecuteRichOptions {
   /** When true, keyword song requests always return candidate choices for cards. */
   preferSearchCard?: boolean;
+  /** When true, unrecognized text (except malformed volume commands) triggers song search. */
+  treatUnknownAsSearch?: boolean;
 }
 
 export class JukeboxService {
@@ -146,9 +148,14 @@ export class JukeboxService {
         return this.cancelSelectionRich(context);
       case "devices":
         return { kind: "text", text: await this.devices() };
-      case "skip":
+      case "skip": {
         await this.spotify.skipToNext();
-        return { kind: "skipped", text: "⏭️ 已切到下一首。" };
+        const actor = context.userName.trim();
+        return {
+          kind: "skipped",
+          text: actor ? `⏭️ 由 ${actor} 切到下一首。` : "⏭️ 已切到下一首。",
+        };
+      }
       case "pause":
         this.assertAdmin(isAdmin);
         await this.spotify.pause();
@@ -162,8 +169,15 @@ export class JukeboxService {
         await this.spotify.setVolume(command.percent);
         return { kind: "text", text: `🔊 音量已设为 ${command.percent}%。` };
       case "help":
-        return { kind: "text", text: helpText(isAdmin) };
+        return { kind: "help", text: helpText(isAdmin), isAdmin };
       case "unknown":
+        if (
+          options.treatUnknownAsSearch
+          && !/^(?:音量|volume)(?:\s|[:：]|$)/i.test(command.original)
+        ) {
+          return this.serializeRequest(() =>
+            this.requestSongRich(command.original, context, preferSearchCard));
+        }
         return { kind: "text", text: `没看懂“${command.original}”。\n\n${helpText(isAdmin)}` };
     }
   }
@@ -190,6 +204,66 @@ export class JukeboxService {
     };
   }
 
+  getSearchPageBySession(
+    sessionId: string,
+    page: number,
+  ): Extract<JukeboxReply, { kind: "search_results" }> {
+    const session = this.searches.getSessionById(sessionId);
+    const pageSize = 5;
+    const maxPage = Math.max(0, Math.ceil(session.tracks.length / pageSize) - 1);
+    const normalizedPage = Math.min(Math.max(0, Math.trunc(page)), maxPage);
+    const slice = session.tracks.slice(
+      normalizedPage * pageSize,
+      (normalizedPage + 1) * pageSize,
+    );
+    return {
+      kind: "search_results",
+      text: formatSearchResults(
+        session.query,
+        slice,
+        this.config.policy.searchResultMinutes,
+        false,
+      ),
+      sessionId: session.sessionId,
+      query: session.query,
+      tracks: session.tracks,
+      page: normalizedPage,
+      expiresInMinutes: this.config.policy.searchResultMinutes,
+      needsChoice: false,
+    };
+  }
+
+  async searchTracksForWeb(rawQuery: string): Promise<SpotifyTrack[]> {
+    const query = rawQuery.trim();
+    if (!query) {
+      throw new UserVisibleError("请输入要搜索的歌名、歌手或歌曲链接。", "INVALID_SEARCH_QUERY");
+    }
+    if (isMusicTrackReference(query)) {
+      const track = await this.catalog.resolveTrack(query, this.config.policy.allowExplicit);
+      return [track];
+    }
+    return (await this.findRankedTracks(query)).slice(0, 10);
+  }
+
+  async queueTrackForWeb(
+    trackRefOrUri: string,
+    requestedByName?: string,
+  ): Promise<Extract<JukeboxReply, { kind: "queued" }>> {
+    const reference = trackRefOrUri.trim();
+    if (!reference) {
+      throw new UserVisibleError("缺少歌曲标识，无法加入队列。", "INVALID_TRACK_REFERENCE");
+    }
+    return this.serializeRequest(async () => {
+      const track = await this.catalog.resolveTrack(reference, this.config.policy.allowExplicit);
+      const context: CommandContext = {
+        userId: "web-console",
+        userName: requestedByName?.trim() || "网页控制台",
+        isLocalAdmin: true,
+      };
+      return this.queueTrackRich(track, context);
+    });
+  }
+
   refreshConfiguration(): void {
     this.searches.updateTtlMinutes(this.config.policy.searchResultMinutes);
   }
@@ -210,19 +284,20 @@ export class JukeboxService {
       return this.queueTrackRich(first, context);
     }
 
-    const candidates = tracks.slice(0, 5);
+    const candidates = tracks.slice(0, 10);
     const session = this.searches.save(context, query, candidates);
     return {
       kind: "search_results",
       text: formatSearchResults(
         query,
-        session.tracks,
+        session.tracks.slice(0, 5),
         this.config.policy.searchResultMinutes,
         true,
       ),
       sessionId: session.sessionId,
       query,
       tracks: session.tracks,
+      page: 0,
       expiresInMinutes: this.config.policy.searchResultMinutes,
       needsChoice: true,
     };
@@ -232,19 +307,20 @@ export class JukeboxService {
     // A new explicit search invalidates the old selection immediately, even if
     // the upstream search later fails, so a stale numeric reply cannot queue it.
     this.searches.clear(context);
-    const tracks = (await this.findRankedTracks(query)).slice(0, 5);
+    const tracks = (await this.findRankedTracks(query)).slice(0, 10);
     const session = this.searches.save(context, query, tracks);
     return {
       kind: "search_results",
       text: formatSearchResults(
         query,
-        session.tracks,
+        session.tracks.slice(0, 5),
         this.config.policy.searchResultMinutes,
         false,
       ),
       sessionId: session.sessionId,
       query,
       tracks: session.tracks,
+      page: 0,
       expiresInMinutes: this.config.policy.searchResultMinutes,
       needsChoice: false,
     };
@@ -273,7 +349,7 @@ export class JukeboxService {
   private async queueTrackRich(
     track: SpotifyTrack,
     context: CommandContext,
-  ): Promise<JukeboxReply> {
+  ): Promise<Extract<JukeboxReply, { kind: "queued" }>> {
     try {
       this.ledger.assertTrackNotDuplicate(track, this.now());
     } catch (error) {

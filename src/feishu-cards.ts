@@ -40,12 +40,18 @@ export interface FeishuCard2 {
 
 export type FeishuCardAction =
   | { action: "select_track"; sessionId: string; index: number }
+  | { action: "page_search"; sessionId: string; page: number }
   | { action: "cancel_search"; sessionId: string }
   | { action: "show_queue" }
   | { action: "refresh_queue" }
   | { action: "show_current" }
   | { action: "refresh_current" }
   | { action: "skip_track" };
+
+const SKIP_CONFIRM_DIALOG = {
+  title: "确认切歌？",
+  text: "将立即切到下一首，所有人都能听到变化。",
+} as const;
 
 export type FeishuOutboundReply =
   | { kind: "text"; text: string }
@@ -91,6 +97,19 @@ export function parseFeishuCardAction(rawValue: unknown): FeishuCardAction | nul
       }
       return { action: "select_track", sessionId, index: parsedIndex };
     }
+    case "page_search": {
+      const sessionId = typeof record.sessionId === "string" ? record.sessionId.trim() : "";
+      const rawPage = record.page;
+      const parsedPage = typeof rawPage === "number"
+        ? rawPage
+        : typeof rawPage === "string" && /^\d+$/.test(rawPage.trim())
+          ? Number(rawPage.trim())
+          : Number.NaN;
+      if (!sessionId || !Number.isInteger(parsedPage) || parsedPage < 0 || parsedPage > 1) {
+        return null;
+      }
+      return { action: "page_search", sessionId, page: parsedPage };
+    }
     case "cancel_search": {
       const sessionId = typeof record.sessionId === "string" ? record.sessionId.trim() : "";
       if (!sessionId) return null;
@@ -110,9 +129,16 @@ export function parseFeishuCardAction(rawValue: unknown): FeishuCardAction | nul
 export function buildSearchResultsCard(
   reply: Extract<JukeboxReply, { kind: "search_results" }>,
 ): FeishuCard2 {
+  const pageSize = 5;
+  const totalTracks = reply.tracks.length;
+  const maxPage = Math.max(0, Math.ceil(totalTracks / pageSize) - 1);
+  const page = Math.min(Math.max(0, reply.page ?? 0), maxPage);
+  const startIndex = page * pageSize;
+  const visibleTracks = reply.tracks.slice(startIndex, startIndex + pageSize);
   const elements: Record<string, unknown>[] = [];
 
-  reply.tracks.forEach((track, index) => {
+  visibleTracks.forEach((track, offset) => {
+    const displayIndex = startIndex + offset + 1;
     const artists = track.artists.map((artist) => artist.name).join("、") || "未知歌手";
     const album = track.album?.name ?? "未知专辑";
     const duration = formatDuration(track.duration_ms);
@@ -134,7 +160,7 @@ export function buildSearchResultsCard(
           elements: [
             {
               tag: "markdown",
-              content: `**${index + 1}. ${escapeMarkdown(track.name)}**\n${escapeMarkdown(artists)} · ${escapeMarkdown(album)} · ${duration}${escapeMarkdown(source)}`,
+              content: `**${displayIndex}. ${escapeMarkdown(track.name)}**\n${escapeMarkdown(artists)} · ${escapeMarkdown(album)} · ${duration}${escapeMarkdown(source)}`,
             },
           ],
         },
@@ -144,13 +170,13 @@ export function buildSearchResultsCard(
           vertical_align: "center",
           elements: [
             callbackButton({
-              elementId: `btn_select_${index + 1}`,
+              elementId: `btn_select_${displayIndex}`,
               label: "加入队列",
-              type: index === 0 ? "primary" : "default",
+              type: offset === 0 ? "primary" : "default",
               value: {
                 action: "select_track",
                 sessionId: reply.sessionId,
-                index: String(index + 1),
+                index: String(displayIndex),
               },
             }),
           ],
@@ -159,43 +185,74 @@ export function buildSearchResultsCard(
     });
   });
 
+  const footerColumns: Record<string, unknown>[] = [
+    {
+      tag: "column",
+      width: "weighted",
+      weight: 4,
+      vertical_align: "center",
+      elements: [
+        {
+          tag: "markdown",
+          content: `点击「加入队列」将排在当前歌曲后播放（也可在 ${reply.expiresInMinutes} 分钟内回复序号）。`,
+        },
+      ],
+    },
+  ];
+  if (totalTracks > pageSize) {
+    const nextPage = page === 0 ? 1 : 0;
+    footerColumns.push({
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      elements: [
+        callbackButton({
+          elementId: "btn_page_search",
+          label: page === 0
+            ? `换一批（6-${Math.min(10, totalTracks)}）`
+            : "上一页（1-5）",
+          type: "default",
+          value: {
+            action: "page_search",
+            sessionId: reply.sessionId,
+            page: String(nextPage),
+          },
+        }),
+      ],
+    });
+  }
+  footerColumns.push({
+    tag: "column",
+    width: "auto",
+    vertical_align: "center",
+    elements: [
+      callbackButton({
+        elementId: "btn_cancel_search",
+        label: "取消",
+        type: "default",
+        value: {
+          action: "cancel_search",
+          sessionId: reply.sessionId,
+        },
+      }),
+    ],
+  });
+
   elements.push({ tag: "hr" });
   elements.push({
     tag: "column_set",
     flex_mode: "none",
     horizontal_spacing: "8px",
     horizontal_align: "left",
-    columns: [
-      {
-        tag: "column",
-        width: "weighted",
-        weight: 4,
-        vertical_align: "center",
-        elements: [
-          {
-            tag: "markdown",
-            content: `点击「加入队列」将排在当前歌曲后播放（也可在 ${reply.expiresInMinutes} 分钟内回复序号）。`,
-          },
-        ],
-      },
-      {
-        tag: "column",
-        width: "auto",
-        vertical_align: "center",
-        elements: [
-          callbackButton({
-            elementId: "btn_cancel_search",
-            label: "取消",
-            type: "default",
-            value: {
-              action: "cancel_search",
-              sessionId: reply.sessionId,
-            },
-          }),
-        ],
-      },
-    ],
+    columns: footerColumns,
   });
+
+  const baseSubtitle = reply.needsChoice
+    ? "请点击选择要加入播放队列的歌曲"
+    : "点按右侧按钮即可加入播放队列";
+  const subtitle = totalTracks > pageSize
+    ? `${baseSubtitle}（第 ${startIndex + 1}-${startIndex + visibleTracks.length} / 共 ${totalTracks} 条）`
+    : baseSubtitle;
 
   return {
     schema: "2.0",
@@ -208,7 +265,7 @@ export function buildSearchResultsCard(
       },
       subtitle: {
         tag: "plain_text",
-        content: reply.needsChoice ? "请点击选择要加入播放队列的歌曲" : "点按右侧按钮即可加入播放队列",
+        content: subtitle,
       },
     },
     body: {
@@ -285,8 +342,12 @@ export function buildQueuedCard(
 
 export function buildQueueCard(
   reply: Extract<JukeboxReply, { kind: "queue" }>,
+  notice?: string,
 ): FeishuCard2 {
   const lines: string[] = [];
+  if (notice?.trim()) {
+    lines.push(`**${escapeMarkdown(notice.trim())}**`, "");
+  }
   if (reply.currentlyPlaying) {
     const requesterSuffix = reply.currentlyPlayingRequestedByName
       ? ` · 由 ${reply.currentlyPlayingRequestedByName} 点`
@@ -346,6 +407,7 @@ export function buildQueueCard(
             label: "切歌",
             type: "primary",
             value: { action: "skip_track" },
+            confirm: SKIP_CONFIRM_DIALOG,
           }),
           callbackButton({
             elementId: "btn_show_current",
@@ -413,12 +475,74 @@ export function buildCurrentCard(
             label: "切歌",
             type: "primary",
             value: { action: "skip_track" },
+            confirm: SKIP_CONFIRM_DIALOG,
           }),
           callbackButton({
             elementId: "btn_show_queue",
             label: "查看队列",
             type: "default",
             value: { action: "show_queue" },
+          }),
+        ]),
+      ],
+    },
+  };
+}
+
+export function buildHelpCard(
+  reply: Extract<JukeboxReply, { kind: "help" }>,
+): FeishuCard2 {
+  const lines = [
+    "• **直接搜歌**：`@机器人 晴天 周杰伦`（也支持 `点歌` / `搜歌` + 关键词）",
+    "• **多源搜歌**：`点歌 网易云 歌名` / `点歌 QQ音乐 歌名`",
+    "• **单曲链接**：直接发送 Spotify、网易云或 QQ 音乐单曲链接",
+    "• **常用命令**：`当前` / `队列` / `切歌` / `我的点歌` / `状态` / `设备`",
+  ];
+  if (reply.isAdmin) {
+    lines.push("• **管理员命令**：`暂停` / `继续` / `音量 35`");
+  }
+
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      template: "wathet",
+      title: {
+        tag: "plain_text",
+        content: "🎧 飞书群点歌助手",
+      },
+      subtitle: {
+        tag: "plain_text",
+        content: "直接 @机器人 歌名 即可弹出选歌卡片",
+      },
+    },
+    body: {
+      direction: "vertical",
+      elements: [
+        {
+          tag: "markdown",
+          content: lines.join("\n"),
+        },
+        { tag: "hr" },
+        actionButtonRow([
+          callbackButton({
+            elementId: "btn_show_current",
+            label: "当前播放",
+            type: "primary",
+            value: { action: "show_current" },
+          }),
+          callbackButton({
+            elementId: "btn_show_queue",
+            label: "查看队列",
+            type: "default",
+            value: { action: "show_queue" },
+          }),
+          callbackButton({
+            elementId: "btn_skip_track",
+            label: "切歌",
+            type: "default",
+            value: { action: "skip_track" },
+            confirm: SKIP_CONFIRM_DIALOG,
           }),
         ]),
       ],
@@ -471,6 +595,8 @@ export function toFeishuOutboundReply(reply: JukeboxReply): FeishuOutboundReply 
       return { kind: "card", card: buildQueueCard(reply), fallbackText: reply.text };
     case "current":
       return { kind: "card", card: buildCurrentCard(reply), fallbackText: reply.text };
+    case "help":
+      return { kind: "card", card: buildHelpCard(reply), fallbackText: reply.text };
     case "skipped":
     case "cancelled":
     case "error":
@@ -484,8 +610,12 @@ function callbackButton(options: {
   label: string;
   type: "primary" | "default" | "danger";
   value: Record<string, string>;
+  confirm?: {
+    title: string;
+    text: string;
+  };
 }): Record<string, unknown> {
-  return {
+  const button: Record<string, unknown> = {
     tag: "button",
     element_id: options.elementId,
     text: {
@@ -500,6 +630,19 @@ function callbackButton(options: {
       },
     ],
   };
+  if (options.confirm) {
+    button.confirm = {
+      title: {
+        tag: "plain_text",
+        content: options.confirm.title,
+      },
+      text: {
+        tag: "plain_text",
+        content: options.confirm.text,
+      },
+    };
+  }
+  return button;
 }
 
 function actionButtonRow(buttons: Record<string, unknown>[]): Record<string, unknown> {

@@ -185,6 +185,75 @@ describe("player states", () => {
     expect(liveStatus).toHaveTextContent("正在等待安全重试");
     expect(screen.getByText(/4 秒后重试/)).toBeInTheDocument();
   });
+
+  it("supports in-browser search, queue-add, and recent request history tabs in QueueRail", async () => {
+    const onSearchTracks = vi.fn().mockResolvedValue([
+      {
+        id: "t1",
+        uri: "spotify:track:t1",
+        name: "晴天",
+        artists: "周杰伦",
+        album: "叶惠美",
+        imageUrl: null,
+        durationMs: 269_000,
+        externalUrl: null,
+        explicit: false,
+        sourceLabel: "网易云音乐",
+      },
+    ]);
+    const onAddToQueue = vi.fn().mockResolvedValue({
+      ok: true,
+      alreadyQueued: false,
+      trackName: "晴天",
+      artists: "周杰伦",
+      deviceName: "办公室音箱",
+      requestedByName: "网页控制台",
+      position: 1,
+      estimatedWaitMs: 60_000,
+      message: "已将“晴天”加入播放队列",
+    });
+    const onLoadHistory = vi.fn().mockResolvedValue([
+      {
+        trackUri: "spotify:track:h1",
+        trackName: "稻香",
+        artists: "周杰伦",
+        requestedByName: "阿哲",
+        requestedAt: "2026-12-21T06:00:00.000Z",
+      },
+    ]);
+
+    render(
+      <QueueRail
+        authorized
+        items={[nextTrack]}
+        loading={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        onSearchTracks={onSearchTracks}
+        onAddToQueue={onAddToQueue}
+        onLoadHistory={onLoadHistory}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("tab", { name: "搜歌点歌" }));
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索歌曲" }), {
+      target: { value: "晴天 周杰伦" },
+    });
+    fireEvent.submit(screen.getByRole("searchbox", { name: "搜索歌曲" }).closest("form")!);
+
+    expect(await screen.findByText("晴天")).toBeInTheDocument();
+    expect(screen.getByText("网易云音乐")).toBeInTheDocument();
+    expect(onSearchTracks).toHaveBeenCalledWith("晴天 周杰伦");
+
+    fireEvent.click(screen.getByRole("button", { name: "将 晴天 加入队列" }));
+    expect(await screen.findByText("已入队")).toBeInTheDocument();
+    expect(onAddToQueue).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("tab", { name: "最近点歌" }));
+    expect(await screen.findByText("稻香")).toBeInTheDocument();
+    expect(screen.getByText(/由 阿哲 点/)).toBeInTheDocument();
+    expect(onLoadHistory).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("device picker", () => {

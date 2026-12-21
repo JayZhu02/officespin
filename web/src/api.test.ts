@@ -74,6 +74,77 @@ describe("jukeboxApi", () => {
       message: "Spotify 请求过于频繁，请稍后重试。",
     });
   });
+
+  it("searches tracks, adds to queue, and fetches recent request history", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        query: "晴天",
+        items: [
+          {
+            id: "t1",
+            uri: "spotify:track:t1",
+            name: "晴天",
+            artists: "周杰伦",
+            album: "叶惠美",
+            imageUrl: null,
+            durationMs: 269_000,
+            externalUrl: null,
+            explicit: false,
+            sourceLabel: "网易云音乐",
+          },
+        ],
+      })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        ok: true,
+        alreadyQueued: false,
+        trackName: "晴天",
+        artists: "周杰伦",
+        deviceName: "办公室音箱",
+        requestedByName: "网页控制台",
+        position: 1,
+        estimatedWaitMs: 60_000,
+        message: "已将“晴天”加入播放队列",
+      })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        items: [
+          {
+            trackUri: "spotify:track:t1",
+            trackName: "晴天",
+            artists: "周杰伦",
+            requestedByName: "小林",
+            requestedAt: "2026-12-21T06:00:00.000Z",
+          },
+        ],
+      })));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const searchRes = await jukeboxApi.searchTracks("晴天");
+    expect(searchRes.items[0]?.sourceLabel).toBe("网易云音乐");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/search?q=%E6%99%B4%E5%A4%A9",
+      expect.objectContaining({ credentials: "same-origin" }),
+    );
+
+    const addRes = await jukeboxApi.addToQueue("spotify:track:t1");
+    expect(addRes.ok).toBe(true);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/queue/add",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ uri: "spotify:track:t1" }),
+      }),
+    );
+
+    const historyRes = await jukeboxApi.getHistory(25);
+    expect(historyRes.items[0]?.requestedByName).toBe("小林");
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      "/api/history?limit=25",
+      expect.objectContaining({ credentials: "same-origin" }),
+    );
+  });
 });
 
 const adminSettings: AdminSettingsResponse = {

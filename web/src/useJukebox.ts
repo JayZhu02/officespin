@@ -576,6 +576,7 @@ export function useJukebox() {
     busyAction,
     busyDeviceId,
     toast,
+    notify,
     dismissToast,
     refreshAll,
     refreshQueue,

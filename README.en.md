@@ -30,19 +30,20 @@ Local browser ── React player ───────────────�
 
 ## Implemented features
 
-- `搜索+<title/artist/album>` returns five candidates; reply with a number to add one to the queue
-- `点歌 <title/artist/Spotify URL>` queues Spotify URLs directly; keyword requests search ten results and sort deterministically by title, artist, album, and version, with ambiguous results reduced to five candidates
+- `搜索+<title/artist/album>`, `搜歌 <keywords>`, or a bare Feishu `@bot <title artist>`: on Feishu, unrecognized non-volume text triggers search automatically and returns an interactive Card JSON 2.0 picker with up to 10 ranked candidates across two pages (`换一批（6-10）`), while still supporting numeric replies
+- Empty `@bot` mention on Feishu replies with a quick-help interactive card featuring **Now Playing**, **Queue**, and **Skip** buttons
+- `点歌 <title/artist/Spotify URL>` queues Spotify, NetEase, and QQ single-track links directly behind the current track; keyword requests on Feishu open the interactive search card first (DingTalk keeps high-confidence auto-queueing with five candidates on ambiguity)
 - `点歌 网易云 <keywords>` and `点歌 QQ音乐 <keywords>` restrict a search to one source platform; standard NetEase Cloud Music and QQ Music single-track links are also supported
 - NetEase and QQ results are conservatively matched to Spotify by title, artist, album, and duration; if no trustworthy equivalent exists, DingBeat rejects the request instead of queuing an unrelated track with the same title
-- Successful requests report the expected queue position and an estimated wait based on the current track's remaining time and the tracks ahead
+- Successful requests report the expected queue position, requester display name, and an estimated wait based on the current track's remaining time and the tracks ahead
 - `我的点歌` (aliases: `我的`, `额度`) shows the user's three most recent requests, current position, and estimated wait
-- `当前`, `队列`, `状态`, `设备`, `取消选择`, and `帮助`; every user can also run `切歌`
+- `当前`, `队列`, `状态`, `设备`, `取消选择`, and `帮助`; every user can also run `切歌` (Feishu card skip buttons include a native confirmation dialog and show `由 xxx 切到下一首`)
 - Administrator commands: `暂停`, `继续`, and `音量 35`
 - DingTalk and Feishu configurations are saved separately, with only one platform active at a time; switching connects the new platform first and keeps the old connection if the attempt fails
 - Feishu group messages must mention the bot by default, while direct messages can contain commands without a mention; `我的ID` returns the administrator ID for the active platform
 - Explicit tracks are filtered by default; there is no per-user request quota, while recent-track deduplication and serialized message processing remain enabled
 - Spotify OAuth tokens refresh automatically and are stored only in the local `data/` directory
-- Local web player, dedicated `/settings` administration page, device selection, playback controls, queue refresh, and `/health` endpoint
+- Local web player with requester attribution, in-browser song search & add-to-queue (`GET /api/search`, `POST /api/queue/add`), recent 24-hour request history (`GET /api/history`), dedicated `/settings` administration page, device selection, playback controls, queue refresh, and `/health` endpoint
 - App secrets and client secrets saved through the web UI are encrypted with Windows CurrentUser DPAPI; APIs report only whether a secret is configured and never return its plaintext
 - Spotify playback, queue, and device reads are cached for 5, 15, and 60 seconds respectively; concurrent reads are coalesced, and circuit breaking plus backoff protect upstream services and logs during outages
 - The DingTalk work queue holds up to 100 messages by default; overloaded messages are still acknowledged immediately, and a group receives at most one busy notice every 60 seconds
@@ -88,13 +89,20 @@ Official reference: [DingTalk Stream bot tutorial](https://opensource.dingtalk.c
 
 The project pins `dingtalk-stream@2.1.6-beta.1`. Although the upstream repository has a `v2.1.6` tag, npm does not currently provide an installable stable `2.1.6` package. The pinned npm release includes exponential backoff and concurrency protection for reconnect storms. DingBeat observes the SDK connection state and does not layer a second reconnect loop on top of it.
 
-### Feishu
+### Feishu (default)
 
 1. Create a custom enterprise application in the [Feishu Open Platform](https://open.feishu.cn/) and enable its bot capability.
-2. Under **Events and Callbacks**, choose **Receive events through a long connection** and subscribe to `im.message.receive_v1`.
-3. Grant the permissions required to receive messages and send messages as the bot, then publish the application.
-4. Save the App ID and App Secret, and add the bot to the target group.
+2. Under **Events and Callbacks**:
+   - **Events:** choose **Receive events through a long connection** and subscribe to `im.message.receive_v1`.
+   - **Callbacks:** choose **Receive callbacks through a long connection** and subscribe to `card.action.trigger` (required for interactive search selection, pagination, queue refresh, and card skip actions).
+3. Grant the required permissions and publish the application:
+   - `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
+   - `im:message:update` (asynchronous card patching when an action takes longer than 2.2 seconds)
+   - `contact:user.base:readonly` (recommended for displaying real requester names; `im:chat.members:read` is also used as a group-member fallback, otherwise requesters appear as `飞书群友`)
+4. Save the App ID and App Secret, publish the version, and add the bot to the target group.
 5. By default, only group messages that mention `@bot` trigger commands; direct messages can contain commands without a mention. Both policies can be adjusted on the web settings page.
+
+> Interactive card behavior: sending `@bot 晴天 周杰伦`, `@bot 点歌 晴天`, or `@bot 搜歌 稻香` in a Feishu group returns a Card JSON 2.0 search picker with pagination (`换一批（6-10）`). Mentioning `@bot` with no text replies with a quick-help card. Clicking **加入队列** queues the track behind the current song and updates the card in place with queue position, requester name, and ETA. `队列` and `当前` also render interactive cards with refresh and confirmation-guarded skip buttons.
 
 The Feishu integration uses the official [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk). See the [official Feishu long-connection guide](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode) for platform configuration.
 
@@ -113,12 +121,12 @@ There are two supported configuration paths:
 2. **Environment variables:** provide Spotify credentials and one set of DingTalk or Feishu credentials in `.env`. For example:
 
 ```dotenv
-ACTIVE_CHAT_PLATFORM=dingtalk
-DINGTALK_CLIENT_ID=
-DINGTALK_CLIENT_SECRET=
-# To use Feishu, set ACTIVE_CHAT_PLATFORM=feishu and provide:
-# FEISHU_APP_ID=
-# FEISHU_APP_SECRET=
+ACTIVE_CHAT_PLATFORM=feishu
+FEISHU_APP_ID=
+FEISHU_APP_SECRET=
+# To use DingTalk instead, set ACTIVE_CHAT_PLATFORM=dingtalk and provide:
+# DINGTALK_CLIENT_ID=
+# DINGTALK_CLIENT_SECRET=
 SPOTIFY_CLIENT_ID=
 SPOTIFY_CLIENT_SECRET=
 SPOTIFY_REDIRECT_URI=http://127.0.0.1:3000/auth/spotify/callback
@@ -261,7 +269,25 @@ Soak summaries measure actual `jukebox-*.jsonl` growth, Spotify failure events, 
 
 ### Persistent operation on Windows
 
-You can use Windows Task Scheduler:
+#### Option 1: One-click current-user logon autostart (recommended for office desktops)
+
+Run `npm.cmd run build` once, then register a current-user Windows Scheduled Task (no UAC elevation required; single-instance check skips startup if port `3000` is already healthy):
+
+```powershell
+# Register logon autostart
+npm.cmd run ops:autostart:install
+
+# Inspect scheduled task status
+npm.cmd run ops:autostart:status
+
+# Manually start a single hidden background instance from the workspace root
+npm.cmd run ops:run-local
+
+# Remove logon autostart
+npm.cmd run ops:autostart:uninstall
+```
+
+#### Option 2: Managed release directory (`ops:deploy`)
 
 1. Complete one `npm.cmd run ops:deploy`.
 2. Create a task triggered **At startup** or **At log on**.

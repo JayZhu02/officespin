@@ -8,6 +8,7 @@ import {
   WSClient,
   type BotIdentity,
   type CardActionEvent,
+  type Logger as LarkSdkLogger,
   type NormalizedMessage,
   type RawCardActionEvent,
   type RawMessageEvent,
@@ -225,6 +226,7 @@ const defaultLogger: FeishuBotLogger = {
  */
 class SdkFeishuChannel implements FeishuChannel {
   private readonly rawClient: Client;
+  private readonly sdkLogger: LarkSdkLogger;
   private rawWsClient: WSClient | undefined;
   private botIdentity: BotIdentity | undefined;
   private readonly userNameCache = new Map<
@@ -242,10 +244,29 @@ class SdkFeishuChannel implements FeishuChannel {
     | undefined;
 
   constructor(private readonly options: FeishuChannelFactoryOptions) {
+    this.sdkLogger = {
+      error: (...args: unknown[]) => {
+        const errorArg = args.find((arg): arg is Error => arg instanceof Error);
+        if (errorArg) {
+          this.emitError(errorArg);
+          return;
+        }
+        const summary = args
+          .map((arg) => (typeof arg === "string" ? arg : typeof arg))
+          .join(" ")
+          .trim();
+        if (summary) this.emitError(new Error(summary));
+      },
+      warn: () => undefined,
+      info: () => undefined,
+      debug: () => undefined,
+      trace: () => undefined,
+    };
     this.rawClient = new Client({
       appId: options.appId,
       appSecret: options.appSecret,
       domain: Domain.Feishu,
+      logger: this.sdkLogger,
       loggerLevel: LoggerLevel.error,
     });
   }
@@ -254,6 +275,7 @@ class SdkFeishuChannel implements FeishuChannel {
     const botIdentity = await this.fetchBotIdentity();
     this.botIdentity = botIdentity;
     const dispatcher = new EventDispatcher({
+      logger: this.sdkLogger,
       loggerLevel: LoggerLevel.error,
     }).register({
       "im.message.receive_v1": async (raw: unknown) => {
@@ -292,6 +314,7 @@ class SdkFeishuChannel implements FeishuChannel {
         appId: this.options.appId,
         appSecret: this.options.appSecret,
         domain: Domain.Feishu,
+        logger: this.sdkLogger,
         loggerLevel: LoggerLevel.error,
         autoReconnect: true,
         handshakeTimeoutMs: this.options.handshakeTimeoutMs,
@@ -832,7 +855,11 @@ export class FeishuBot implements ChatPlatformBot {
         "warn",
         "FEISHU_MESSAGE_INVALID",
         "忽略格式不合法的飞书消息",
-        { messageId: message?.messageId },
+        {
+          messageId: message?.messageId,
+          contentType: message?.rawContentType,
+          hasContent: Boolean(nonEmptyString(message?.content)),
+        },
         sensitiveValues,
       );
       return;
@@ -1617,14 +1644,19 @@ function toSafeCardErrorMessage(error: unknown, fallback: string): string {
 function isValidNormalizedMessage(
   message: NormalizedMessage,
 ): boolean {
-  return Boolean(
-    message
-    && nonEmptyString(message.messageId)
-    && nonEmptyString(message.chatId)
-    && (message.chatType === "p2p" || message.chatType === "group")
-    && nonEmptyString(message.senderId)
-    && nonEmptyString(message.content),
-  );
+  if (
+    !message
+    || !nonEmptyString(message.messageId)
+    || !nonEmptyString(message.chatId)
+    || (message.chatType !== "p2p" && message.chatType !== "group")
+    || !nonEmptyString(message.senderId)
+  ) {
+    return false;
+  }
+  if (nonEmptyString(message.content)) return true;
+  // A bare "@bot" text mention strips down to empty content; allow it so the
+  // command layer can reply with the interactive help card.
+  return message.rawContentType === "text" && message.mentionedBot === true;
 }
 
 function messageSensitiveValues(message: Partial<NormalizedMessage>): string[] {

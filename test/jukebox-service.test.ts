@@ -909,3 +909,92 @@ test("selectSearchCandidateBySession returns alreadyQueued when track is already
   assert.equal(repeatCancel.kind, "cancelled");
   assert.equal(repeatCancel.cancelled, false);
 });
+
+test("supports prefix-free Feishu search, 10-track pagination, help replies, and skipper attribution", async () => {
+  const tenTracks = Array.from({ length: 10 }, (_, idx) =>
+    searchTrack(`track-${idx + 1}`, `晴天 版本 ${idx + 1}`, "周杰伦", "叶惠美"),
+  );
+  const queued: SpotifyTrack[] = [];
+  let skips = 0;
+  const spotify = {
+    async searchTracks() {
+      return tenTracks;
+    },
+    async resolveTrack(ref: string) {
+      const found = tenTracks.find((item) => item.uri === ref);
+      if (!found) throw new Error("not found");
+      return found;
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async skipToNext() {
+      skips += 1;
+    },
+    async getPlaybackState() {
+      return undefined;
+    },
+    async getQueue() {
+      return { currently_playing: null, queue: queued.slice(-1) };
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const context = {
+    platform: "feishu" as const,
+    userId: "ou_jay",
+    userName: "小林",
+    conversationId: "feishu:oc_group",
+  };
+
+  // Unknown text turns into search card when treatUnknownAsSearch is enabled.
+  const searchReply = await service.executeRich(
+    { kind: "unknown", original: "晴天 周杰伦" },
+    context,
+    { preferSearchCard: true, treatUnknownAsSearch: true },
+  );
+  assert.equal(searchReply.kind, "search_results");
+  assert.equal(searchReply.tracks.length, 10);
+  assert.equal(searchReply.page, 0);
+
+  // Page 1 shows tracks 6-10 in fallback text and allows selecting index 7.
+  const pageTwo = service.getSearchPageBySession(searchReply.sessionId, 1);
+  assert.equal(pageTwo.page, 1);
+  assert.equal(pageTwo.tracks.length, 10);
+
+  const selectedSeventh = await service.selectSearchCandidateBySession(
+    searchReply.sessionId,
+    7,
+    context,
+  );
+  assert.equal(selectedSeventh.kind, "queued");
+  assert.equal(selectedSeventh.track.id, "track-7");
+
+  // Malformed volume command is NOT hijacked as song search.
+  const malformedVolume = await service.executeRich(
+    { kind: "unknown", original: "音量 -1" },
+    context,
+    { preferSearchCard: true, treatUnknownAsSearch: true },
+  );
+  assert.equal(malformedVolume.kind, "text");
+  assert.match(malformedVolume.text, /没看懂/);
+
+  // Help returns structured help reply.
+  const helpReply = await service.executeRich({ kind: "help" }, context);
+  assert.equal(helpReply.kind, "help");
+  assert.equal(helpReply.isAdmin, false);
+
+  // Skip includes the skipper's display name.
+  const skipReply = await service.executeRich({ kind: "skip" }, context);
+  assert.equal(skips, 1);
+  assert.equal(skipReply.kind, "skipped");
+  assert.equal(skipReply.text, "⏭️ 由 小林 切到下一首。");
+
+  // Web console helpers search up to 10 tracks and queue by URI.
+  const webResults = await service.searchTracksForWeb("晴天");
+  assert.equal(webResults.length, 10);
+  const webQueued = await service.queueTrackForWeb("spotify:track:track-2", "前台同事");
+  assert.equal(webQueued.kind, "queued");
+  assert.equal(webQueued.requestedByName, "前台同事");
+  assert.equal(queued.at(-1)?.id, "track-2");
+});

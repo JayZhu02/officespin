@@ -1,7 +1,15 @@
-import { ListMusic, LoaderCircle, RefreshCw } from "lucide-react";
+import { Check, Clock, ListMusic, LoaderCircle, Plus, RefreshCw, Search } from "lucide-react";
+import { type FormEvent, useCallback, useState } from "react";
 import { formatDuration, itemAlbum, itemArtist } from "../format";
 import { remainingEstimateMs } from "../sync-presentation";
-import type { QueueItemView } from "../types";
+import type {
+  QueueAddResponse,
+  QueueItemView,
+  RequestHistoryItemView,
+  SearchTrackItemView,
+} from "../types";
+
+type RailTab = "queue" | "search" | "history";
 
 interface QueueRailProps {
   authorized: boolean;
@@ -15,6 +23,30 @@ interface QueueRailProps {
   loading: boolean;
   refreshing: boolean;
   onRefresh: () => void;
+  onSearchTracks?: (query: string) => Promise<SearchTrackItemView[]>;
+  onAddToQueue?: (track: SearchTrackItemView) => Promise<QueueAddResponse>;
+  onLoadHistory?: () => Promise<RequestHistoryItemView[]>;
+}
+
+function formatHistoryTime(isoTimestamp: string, now: number): string {
+  const parsed = Date.parse(isoTimestamp);
+  if (!Number.isFinite(parsed)) return "";
+  const date = new Date(parsed);
+  const current = new Date(now);
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  const sameDay =
+    date.getFullYear() === current.getFullYear()
+    && date.getMonth() === current.getMonth()
+    && date.getDate() === current.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  return `${month}/${day} ${hh}:${mm}`;
+}
+
+function formatErrorMessage(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback;
 }
 
 export function QueueRail({
@@ -29,7 +61,21 @@ export function QueueRail({
   loading,
   refreshing,
   onRefresh,
+  onSearchTracks,
+  onAddToQueue,
+  onLoadHistory,
 }: QueueRailProps) {
+  const [activeTab, setActiveTab] = useState<RailTab>("queue");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<SearchTrackItemView[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [addingUri, setAddingUri] = useState<string | null>(null);
+  const [addedUris, setAddedUris] = useState<ReadonlySet<string>>(() => new Set());
+  const [historyItems, setHistoryItems] = useState<RequestHistoryItemView[] | null>(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+
   const displayedTotalItems = Math.max(items.length, totalItems ?? items.length);
   const remainingTotalMs = remainingEstimateMs(
     totalEstimatedWaitMs,
@@ -38,91 +84,374 @@ export function QueueRail({
     isPlaying,
   );
   const totalEtaMinutes = remainingTotalMs === null ? null : Math.ceil(remainingTotalMs / 60_000);
+  const showTabs = Boolean(onSearchTracks || onLoadHistory);
+
+  const loadHistory = useCallback(async () => {
+    if (!onLoadHistory) return;
+    setHistoryLoading(true);
+    setHistoryError(null);
+    try {
+      const next = await onLoadHistory();
+      setHistoryItems(next);
+    } catch (error) {
+      setHistoryError(formatErrorMessage(error, "点歌记录加载失败，请稍后重试。"));
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [onLoadHistory]);
+
+  const handleSelectTab = (tab: RailTab) => {
+    setActiveTab(tab);
+    if (tab === "history" && onLoadHistory && !historyLoading) {
+      void loadHistory();
+    }
+  };
+
+  const handleSearchSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!onSearchTracks || !authorized) return;
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      setSearchError("请输入歌名、歌手或歌曲链接。");
+      return;
+    }
+    setSearching(true);
+    setSearchError(null);
+    try {
+      const results = await onSearchTracks(trimmed);
+      setSearchResults(results);
+    } catch (error) {
+      setSearchError(formatErrorMessage(error, "搜索失败，请稍后重试。"));
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const handleAddTrack = async (track: SearchTrackItemView) => {
+    if (!onAddToQueue || addingUri) return;
+    setAddingUri(track.uri);
+    setSearchError(null);
+    try {
+      await onAddToQueue(track);
+      setAddedUris((previous) => {
+        const next = new Set(previous);
+        next.add(track.uri);
+        return next;
+      });
+      if (historyItems !== null && onLoadHistory) {
+        void loadHistory();
+      }
+    } catch (error) {
+      setSearchError(formatErrorMessage(error, "加入队列失败，请稍后重试。"));
+    } finally {
+      setAddingUri(null);
+    }
+  };
+
+  const handleHeaderRefresh = () => {
+    if (activeTab === "history" && onLoadHistory) {
+      void loadHistory();
+      return;
+    }
+    onRefresh();
+  };
+
+  const headerTitle = activeTab === "search"
+    ? "网页点歌"
+    : activeTab === "history"
+      ? "最近点歌"
+      : "接下来";
+
+  const headerSubtitle = activeTab === "search"
+    ? "支持 Spotify、网易云/QQ 关键词及单曲链接"
+    : activeTab === "history"
+      ? `最近 24 小时共 ${historyItems?.length ?? 0} 条记录`
+      : (
+        <>
+          共 {displayedTotalItems} 首
+          {totalEtaMinutes === null ? null : <> · 约 {totalEtaMinutes} 分钟</>}
+        </>
+      );
+
+  const isRefreshBusy = activeTab === "history" ? historyLoading : refreshing;
 
   return (
-    <aside className="queue-rail" aria-labelledby="queue-heading" aria-busy={loading || refreshing}>
+    <aside
+      className="queue-rail"
+      aria-labelledby="queue-heading"
+      aria-busy={loading || refreshing || searching || historyLoading}
+    >
       <div className="queue-header">
         <div className="queue-heading-copy">
-          <h2 id="queue-heading">接下来</h2>
-          <p>
-            共 {displayedTotalItems} 首
-            {totalEtaMinutes === null ? null : <> · 约 {totalEtaMinutes} 分钟</>}
-          </p>
+          <h2 id="queue-heading">{headerTitle}</h2>
+          <p>{headerSubtitle}</p>
         </div>
         <div className="queue-header-tools">
-          <span className="queue-count" aria-label={`队列中共有 ${displayedTotalItems} 首歌`}>
-            {displayedTotalItems.toString().padStart(2, "0")}
-          </span>
-          <button
-            type="button"
-            aria-label={refreshing ? "正在刷新播放队列" : "刷新播放队列"}
-            title="刷新播放队列"
-            disabled={refreshing}
-            onClick={onRefresh}
-          >
-            {refreshing
-              ? <LoaderCircle className="spin" size={19} strokeWidth={1.8} />
-              : <RefreshCw size={19} strokeWidth={1.8} />}
-          </button>
+          {activeTab === "queue" ? (
+            <span className="queue-count" aria-label={`队列中共有 ${displayedTotalItems} 首歌`}>
+              {displayedTotalItems.toString().padStart(2, "0")}
+            </span>
+          ) : null}
+          {activeTab !== "search" ? (
+            <button
+              type="button"
+              aria-label={
+                activeTab === "history"
+                  ? (historyLoading ? "正在刷新最近点歌" : "刷新最近点歌")
+                  : (refreshing ? "正在刷新播放队列" : "刷新播放队列")
+              }
+              title={activeTab === "history" ? "刷新最近点歌" : "刷新播放队列"}
+              disabled={isRefreshBusy}
+              onClick={handleHeaderRefresh}
+            >
+              {isRefreshBusy
+                ? <LoaderCircle className="spin" size={19} strokeWidth={1.8} />
+                : <RefreshCw size={19} strokeWidth={1.8} />}
+            </button>
+          ) : null}
         </div>
       </div>
 
-      {stale ? <p className="queue-stale-notice">队列数据可能已过期，正在等待同步。</p> : null}
+      {showTabs ? (
+        <div className="queue-tabs" role="tablist" aria-label="队列与点歌视图">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "queue"}
+            className={`queue-tab${activeTab === "queue" ? " is-active" : ""}`}
+            onClick={() => handleSelectTab("queue")}
+          >
+            <ListMusic size={14} aria-hidden="true" />
+            <span>队列</span>
+          </button>
+          {onSearchTracks ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "search"}
+              className={`queue-tab${activeTab === "search" ? " is-active" : ""}`}
+              onClick={() => handleSelectTab("search")}
+            >
+              <Search size={14} aria-hidden="true" />
+              <span>搜歌点歌</span>
+            </button>
+          ) : null}
+          {onLoadHistory ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "history"}
+              className={`queue-tab${activeTab === "history" ? " is-active" : ""}`}
+              onClick={() => handleSelectTab("history")}
+            >
+              <Clock size={14} aria-hidden="true" />
+              <span>最近点歌</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
 
-      {loading ? (
-        <div className="queue-list" aria-label="正在加载播放队列" role="status">
-          {[0, 1, 2, 3].map((index) => (
-            <div className="queue-skeleton" key={index}>
-              <span />
-              <div><i /><i /></div>
-            </div>
-          ))}
-        </div>
-      ) : items.length > 0 ? (
-        <ol className="queue-list">
-          {items.map((item, index) => {
-            const secondary = [itemArtist(item), itemAlbum(item)].filter(Boolean).join(" · ");
-            const remainingWaitMs = remainingEstimateMs(
-              item.estimatedWaitMs,
-              estimatedAt,
-              now,
-              isPlaying,
-            );
-            const requestDetails = [
-              item.requestedByName ? `由 ${item.requestedByName} 点` : null,
-              remainingWaitMs === null
-                ? null
-                : remainingWaitMs === 0
-                  ? "即将播放"
-                  : `约 ${Math.ceil(remainingWaitMs / 60_000)} 分钟后`,
-            ].filter(Boolean).join(" · ");
-            return (
-              <li className="queue-item" key={`${item.uri}-${item.position}`}>
-                <span className="queue-index">{item.position.toString().padStart(2, "0")}</span>
-                <div className="queue-copy">
-                  <strong>{item.name}</strong>
-                  <span>{secondary}</span>
-                  {requestDetails ? <span className="queue-request-meta">{requestDetails}</span> : null}
+      {activeTab === "queue" ? (
+        <>
+          {stale ? <p className="queue-stale-notice">队列数据可能已过期，正在等待同步。</p> : null}
+
+          {loading ? (
+            <div className="queue-list" aria-label="正在加载播放队列" role="status">
+              {[0, 1, 2, 3].map((index) => (
+                <div className="queue-skeleton" key={index}>
+                  <span />
+                  <div><i /><i /></div>
                 </div>
-                {index === 0 ? (
-                  <span className="queue-playing-bars" aria-label="下一首"><i /><i /><i /></span>
-                ) : null}
-                <span className="queue-duration">{formatDuration(item.durationMs)}</span>
-              </li>
-            );
-          })}
-        </ol>
-      ) : (
-        <div className="queue-empty" role="status">
-          <ListMusic size={34} strokeWidth={1.35} aria-hidden="true" />
-          <strong>{authorized ? "队列还是空的" : "连接 Spotify 后查看队列"}</strong>
-          <p>
-            {authorized
-              ? "在群里发送“点歌/搜歌 歌曲名”，选好曲目后歌曲会出现在这里。"
-              : "完成 Spotify 授权后，这里会显示接下来播放的歌曲。"}
-          </p>
+              ))}
+            </div>
+          ) : items.length > 0 ? (
+            <ol className="queue-list">
+              {items.map((item, index) => {
+                const secondary = [itemArtist(item), itemAlbum(item)].filter(Boolean).join(" · ");
+                const remainingWaitMs = remainingEstimateMs(
+                  item.estimatedWaitMs,
+                  estimatedAt,
+                  now,
+                  isPlaying,
+                );
+                const requestDetails = [
+                  item.requestedByName ? `由 ${item.requestedByName} 点` : null,
+                  remainingWaitMs === null
+                    ? null
+                    : remainingWaitMs === 0
+                      ? "即将播放"
+                      : `约 ${Math.ceil(remainingWaitMs / 60_000)} 分钟后`,
+                ].filter(Boolean).join(" · ");
+                return (
+                  <li className="queue-item" key={`${item.uri}-${item.position}`}>
+                    <span className="queue-index">{item.position.toString().padStart(2, "0")}</span>
+                    <div className="queue-copy">
+                      <strong>{item.name}</strong>
+                      <span>{secondary}</span>
+                      {requestDetails ? <span className="queue-request-meta">{requestDetails}</span> : null}
+                    </div>
+                    {index === 0 ? (
+                      <span className="queue-playing-bars" aria-label="下一首"><i /><i /><i /></span>
+                    ) : null}
+                    <span className="queue-duration">{formatDuration(item.durationMs)}</span>
+                  </li>
+                );
+              })}
+            </ol>
+          ) : (
+            <div className="queue-empty" role="status">
+              <ListMusic size={34} strokeWidth={1.35} aria-hidden="true" />
+              <strong>{authorized ? "队列还是空的" : "连接 Spotify 后查看队列"}</strong>
+              <p>
+                {authorized
+                  ? "在飞书群里 @机器人 发送歌名，或切换到「搜歌点歌」直接点歌。"
+                  : "完成 Spotify 授权后，这里会显示接下来播放的歌曲。"}
+              </p>
+            </div>
+          )}
+        </>
+      ) : null}
+
+      {activeTab === "search" ? (
+        <div className="queue-search-panel">
+          {!authorized ? (
+            <div className="queue-empty" role="status">
+              <Search size={32} strokeWidth={1.35} aria-hidden="true" />
+              <strong>连接 Spotify 后即可搜歌点歌</strong>
+              <p>完成 Spotify 授权后，可以直接在这里搜索并加入公放队列。</p>
+            </div>
+          ) : (
+            <>
+              <form className="queue-search-form" onSubmit={(event) => void handleSearchSubmit(event)}>
+                <input
+                  type="search"
+                  className="queue-search-input"
+                  aria-label="搜索歌曲"
+                  placeholder="搜歌名/歌手，支持「网易云 歌名」或链接"
+                  value={searchQuery}
+                  onChange={(event) => setSearchQuery(event.target.value)}
+                  disabled={searching}
+                />
+                <button
+                  type="submit"
+                  className="queue-search-submit"
+                  disabled={searching || !searchQuery.trim()}
+                >
+                  {searching ? <LoaderCircle className="spin" size={16} /> : <Search size={16} />}
+                  <span>{searching ? "搜索中" : "搜索"}</span>
+                </button>
+              </form>
+
+              {searchError ? <p className="queue-search-error" role="alert">{searchError}</p> : null}
+
+              {searching ? (
+                <div className="queue-list" aria-label="正在搜索歌曲" role="status">
+                  {[0, 1, 2].map((index) => (
+                    <div className="queue-skeleton" key={index}>
+                      <span />
+                      <div><i /><i /></div>
+                    </div>
+                  ))}
+                </div>
+              ) : searchResults === null ? (
+                <div className="queue-empty" role="status">
+                  <Search size={32} strokeWidth={1.35} aria-hidden="true" />
+                  <strong>搜一首想听的歌</strong>
+                  <p>输入歌名、歌手，或粘贴 Spotify / 网易云 / QQ 音乐单曲链接。</p>
+                </div>
+              ) : searchResults.length === 0 ? (
+                <div className="queue-empty" role="status">
+                  <Search size={32} strokeWidth={1.35} aria-hidden="true" />
+                  <strong>没有找到匹配曲目</strong>
+                  <p>试试补充歌手名、专辑名，或换一种关键词。</p>
+                </div>
+              ) : (
+                <ol className="queue-list">
+                  {searchResults.map((track) => {
+                    const isAdding = addingUri === track.uri;
+                    const isAdded = addedUris.has(track.uri);
+                    const secondary = [track.artists, track.album].filter(Boolean).join(" · ");
+                    return (
+                      <li className="queue-search-item" key={track.uri}>
+                        <div className="queue-copy">
+                          <strong>{track.name}</strong>
+                          <span>{secondary}</span>
+                          <span className="queue-search-meta">
+                            {formatDuration(track.durationMs)}
+                            {track.sourceLabel ? (
+                              <em className="queue-source-badge">{track.sourceLabel}</em>
+                            ) : null}
+                          </span>
+                        </div>
+                        {onAddToQueue ? (
+                          <button
+                            type="button"
+                            className={`queue-add-button${isAdded ? " is-added" : ""}`}
+                            disabled={Boolean(addingUri)}
+                            aria-label={`将 ${track.name} 加入队列`}
+                            onClick={() => void handleAddTrack(track)}
+                          >
+                            {isAdding ? (
+                              <LoaderCircle className="spin" size={14} aria-hidden="true" />
+                            ) : isAdded ? (
+                              <Check size={14} aria-hidden="true" />
+                            ) : (
+                              <Plus size={14} aria-hidden="true" />
+                            )}
+                            <span>{isAdding ? "加入中" : isAdded ? "已入队" : "加入队列"}</span>
+                          </button>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ol>
+              )}
+            </>
+          )}
         </div>
-      )}
+      ) : null}
+
+      {activeTab === "history" ? (
+        <div className="queue-history-panel">
+          {historyError ? <p className="queue-search-error" role="alert">{historyError}</p> : null}
+
+          {historyLoading && historyItems === null ? (
+            <div className="queue-list" aria-label="正在加载最近点歌" role="status">
+              {[0, 1, 2, 3].map((index) => (
+                <div className="queue-skeleton" key={index}>
+                  <span />
+                  <div><i /><i /></div>
+                </div>
+              ))}
+            </div>
+          ) : historyItems && historyItems.length > 0 ? (
+            <ol className="queue-list">
+              {historyItems.map((entry, index) => {
+                const metaParts = [
+                  entry.requestedByName ? `由 ${entry.requestedByName} 点` : "点歌记录",
+                  formatHistoryTime(entry.requestedAt, now),
+                ].filter(Boolean).join(" · ");
+                return (
+                  <li className="queue-history-item" key={`${entry.trackUri}-${entry.requestedAt}-${index}`}>
+                    <span className="queue-index">{String(index + 1).padStart(2, "0")}</span>
+                    <div className="queue-copy">
+                      <strong>{entry.trackName}</strong>
+                      <span>{entry.artists || "未知歌手"}</span>
+                      <span className="queue-request-meta">{metaParts}</span>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          ) : (
+            <div className="queue-empty" role="status">
+              <Clock size={32} strokeWidth={1.35} aria-hidden="true" />
+              <strong>暂无最近点歌记录</strong>
+              <p>大家在飞书群或网页点歌后，最近 24 小时的记录会展示在这里。</p>
+            </div>
+          )}
+        </div>
+      ) : null}
     </aside>
   );
 }

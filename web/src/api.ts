@@ -5,7 +5,10 @@ import type {
   DevicesResponse,
   PlayerAction,
   PlayerResponse,
+  QueueAddResponse,
   QueueView,
+  RequestHistoryResponse,
+  SearchTracksResponse,
   TestChatPlatformRequest,
   TestChatPlatformResponse,
   UpdateAdminSettingsRequest,
@@ -103,6 +106,30 @@ export const jukeboxApi = {
       method: "PUT",
       body: JSON.stringify({ deviceId, play }),
     });
+  },
+
+  searchTracks(query: string, signal?: AbortSignal) {
+    return request<SearchTracksResponse>(
+      `/api/search?q=${encodeURIComponent(query)}`,
+      { signal },
+    );
+  },
+
+  addToQueue(uri: string, requestedByName?: string) {
+    const payload = requestedByName?.trim()
+      ? { uri, requestedByName: requestedByName.trim() }
+      : { uri };
+    return request<QueueAddResponse>("/api/queue/add", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getHistory(limit = 20, signal?: AbortSignal) {
+    return request<RequestHistoryResponse>(
+      `/api/history?limit=${encodeURIComponent(String(limit))}`,
+      { signal },
+    );
   },
 };
 

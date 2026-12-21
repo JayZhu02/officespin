@@ -33,6 +33,10 @@ export interface RecentRequest {
   requestedAt: number;
 }
 
+export interface RequestHistoryEntry extends RecentRequest {
+  requestedByName: string | null;
+}
+
 export interface UserRequestSummary {
   recentRequests: RecentRequest[];
 }
@@ -151,6 +155,28 @@ export class RequestLedger {
       .map(toRecentRequest);
 
     return { recentRequests };
+  }
+
+  /**
+   * Returns recent requests across all users within the retention window, newest first,
+   * without exposing raw platform user IDs.
+   */
+  getRecentHistory(limit = 20, now = Date.now()): RequestHistoryEntry[] {
+    const safeLimit = Number.isFinite(limit)
+      ? Math.max(1, Math.min(100, Math.trunc(limit)))
+      : 20;
+    const cutoff = this.retentionCutoff(now);
+    return this.requests
+      .filter((record) => record.requestedAt > cutoff)
+      .sort((left, right) => right.requestedAt - left.requestedAt)
+      .slice(0, safeLimit)
+      .map((record) => ({
+        trackUri: record.trackUri,
+        trackName: record.trackName,
+        artists: record.artists,
+        requestedByName: displayNameFor(record) ?? null,
+        requestedAt: record.requestedAt,
+      }));
   }
 
   /**

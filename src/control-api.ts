@@ -169,6 +169,53 @@ export interface PlayerDeviceRequest {
   play: boolean;
 }
 
+export interface SearchTrackItemView {
+  id: string;
+  uri: string;
+  name: string;
+  artists: string;
+  album: string | null;
+  imageUrl: string | null;
+  durationMs: number;
+  externalUrl: string | null;
+  explicit: boolean;
+  sourceLabel: string | null;
+}
+
+export interface SearchTracksResponse {
+  query: string;
+  items: SearchTrackItemView[];
+}
+
+export interface QueueAddRequest {
+  uri: string;
+  requestedByName?: string;
+}
+
+export interface QueueAddResponse {
+  ok: true;
+  alreadyQueued: boolean;
+  trackName: string;
+  artists: string;
+  deviceName: string | null;
+  requestedByName: string | null;
+  position: number | null;
+  estimatedWaitMs: number | null;
+  message: string;
+}
+
+export interface RequestHistoryItemView {
+  trackUri: string;
+  trackName: string;
+  artists: string;
+  requestedByName: string | null;
+  requestedAt: string;
+}
+
+export interface RequestHistoryResponse {
+  items: RequestHistoryItemView[];
+}
+
 export interface ApiErrorResponse {
   error: string;
   message: string;

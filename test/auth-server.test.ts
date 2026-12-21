@@ -704,6 +704,102 @@ test("rejects DNS-rebinding hostnames and preserves non-API method errors", asyn
   });
 });
 
+test("serves /api/search, /api/queue/add (with Origin enforcement), and /api/history", async () => {
+  const spotify = new FakeSpotify();
+  const sampleTrack = queuedTrack(1, "spotify:track:abc123");
+  sampleTrack.name = "晴天";
+  sampleTrack.artists = [{ id: "a1", name: "周杰伦" }];
+  sampleTrack.catalog_source = {
+    provider: "netease",
+    id: "185709",
+    name: "晴天",
+    artists: ["周杰伦"],
+    externalUrl: "https://music.163.com/song?id=185709",
+  };
+  const addedCalls: Array<{ uri: string; requestedByName?: string }> = [];
+  const server = new AuthServer(config(), spotify, {
+    port: 0,
+    requestLedger: {
+      matchQueueRequests: () => [],
+      getRecentHistory: () => [
+        {
+          trackUri: sampleTrack.uri,
+          trackName: sampleTrack.name,
+          artists: "周杰伦",
+          requestedByName: "小林",
+          requestedAt: Date.parse("2026-12-21T06:00:00.000Z"),
+        },
+      ],
+    },
+    jukebox: {
+      async searchTracksForWeb(query) {
+        if (query === "empty") return [];
+        return [sampleTrack];
+      },
+      async queueTrackForWeb(uri, requestedByName) {
+        addedCalls.push({ uri, requestedByName });
+        return {
+          kind: "queued",
+          text: "✅ 已加入播放队列",
+          track: sampleTrack,
+          deviceName: "办公室音箱",
+          queueEstimate: "⏳ 预计第 1 首轮到",
+          position: 1,
+          estimatedWaitMs: 60_000,
+          alreadyQueued: false,
+          requestedByName: requestedByName ?? "网页控制台",
+          persisted: true,
+        };
+      },
+    },
+  });
+  await server.start();
+  try {
+    const baseUrl = server.getAddress()!.url;
+
+    const searchRes = await fetch(`${baseUrl}/api/search?q=${encodeURIComponent("晴天")}`);
+    assert.equal(searchRes.status, 200);
+    const searchJson = await searchRes.json() as { query: string; items: Array<Record<string, unknown>> };
+    assert.equal(searchJson.query, "晴天");
+    assert.equal(searchJson.items.length, 1);
+    assert.equal(searchJson.items[0]!.sourceLabel, "网易云音乐");
+
+    const badSearch = await fetch(`${baseUrl}/api/search?q=`);
+    assert.equal(badSearch.status, 400);
+
+    const noOriginAdd = await fetch(`${baseUrl}/api/queue/add`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ uri: sampleTrack.uri }),
+    });
+    assert.equal(noOriginAdd.status, 403);
+
+    const addRes = await fetch(`${baseUrl}/api/queue/add`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: baseUrl,
+      },
+      body: JSON.stringify({ uri: sampleTrack.uri, requestedByName: "前台同事" }),
+    });
+    assert.equal(addRes.status, 200);
+    const addJson = await addRes.json() as Record<string, unknown>;
+    assert.equal(addJson.ok, true);
+    assert.equal(addJson.trackName, "晴天");
+    assert.equal(addJson.requestedByName, "前台同事");
+    assert.deepEqual(addedCalls, [{ uri: sampleTrack.uri, requestedByName: "前台同事" }]);
+
+    const historyRes = await fetch(`${baseUrl}/api/history`);
+    assert.equal(historyRes.status, 200);
+    const historyJson = await historyRes.json() as { items: Array<Record<string, unknown>> };
+    assert.equal(historyJson.items.length, 1);
+    assert.equal(historyJson.items[0]!.requestedByName, "小林");
+    assert.equal(historyJson.items[0]!.requestedAt, "2026-12-21T06:00:00.000Z");
+  } finally {
+    await server.stop();
+  }
+});
+
 function config(): AppConfig {
   return {
     dingtalk: {

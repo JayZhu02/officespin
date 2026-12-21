@@ -22,6 +22,7 @@ export type JukeboxReply =
       sessionId: string;
       query: string;
       tracks: readonly SpotifyTrack[];
+      page?: number;
       expiresInMinutes: number;
       needsChoice: boolean;
     }
@@ -59,6 +60,11 @@ export type JukeboxReply =
       kind: "cancelled";
       text: string;
       cancelled: boolean;
+    }
+  | {
+      kind: "help";
+      text: string;
+      isAdmin: boolean;
     }
   | {
       kind: "error";
