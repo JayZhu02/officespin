@@ -29,6 +29,7 @@ export type JukeboxReply =
       query: string;
       tracks: readonly SpotifyTrack[];
       page?: number;
+      initiatedByName?: string;
       expiresInMinutes: number;
       needsChoice: boolean;
     }

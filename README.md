@@ -98,12 +98,13 @@ Spotify Development Mode 对应用所有者、Premium 状态及授权用户数�
    - `im:message:send_as_bot`（以机器人身份发送消息）
    - `im:message.group_at_msg:readonly`（读取群聊中 `@机器人` 的消息）
    - `im:message.p2p_msg:readonly`（读取单聊消息）
-   - `im:message:update`（更新已发送的交互卡片，用于慢响应超过 2.2 秒时的异步卡片刷新）
+   - `im:message:update`（更新已发送的交互卡片，用于搜索占位卡原地刷新及慢响应异步更新）
    - `contact:user.base:readonly`（可选但推荐：获取点歌人真实姓名，也可改用 `im:chat.members:read` 读取群成员昵称；未开通时将显示为“飞书群友”）
+   - `im:resource`（可选：上传并缓存 Spotify 专辑封面缩略图到飞书卡片；未开通时自动优雅降级为无图卡片，不影响使用）
 4. 记下 App ID 和 App Secret，发布应用版本并把机器人加入目标群。
 5. 群聊默认只有 `@机器人` 的文本消息会触发命令；私聊默认可直接发送。两项策略都可在 Web 设置页调整。
 
-> 交互卡片行为：在飞书群里直接发 `@机器人 晴天 周杰伦`（或 `@机器人 点歌 晴天` / `@机器人 搜歌 稻香`），机器人会回复带「换一批（6-10）」翻页的搜索结果卡片；空 `@机器人` 会弹出快捷帮助卡片；点击任意一首右侧的「加入队列」按钮，就会把歌曲添加到 Spotify 当前播放曲目的下一顺位，并原地更新卡片显示排位、点歌人和预计等待时间；`队列` 与 `当前` 也会返回带「刷新」和二次确认「切歌」按钮的卡片。
+> 交互卡片行为：在飞书群里直接发 `@机器人 晴天 周杰伦`（兼容富文本 `post` 消息），机器人会先秒回「🔎 正在搜歌…」占位卡再原地刷新为带「换一批（6-10）」与「改搜网易云 / 改搜QQ音乐」切源按钮的搜索卡片（取消按钮仅发起人或管理员可点）；空 `@机器人` 弹出的帮助卡片与队列/当前播放/点歌榜卡片底部均内嵌「卡片内搜歌框」，可置顶当群固定点歌台；`点歌榜` 与 `我的点歌` 卡片支持一键「再点」；`当前` 卡片带文本进度条及管理员「暂停/继续」「音量 ±10%」控台；如需防群刷屏可在 `.env` 开启 `FEISHU_REPLY_IN_THREAD=true`。
 
 飞书接入使用官方 [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk)；长连接配置可参考[飞书官方长连接模式说明](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode)。
 

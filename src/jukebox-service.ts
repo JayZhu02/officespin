@@ -75,7 +75,8 @@ export type RequestHistoryPort = Pick<
 export type JukeboxConfiguration = Pick<AppConfig, "policy"> & {
   dingtalk: Pick<AppConfig["dingtalk"], "adminUserIds">;
   feishu?: {
-    adminUserIds: ReadonlySet<string>;
+    adminUserIds?: ReadonlySet<string>;
+    replyInThread?: boolean;
   };
 };
 
@@ -118,10 +119,7 @@ export class JukeboxService {
     context: CommandContext,
     options: ExecuteRichOptions = {},
   ): Promise<JukeboxReply> {
-    const adminUserIds = context.platform === "feishu"
-      ? this.config.feishu?.adminUserIds
-      : this.config.dingtalk.adminUserIds;
-    const isAdmin = Boolean(context.isLocalAdmin || adminUserIds?.has(context.userId));
+    const isAdmin = this.isAdminContext(context);
     const preferSearchCard = options.preferSearchCard ?? false;
 
     switch (command.kind) {
@@ -212,12 +210,68 @@ export class JukeboxService {
     });
   }
 
-  cancelSearchBySession(sessionId: string): JukeboxReply {
+  cancelSearchBySession(
+    sessionId: string,
+    requester?: { userId: string; isAdmin?: boolean },
+  ): JukeboxReply {
+    if (requester) {
+      let existing;
+      try {
+        existing = this.searches.getSessionById(sessionId);
+      } catch (error) {
+        if (
+          error instanceof UserVisibleError
+          && (error.code === "SEARCH_SESSION_NOT_FOUND" || error.code === "SEARCH_SESSION_EXPIRED")
+        ) {
+          return {
+            kind: "cancelled",
+            cancelled: false,
+            text: "该搜索卡片已失效或已处理。",
+          };
+        }
+        throw error;
+      }
+      if (existing.initiatorUserId !== requester.userId && !requester.isAdmin) {
+        throw new UserVisibleError(
+          "只有发起搜索的同事或管理员可以取消这张选歌卡。",
+          "CANCEL_FORBIDDEN",
+        );
+      }
+    }
     const cancelled = this.searches.cancelBySessionId(sessionId);
     return {
       kind: "cancelled",
       cancelled,
       text: cancelled ? "✅ 已取消本次搜索选歌。" : "该搜索卡片已失效或已处理。",
+    };
+  }
+
+  async queueTrackUri(
+    uri: string,
+    context: CommandContext,
+  ): Promise<Extract<JukeboxReply, { kind: "queued" }>> {
+    const reference = uri.trim();
+    if (!reference) {
+      throw new UserVisibleError("缺少歌曲标识，无法加入队列。", "INVALID_TRACK_REFERENCE");
+    }
+    return this.serializeRequest(async () => {
+      const track = await this.catalog.resolveTrack(reference, this.config.policy.allowExplicit);
+      return this.queueTrackRich(track, context);
+    });
+  }
+
+  async adjustVolume(
+    delta: number,
+    context: CommandContext,
+  ): Promise<{ volumePercent: number; text: string }> {
+    this.assertAdmin(this.isAdminContext(context));
+    const playback = await this.spotify.getPlaybackState();
+    const currentVolume = playback?.device?.volume_percent ?? 50;
+    const nextVolume = Math.min(100, Math.max(0, Math.round(currentVolume + delta)));
+    await this.spotify.setVolume(nextVolume);
+    return {
+      volumePercent: nextVolume,
+      text: `🔊 音量已设为 ${nextVolume}%。`,
     };
   }
 
@@ -245,6 +299,7 @@ export class JukeboxService {
       query: session.query,
       tracks: session.tracks,
       page: normalizedPage,
+      initiatedByName: session.initiatorUserName,
       expiresInMinutes: this.config.policy.searchResultMinutes,
       needsChoice: false,
     };
@@ -315,6 +370,7 @@ export class JukeboxService {
       query,
       tracks: session.tracks,
       page: 0,
+      initiatedByName: session.initiatorUserName,
       expiresInMinutes: this.config.policy.searchResultMinutes,
       needsChoice: true,
     };
@@ -338,6 +394,7 @@ export class JukeboxService {
       query,
       tracks: session.tracks,
       page: 0,
+      initiatedByName: session.initiatorUserName,
       expiresInMinutes: this.config.policy.searchResultMinutes,
       needsChoice: false,
     };
@@ -731,6 +788,13 @@ export class JukeboxService {
         ? "✅ 已取消本次候选选择。"
         : "当前没有待选择的搜索结果。",
     };
+  }
+
+  private isAdminContext(context: CommandContext): boolean {
+    const adminUserIds = context.platform === "feishu"
+      ? this.config.feishu?.adminUserIds
+      : this.config.dingtalk.adminUserIds;
+    return Boolean(context.isLocalAdmin || adminUserIds?.has(context.userId));
   }
 
   private assertAdmin(isAdmin: boolean): void {

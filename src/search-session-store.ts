@@ -6,12 +6,15 @@ import type { SpotifyTrack } from "./spotify-types.js";
 export interface SearchSessionContext {
   conversationId?: string;
   userId: string;
+  userName?: string;
 }
 
 export interface SearchSession {
   sessionId: string;
   query: string;
   tracks: SpotifyTrack[];
+  initiatorUserId: string;
+  initiatorUserName?: string;
   createdAt: number;
   updatedAt: number;
   expiresAt: number;
@@ -77,6 +80,8 @@ export class SearchSessionStore {
       sessionId: this.createSessionId(),
       query,
       tracks: tracks.map(cloneTrack),
+      initiatorUserId: context.userId,
+      initiatorUserName: context.userName?.trim() || undefined,
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
       expiresAt: now + this.ttlMilliseconds,

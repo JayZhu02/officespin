@@ -1,6 +1,7 @@
 import type { JukeboxReply } from "./jukebox-reply.js";
 import { formatDuration, trackLabel } from "./jukebox-service.js";
-import { providerLabel } from "./music-catalog-router.js";
+import { parseCatalogScopedQuery, providerLabel } from "./music-catalog-router.js";
+import type { SpotifyPlayableItem } from "./spotify-types.js";
 
 export type FeishuCardHeaderTemplate =
   | "blue"
@@ -42,12 +43,19 @@ export type FeishuCardAction =
   | { action: "select_track"; sessionId: string; index: number }
   | { action: "page_search"; sessionId: string; page: number }
   | { action: "cancel_search"; sessionId: string }
+  | { action: "form_search"; query: string }
+  | { action: "switch_source"; provider: "spotify" | "netease" | "qq"; query: string }
+  | { action: "queue_uri"; uri: string }
+  | { action: "toggle_playback"; target: "play" | "pause" }
+  | { action: "adjust_volume"; delta: number }
   | { action: "show_queue" }
   | { action: "refresh_queue" }
   | { action: "show_current" }
   | { action: "refresh_current" }
   | { action: "show_leaderboard" }
   | { action: "skip_track" };
+
+export type CoverImageKeyMap = ReadonlyMap<string, string>;
 
 const SKIP_CONFIRM_DIALOG = {
   title: "确认切歌？",
@@ -71,7 +79,15 @@ export interface FeishuCardCallbackResponse {
   };
 }
 
-export function parseFeishuCardAction(rawValue: unknown): FeishuCardAction | null {
+export interface ParseCardActionExtras {
+  formValue?: Record<string, unknown>;
+  inputValue?: string;
+}
+
+export function parseFeishuCardAction(
+  rawValue: unknown,
+  extras?: ParseCardActionExtras,
+): FeishuCardAction | null {
   let value = rawValue;
   if (typeof value === "string") {
     try {
@@ -116,6 +132,52 @@ export function parseFeishuCardAction(rawValue: unknown): FeishuCardAction | nul
       if (!sessionId) return null;
       return { action: "cancel_search", sessionId };
     }
+    case "form_search": {
+      const formQuery = typeof extras?.formValue?.query === "string"
+        ? extras.formValue.query
+        : typeof extras?.inputValue === "string"
+          ? extras.inputValue
+          : typeof record.query === "string"
+            ? record.query
+            : "";
+      const query = formQuery.trim();
+      if (query.length > 200) return null;
+      return { action: "form_search", query };
+    }
+    case "switch_source": {
+      const provider = typeof record.provider === "string" ? record.provider.trim() : "";
+      const query = typeof record.query === "string" ? record.query.trim() : "";
+      if (
+        (provider !== "spotify" && provider !== "netease" && provider !== "qq")
+        || !query
+        || query.length > 160
+      ) {
+        return null;
+      }
+      return { action: "switch_source", provider, query };
+    }
+    case "queue_uri": {
+      const uri = typeof record.uri === "string" ? record.uri.trim() : "";
+      if (!uri.startsWith("spotify:track:") || uri.length > 120) return null;
+      return { action: "queue_uri", uri };
+    }
+    case "toggle_playback": {
+      const target = typeof record.target === "string" ? record.target.trim() : "";
+      if (target !== "play" && target !== "pause") return null;
+      return { action: "toggle_playback", target };
+    }
+    case "adjust_volume": {
+      const rawDelta = record.delta;
+      const parsedDelta = typeof rawDelta === "number"
+        ? rawDelta
+        : typeof rawDelta === "string" && /^-?\d+$/.test(rawDelta.trim())
+          ? Number(rawDelta.trim())
+          : Number.NaN;
+      if (!Number.isInteger(parsedDelta) || parsedDelta === 0 || parsedDelta < -50 || parsedDelta > 50) {
+        return null;
+      }
+      return { action: "adjust_volume", delta: parsedDelta };
+    }
     case "show_queue":
     case "refresh_queue":
     case "show_current":
@@ -128,8 +190,39 @@ export function parseFeishuCardAction(rawValue: unknown): FeishuCardAction | nul
   }
 }
 
+export function collectReplyCoverImageUrls(reply: JukeboxReply): string[] {
+  const urls = new Set<string>();
+  switch (reply.kind) {
+    case "search_results": {
+      const pageSize = 5;
+      const maxPage = Math.max(0, Math.ceil(reply.tracks.length / pageSize) - 1);
+      const page = Math.min(Math.max(0, reply.page ?? 0), maxPage);
+      const visible = reply.tracks.slice(page * pageSize, (page + 1) * pageSize);
+      for (const track of visible) {
+        const url = coverImageUrlForItem(track);
+        if (url) urls.add(url);
+      }
+      break;
+    }
+    case "queued": {
+      const url = coverImageUrlForItem(reply.track);
+      if (url) urls.add(url);
+      break;
+    }
+    case "current": {
+      const url = coverImageUrlForItem(reply.playback?.item);
+      if (url) urls.add(url);
+      break;
+    }
+    default:
+      break;
+  }
+  return [...urls];
+}
+
 export function buildSearchResultsCard(
   reply: Extract<JukeboxReply, { kind: "search_results" }>,
+  coverImageKeys?: CoverImageKeyMap,
 ): FeishuCard2 {
   const pageSize = 5;
   const totalTracks = reply.tracks.length;
@@ -147,107 +240,103 @@ export function buildSearchResultsCard(
     const source = track.catalog_source
       ? ` · ${providerLabel(track.catalog_source.provider)}`
       : "";
+    const coverImg = coverImgElement(
+      coverImageUrlForItem(track),
+      track.name,
+      coverImageKeys,
+      "tiny",
+    );
+
+    const columns: Record<string, unknown>[] = [];
+    if (coverImg) {
+      columns.push({
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [coverImg],
+      });
+    }
+    columns.push(
+      {
+        tag: "column",
+        width: "weighted",
+        weight: 4,
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "markdown",
+            content: `**${displayIndex}. ${markdownTrackTitle(track.name, track.external_urls?.spotify)}**\n${escapeMarkdown(artists)} · ${escapeMarkdown(album)} · ${duration}${escapeMarkdown(source)}`,
+          },
+        ],
+      },
+      {
+        tag: "column",
+        width: "auto",
+        vertical_align: "center",
+        elements: [
+          callbackButton({
+            elementId: `btn_select_${displayIndex}`,
+            label: "加入队列",
+            type: offset === 0 ? "primary" : "default",
+            value: {
+              action: "select_track",
+              sessionId: reply.sessionId,
+              index: String(displayIndex),
+            },
+          }),
+        ],
+      },
+    );
 
     elements.push({
       tag: "column_set",
       flex_mode: "none",
       horizontal_spacing: "8px",
       horizontal_align: "left",
-      columns: [
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 4,
-          vertical_align: "center",
-          elements: [
-            {
-              tag: "markdown",
-              content: `**${displayIndex}. ${markdownTrackTitle(track.name, track.external_urls?.spotify)}**\n${escapeMarkdown(artists)} · ${escapeMarkdown(album)} · ${duration}${escapeMarkdown(source)}`,
-            },
-          ],
-        },
-        {
-          tag: "column",
-          width: "auto",
-          vertical_align: "center",
-          elements: [
-            callbackButton({
-              elementId: `btn_select_${displayIndex}`,
-              label: "加入队列",
-              type: offset === 0 ? "primary" : "default",
-              value: {
-                action: "select_track",
-                sessionId: reply.sessionId,
-                index: String(displayIndex),
-              },
-            }),
-          ],
-        },
-      ],
+      columns,
     });
   });
 
-  const footerColumns: Record<string, unknown>[] = [
-    {
-      tag: "column",
-      width: "weighted",
-      weight: 4,
-      vertical_align: "center",
-      elements: [
-        {
-          tag: "markdown",
-          content: `点击「加入队列」将排在当前歌曲后播放（也可在 ${reply.expiresInMinutes} 分钟内回复序号）。`,
-        },
-      ],
-    },
-  ];
+  const footerButtons: Record<string, unknown>[] = [];
   if (totalTracks > pageSize) {
     const nextPage = page === 0 ? 1 : 0;
-    footerColumns.push({
-      tag: "column",
-      width: "auto",
-      vertical_align: "center",
-      elements: [
-        callbackButton({
-          elementId: "btn_page_search",
-          label: page === 0
-            ? `换一批（6-${Math.min(10, totalTracks)}）`
-            : "上一页（1-5）",
-          type: "default",
-          value: {
-            action: "page_search",
-            sessionId: reply.sessionId,
-            page: String(nextPage),
-          },
-        }),
-      ],
-    });
-  }
-  footerColumns.push({
-    tag: "column",
-    width: "auto",
-    vertical_align: "center",
-    elements: [
+    footerButtons.push(
       callbackButton({
-        elementId: "btn_cancel_search",
-        label: "取消",
+        elementId: "btn_page_search",
+        label: page === 0
+          ? `换一批（6-${Math.min(10, totalTracks)}）`
+          : "上一页（1-5）",
         type: "default",
         value: {
-          action: "cancel_search",
+          action: "page_search",
           sessionId: reply.sessionId,
+          page: String(nextPage),
         },
       }),
-    ],
-  });
+    );
+  }
+  footerButtons.push(...sourceSwitchButtons(reply.query));
+  footerButtons.push(
+    callbackButton({
+      elementId: "btn_cancel_search",
+      label: "取消",
+      type: "default",
+      value: {
+        action: "cancel_search",
+        sessionId: reply.sessionId,
+      },
+    }),
+  );
 
+  const initiatorHint = reply.initiatedByName
+    ? `由 ${escapeMarkdown(reply.initiatedByName)} 发起 · `
+    : "";
   elements.push({ tag: "hr" });
   elements.push({
-    tag: "column_set",
-    flex_mode: "none",
-    horizontal_spacing: "8px",
-    horizontal_align: "left",
-    columns: footerColumns,
+    tag: "markdown",
+    content: `${initiatorHint}点击「加入队列」将排在当前歌曲后播放（${reply.expiresInMinutes} 分钟内有效，也可回复序号）。`,
   });
+  elements.push(actionButtonRow(footerButtons));
 
   const baseSubtitle = reply.needsChoice
     ? "请点击选择要加入播放队列的歌曲"
@@ -277,9 +366,43 @@ export function buildSearchResultsCard(
   };
 }
 
+export function buildNotFoundCard(query: string, message: string): FeishuCard2 {
+  const switchers = sourceSwitchButtons(query);
+  const elements: Record<string, unknown>[] = [
+    {
+      tag: "markdown",
+      content: escapeMarkdown(message),
+    },
+  ];
+  if (switchers.length > 0) {
+    elements.push({ tag: "hr" }, actionButtonRow(switchers));
+  }
+  elements.push({ tag: "hr" }, inlineSearchForm());
+  return {
+    schema: "2.0",
+    config: { update_multi: true },
+    header: {
+      template: "orange",
+      title: {
+        tag: "plain_text",
+        content: truncateText(`🔎 未搜到：${query}`, 64),
+      },
+      subtitle: {
+        tag: "plain_text",
+        content: "可一键切换曲库来源，或在下方重新搜歌",
+      },
+    },
+    body: {
+      direction: "vertical",
+      elements,
+    },
+  };
+}
+
 export function buildQueuedCard(
   reply: Extract<JukeboxReply, { kind: "queued" }>,
   operatorName?: string,
+  coverImageKeys?: CoverImageKeyMap,
 ): FeishuCard2 {
   const artists = reply.track.artists.map((artist) => artist.name).join("、") || "未知歌手";
   const album = reply.track.album?.name ?? "未知专辑";
@@ -305,6 +428,34 @@ export function buildQueuedCard(
     lines.push("⚠️ 已入队，但本地点歌记录暂未保存，请勿重复提交。");
   }
 
+  const coverImg = coverImgElement(
+    coverImageUrlForItem(reply.track),
+    reply.track.name,
+    coverImageKeys,
+    "small",
+  );
+  const summaryElement: Record<string, unknown> = coverImg
+    ? {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "12px",
+        horizontal_align: "left",
+        columns: [
+          { tag: "column", width: "auto", vertical_align: "top", elements: [coverImg] },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 4,
+            vertical_align: "center",
+            elements: [{ tag: "markdown", content: lines.join("\n") }],
+          },
+        ],
+      }
+    : {
+        tag: "markdown",
+        content: lines.join("\n"),
+      };
+
   return {
     schema: "2.0",
     config: { update_multi: true },
@@ -318,10 +469,7 @@ export function buildQueuedCard(
     body: {
       direction: "vertical",
       elements: [
-        {
-          tag: "markdown",
-          content: lines.join("\n"),
-        },
+        summaryElement,
         { tag: "hr" },
         actionButtonRow([
           callbackButton({
@@ -335,6 +483,12 @@ export function buildQueuedCard(
             label: "当前播放",
             type: "default",
             value: { action: "show_current" },
+          }),
+          callbackButton({
+            elementId: "btn_leaderboard",
+            label: "点歌榜",
+            type: "default",
+            value: { action: "show_leaderboard" },
           }),
         ]),
       ],
@@ -418,6 +572,8 @@ export function buildQueueCard(
             value: { action: "show_current" },
           }),
         ]),
+        { tag: "hr" },
+        inlineSearchForm(),
       ],
     },
   };
@@ -425,23 +581,35 @@ export function buildQueueCard(
 
 export function buildCurrentCard(
   reply: Extract<JukeboxReply, { kind: "current" }>,
+  coverImageKeys?: CoverImageKeyMap,
+  notice?: string,
 ): FeishuCard2 {
   const playback = reply.playback;
   let bodyContent = "当前没有检测到正在播放的曲目。";
   let title = "🎵 当前播放";
   let template: FeishuCardHeaderTemplate = "grey";
+  let coverImg: Record<string, unknown> | null = null;
+  const isPlaying = Boolean(playback?.is_playing);
 
   if (playback?.item) {
-    const isPlaying = playback.is_playing;
     title = isPlaying ? "▶️ 正在播放" : "⏸️ 已暂停";
     template = isPlaying ? "turquoise" : "orange";
-    const progress = `${formatDuration(playback.progress_ms ?? 0)} / ${formatDuration(playback.item.duration_ms)}`;
+    const progressMs = playback.progress_ms ?? 0;
+    const durationMs = playback.item.duration_ms;
+    const progress = `${renderProgressBar(progressMs, durationMs)} ${formatDuration(progressMs)} / ${formatDuration(durationMs)}`;
+    const volumeSuffix = typeof playback.device?.volume_percent === "number"
+      ? ` · 音量 ${playback.device.volume_percent}%`
+      : "";
     const spotifyLink = spotifyExternalLinkLine(playback.item.external_urls?.spotify);
-    const lines = [
+    const lines: string[] = [];
+    if (notice?.trim()) {
+      lines.push(`**${escapeMarkdown(notice.trim())}**`, "");
+    }
+    lines.push(
       `**${escapeMarkdown(trackLabel(playback.item))}**`,
-      `⏱️ 进度：${progress}`,
-      `🔈 设备：${escapeMarkdown(playback.device?.name ?? "未知设备")}`,
-    ];
+      `⏱️ ${progress}`,
+      `🔈 设备：${escapeMarkdown(playback.device?.name ?? "未知设备")}${volumeSuffix}`,
+    );
     if (reply.requestedByName) {
       lines.push(`🙋 点歌人：${escapeMarkdown(reply.requestedByName)}`);
     }
@@ -449,7 +617,90 @@ export function buildCurrentCard(
       lines.push(spotifyLink);
     }
     bodyContent = lines.join("\n");
+    coverImg = coverImgElement(
+      coverImageUrlForItem(playback.item),
+      playback.item.name,
+      coverImageKeys,
+      "small",
+    );
+  } else if (notice?.trim()) {
+    bodyContent = `**${escapeMarkdown(notice.trim())}**\n\n${bodyContent}`;
   }
+
+  const contentElement: Record<string, unknown> = coverImg
+    ? {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "12px",
+        horizontal_align: "left",
+        columns: [
+          { tag: "column", width: "auto", vertical_align: "top", elements: [coverImg] },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 4,
+            vertical_align: "center",
+            elements: [{ tag: "markdown", content: bodyContent }],
+          },
+        ],
+      }
+    : {
+        tag: "markdown",
+        content: bodyContent,
+      };
+
+  const elements: Record<string, unknown>[] = [
+    contentElement,
+    { tag: "hr" },
+    actionButtonRow([
+      callbackButton({
+        elementId: "btn_refresh_current",
+        label: "刷新",
+        type: "default",
+        value: { action: "refresh_current" },
+      }),
+      callbackButton({
+        elementId: "btn_skip_track",
+        label: "切歌",
+        type: "primary",
+        value: { action: "skip_track" },
+        confirm: SKIP_CONFIRM_DIALOG,
+      }),
+      callbackButton({
+        elementId: "btn_show_queue",
+        label: "查看队列",
+        type: "default",
+        value: { action: "show_queue" },
+      }),
+    ]),
+  ];
+
+  if (playback?.item) {
+    elements.push(
+      actionButtonRow([
+        callbackButton({
+          elementId: "btn_toggle_play",
+          label: isPlaying ? "暂停（管理员）" : "继续（管理员）",
+          type: "default",
+          value: { action: "toggle_playback", target: isPlaying ? "pause" : "play" },
+        }),
+        callbackButton({
+          elementId: "btn_vol_down",
+          label: "音量 -10%",
+          type: "default",
+          value: { action: "adjust_volume", delta: "-10" },
+        }),
+        callbackButton({
+          elementId: "btn_vol_up",
+          label: "音量 +10%",
+          type: "default",
+          value: { action: "adjust_volume", delta: "10" },
+        }),
+      ]),
+    );
+  }
+
+  elements.push({ tag: "hr" }, inlineSearchForm());
 
   return {
     schema: "2.0",
@@ -463,34 +714,7 @@ export function buildCurrentCard(
     },
     body: {
       direction: "vertical",
-      elements: [
-        {
-          tag: "markdown",
-          content: bodyContent,
-        },
-        { tag: "hr" },
-        actionButtonRow([
-          callbackButton({
-            elementId: "btn_refresh_current",
-            label: "刷新",
-            type: "default",
-            value: { action: "refresh_current" },
-          }),
-          callbackButton({
-            elementId: "btn_skip_track",
-            label: "切歌",
-            type: "primary",
-            value: { action: "skip_track" },
-            confirm: SKIP_CONFIRM_DIALOG,
-          }),
-          callbackButton({
-            elementId: "btn_show_queue",
-            label: "查看队列",
-            type: "default",
-            value: { action: "show_queue" },
-          }),
-        ]),
-      ],
+      elements,
     },
   };
 }
@@ -499,9 +723,9 @@ export function buildHelpCard(
   reply: Extract<JukeboxReply, { kind: "help" }>,
 ): FeishuCard2 {
   const lines = [
-    "• **直接搜歌**：`@机器人 晴天 周杰伦`（也支持 `点歌` / `搜歌` + 关键词）",
+    "• **直接搜歌**：`@机器人 晴天 周杰伦`（或在下方输入框直接搜歌）",
     "• **多源搜歌**：`点歌 网易云 歌名` / `点歌 QQ音乐 歌名`",
-    "• **单曲链接**：直接发送 Spotify、网易云或 QQ 音乐单曲链接",
+    "• **单曲链接**：直接发送 Spotify、网易云或 QQ 音乐单曲链接（兼容富文本）",
     "• **常用命令**：`当前` / `队列` / `切歌` / `我的点歌` / `点歌榜` / `状态` / `设备`",
   ];
   if (reply.isAdmin) {
@@ -519,7 +743,7 @@ export function buildHelpCard(
       },
       subtitle: {
         tag: "plain_text",
-        content: "直接 @机器人 歌名 即可弹出选歌卡片",
+        content: "可置顶本卡片，直接在下方输入歌名搜歌点播",
       },
     },
     body: {
@@ -529,6 +753,8 @@ export function buildHelpCard(
           tag: "markdown",
           content: lines.join("\n"),
         },
+        { tag: "hr" },
+        inlineSearchForm(),
         { tag: "hr" },
         actionButtonRow([
           callbackButton({
@@ -565,32 +791,92 @@ export function buildHelpCard(
 export function buildMineCard(
   reply: Extract<JukeboxReply, { kind: "mine" }>,
 ): FeishuCard2 {
-  const lines: string[] = ["**最近点过：**"];
+  const elements: Record<string, unknown>[] = [
+    { tag: "markdown", content: "**最近点过：**" },
+  ];
+
   if (reply.recentRequests.length === 0) {
-    lines.push("（暂无记录）");
+    elements.push({ tag: "markdown", content: "（暂无记录）" });
   } else {
     reply.recentRequests.forEach((record, index) => {
-      lines.push(
-        `${index + 1}. ${escapeMarkdown(record.trackName)} — ${escapeMarkdown(record.artists || "未知歌手")}`,
-      );
+      elements.push({
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "8px",
+        horizontal_align: "left",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 4,
+            vertical_align: "center",
+            elements: [
+              {
+                tag: "markdown",
+                content: `${index + 1}. **${escapeMarkdown(record.trackName)}** — ${escapeMarkdown(record.artists || "未知歌手")}`,
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "auto",
+            vertical_align: "center",
+            elements: [
+              callbackButton({
+                elementId: `btn_mine_${index + 1}`,
+                label: "再点",
+                type: "default",
+                value: {
+                  action: "queue_uri",
+                  uri: record.trackUri,
+                },
+              }),
+            ],
+          },
+        ],
+      });
     });
   }
 
-  lines.push("", "**正在排队：**");
+  const queueLines: string[] = ["**正在排队：**"];
   if (reply.queueUnavailable) {
-    lines.push("排队信息暂不可用。");
+    queueLines.push("排队信息暂不可用。");
   } else if (reply.queuedMatches.length === 0) {
-    lines.push("暂无可可靠匹配的点歌。");
+    queueLines.push("暂无可可靠匹配的点歌。");
   } else {
     for (const match of reply.queuedMatches) {
       const wait = match.estimatedWaitMs === null
         ? "等待时间暂不可用"
         : formatWaitLabel(match.estimatedWaitMs);
-      lines.push(
+      queueLines.push(
         `第 ${match.position} 首 · ${escapeMarkdown(trackLabel(match.item))} · ${wait}`,
       );
     }
   }
+  elements.push({ tag: "hr" }, { tag: "markdown", content: queueLines.join("\n") });
+  elements.push(
+    { tag: "hr" },
+    actionButtonRow([
+      callbackButton({
+        elementId: "btn_show_queue",
+        label: "查看队列",
+        type: "primary",
+        value: { action: "show_queue" },
+      }),
+      callbackButton({
+        elementId: "btn_show_current",
+        label: "当前播放",
+        type: "default",
+        value: { action: "show_current" },
+      }),
+      callbackButton({
+        elementId: "btn_leaderboard",
+        label: "点歌榜",
+        type: "default",
+        value: { action: "show_leaderboard" },
+      }),
+    ]),
+  );
 
   return {
     schema: "2.0",
@@ -610,33 +896,7 @@ export function buildMineCard(
     },
     body: {
       direction: "vertical",
-      elements: [
-        {
-          tag: "markdown",
-          content: lines.join("\n"),
-        },
-        { tag: "hr" },
-        actionButtonRow([
-          callbackButton({
-            elementId: "btn_show_queue",
-            label: "查看队列",
-            type: "primary",
-            value: { action: "show_queue" },
-          }),
-          callbackButton({
-            elementId: "btn_show_current",
-            label: "当前播放",
-            type: "default",
-            value: { action: "show_current" },
-          }),
-          callbackButton({
-            elementId: "btn_leaderboard",
-            label: "点歌榜",
-            type: "default",
-            value: { action: "show_leaderboard" },
-          }),
-        ]),
-      ],
+      elements,
     },
   };
 }
@@ -644,23 +904,87 @@ export function buildMineCard(
 export function buildLeaderboardCard(
   reply: Extract<JukeboxReply, { kind: "leaderboard" }>,
 ): FeishuCard2 {
-  const lines: string[] = [];
+  const elements: Record<string, unknown>[] = [];
   if (reply.totalRequests === 0) {
-    lines.push("最近 24 小时暂无点歌记录，快 `@机器人 歌名` 点第一首歌吧！");
-  } else {
-    lines.push("**🔥 热门曲目**");
-    reply.topTracks.forEach((entry, index) => {
-      lines.push(
-        `${index + 1}. **${escapeMarkdown(entry.trackName)}** — ${escapeMarkdown(entry.artists || "未知歌手")}（${entry.count} 次）`,
-      );
+    elements.push({
+      tag: "markdown",
+      content: "最近 24 小时暂无点歌记录，快 `@机器人 歌名` 或在下方输入框点第一首歌吧！",
     });
-    if (reply.topRequesters.length > 0) {
-      lines.push("", "**🌟 点歌达人**");
-      reply.topRequesters.forEach((entry, index) => {
-        lines.push(`${index + 1}. ${escapeMarkdown(entry.requestedByName)}（${entry.count} 首）`);
+  } else {
+    elements.push({ tag: "markdown", content: "**🔥 热门曲目**" });
+    reply.topTracks.forEach((entry, index) => {
+      elements.push({
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "8px",
+        horizontal_align: "left",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 4,
+            vertical_align: "center",
+            elements: [
+              {
+                tag: "markdown",
+                content: `${index + 1}. **${escapeMarkdown(entry.trackName)}** — ${escapeMarkdown(entry.artists || "未知歌手")}（${entry.count} 次）`,
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "auto",
+            vertical_align: "center",
+            elements: [
+              callbackButton({
+                elementId: `btn_top_${index + 1}`,
+                label: "再点",
+                type: index === 0 ? "primary" : "default",
+                value: {
+                  action: "queue_uri",
+                  uri: entry.trackUri,
+                },
+              }),
+            ],
+          },
+        ],
       });
+    });
+
+    if (reply.topRequesters.length > 0) {
+      const requesterLines = ["**🌟 点歌达人**"];
+      reply.topRequesters.forEach((entry, index) => {
+        requesterLines.push(`${index + 1}. ${escapeMarkdown(entry.requestedByName)}（${entry.count} 首）`);
+      });
+      elements.push({ tag: "hr" }, { tag: "markdown", content: requesterLines.join("\n") });
     }
   }
+
+  elements.push(
+    { tag: "hr" },
+    actionButtonRow([
+      callbackButton({
+        elementId: "btn_refresh_board",
+        label: "刷新榜单",
+        type: "default",
+        value: { action: "show_leaderboard" },
+      }),
+      callbackButton({
+        elementId: "btn_show_queue",
+        label: "查看队列",
+        type: "primary",
+        value: { action: "show_queue" },
+      }),
+      callbackButton({
+        elementId: "btn_show_current",
+        label: "当前播放",
+        type: "default",
+        value: { action: "show_current" },
+      }),
+    ]),
+    { tag: "hr" },
+    inlineSearchForm(),
+  );
 
   return {
     schema: "2.0",
@@ -680,33 +1004,7 @@ export function buildLeaderboardCard(
     },
     body: {
       direction: "vertical",
-      elements: [
-        {
-          tag: "markdown",
-          content: lines.join("\n"),
-        },
-        { tag: "hr" },
-        actionButtonRow([
-          callbackButton({
-            elementId: "btn_refresh_board",
-            label: "刷新榜单",
-            type: "default",
-            value: { action: "show_leaderboard" },
-          }),
-          callbackButton({
-            elementId: "btn_show_queue",
-            label: "查看队列",
-            type: "primary",
-            value: { action: "show_queue" },
-          }),
-          callbackButton({
-            elementId: "btn_show_current",
-            label: "当前播放",
-            type: "default",
-            value: { action: "show_current" },
-          }),
-        ]),
-      ],
+      elements,
     },
   };
 }
@@ -717,6 +1015,14 @@ export function buildCancelledCard(text: string): FeishuCard2 {
 
 export function buildProcessingCard(text = "正在处理请求，请稍候..."): FeishuCard2 {
   return buildNoticeCard("⏳ 处理中", text, "wathet");
+}
+
+export function buildSearchingCard(query: string): FeishuCard2 {
+  return buildNoticeCard(
+    "🔎 正在搜歌…",
+    `正在为您检索“${truncateText(query, 48)}”，请稍候…`,
+    "wathet",
+  );
 }
 
 export function buildNoticeCard(
@@ -746,16 +1052,31 @@ export function buildNoticeCard(
   };
 }
 
-export function toFeishuOutboundReply(reply: JukeboxReply): FeishuOutboundReply {
+export function toFeishuOutboundReply(
+  reply: JukeboxReply,
+  coverImageKeys?: CoverImageKeyMap,
+): FeishuOutboundReply {
   switch (reply.kind) {
     case "search_results":
-      return { kind: "card", card: buildSearchResultsCard(reply), fallbackText: reply.text };
+      return {
+        kind: "card",
+        card: buildSearchResultsCard(reply, coverImageKeys),
+        fallbackText: reply.text,
+      };
     case "queued":
-      return { kind: "card", card: buildQueuedCard(reply), fallbackText: reply.text };
+      return {
+        kind: "card",
+        card: buildQueuedCard(reply, undefined, coverImageKeys),
+        fallbackText: reply.text,
+      };
     case "queue":
       return { kind: "card", card: buildQueueCard(reply), fallbackText: reply.text };
     case "current":
-      return { kind: "card", card: buildCurrentCard(reply), fallbackText: reply.text };
+      return {
+        kind: "card",
+        card: buildCurrentCard(reply, coverImageKeys),
+        fallbackText: reply.text,
+      };
     case "mine":
       return { kind: "card", card: buildMineCard(reply), fallbackText: reply.text };
     case "leaderboard":
@@ -768,6 +1089,130 @@ export function toFeishuOutboundReply(reply: JukeboxReply): FeishuOutboundReply 
     case "text":
       return { kind: "text", text: reply.text };
   }
+}
+
+function inlineSearchForm(): Record<string, unknown> {
+  return {
+    tag: "form",
+    name: "search_form",
+    elements: [
+      {
+        tag: "column_set",
+        flex_mode: "none",
+        horizontal_spacing: "8px",
+        horizontal_align: "left",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 4,
+            vertical_align: "center",
+            elements: [
+              {
+                tag: "input",
+                name: "query",
+                element_id: "in_search_query",
+                placeholder: {
+                  tag: "plain_text",
+                  content: "输入歌名/歌手或链接，直接搜歌…",
+                },
+                width: "fill",
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "auto",
+            vertical_align: "center",
+            elements: [
+              {
+                tag: "button",
+                element_id: "btn_form_search",
+                name: "submit_search",
+                form_action_type: "submit",
+                type: "primary",
+                text: {
+                  tag: "plain_text",
+                  content: "搜歌",
+                },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: {
+                      action: "form_search",
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
+function sourceSwitchButtons(rawQuery: string): Record<string, unknown>[] {
+  const scoped = parseCatalogScopedQuery(rawQuery);
+  const activeProvider: "spotify" | "netease" | "qq" = scoped?.provider ?? "spotify";
+  const baseQuery = (scoped?.query ?? rawQuery).trim();
+  if (!baseQuery || /^https?:\/\//i.test(baseQuery) || baseQuery.startsWith("spotify:")) {
+    return [];
+  }
+  const safeQuery = truncateText(baseQuery, 120);
+  const candidates: Array<{ provider: "spotify" | "netease" | "qq"; elementId: string; label: string }> = [
+    { provider: "spotify", elementId: "btn_src_spotify", label: "改搜Spotify" },
+    { provider: "netease", elementId: "btn_src_netease", label: "改搜网易云" },
+    { provider: "qq", elementId: "btn_src_qq", label: "改搜QQ音乐" },
+  ];
+  return candidates
+    .filter((entry) => entry.provider !== activeProvider)
+    .map((entry) =>
+      callbackButton({
+        elementId: entry.elementId,
+        label: entry.label,
+        type: "default",
+        value: {
+          action: "switch_source",
+          provider: entry.provider,
+          query: safeQuery,
+        },
+      }),
+    );
+}
+
+function coverImageUrlForItem(item: SpotifyPlayableItem | null | undefined): string | null {
+  if (!item || !("artists" in item)) return null;
+  const images = item.album?.images;
+  if (!images || images.length === 0) return null;
+  // Prefer a small/medium thumbnail (~64-300px) to keep uploads fast.
+  const sorted = [...images]
+    .filter((image) => typeof image.url === "string" && image.url.trim().length > 0)
+    .sort((left, right) => (left.width ?? 640) - (right.width ?? 640));
+  const medium = sorted.find((image) => (image.width ?? 300) >= 64);
+  return (medium ?? sorted[0])?.url ?? null;
+}
+
+function coverImgElement(
+  imageUrl: string | null,
+  alt: string,
+  coverImageKeys: CoverImageKeyMap | undefined,
+  size: "tiny" | "small",
+): Record<string, unknown> | null {
+  if (!imageUrl || !coverImageKeys) return null;
+  const imgKey = coverImageKeys.get(imageUrl);
+  if (!imgKey) return null;
+  return {
+    tag: "img",
+    img_key: imgKey,
+    alt: {
+      tag: "plain_text",
+      content: truncateText(alt, 40),
+    },
+    scale_type: "crop_center",
+    size,
+    corner_radius: size === "tiny" ? "6px" : "8px",
+  };
 }
 
 function callbackButton(options: {
@@ -823,6 +1268,14 @@ function actionButtonRow(buttons: Record<string, unknown>[]): Record<string, unk
       elements: [button],
     })),
   };
+}
+
+function renderProgressBar(progressMs: number, durationMs: number, width = 12): string {
+  const safeDuration = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 1;
+  const safeProgress = Math.min(safeDuration, Math.max(0, Number.isFinite(progressMs) ? progressMs : 0));
+  const ratio = safeProgress / safeDuration;
+  const position = Math.min(width - 1, Math.max(0, Math.round(ratio * (width - 1))));
+  return `${"━".repeat(position)}●${"─".repeat(width - 1 - position)}`;
 }
 
 function formatWaitLabel(milliseconds: number): string {

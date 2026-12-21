@@ -101,7 +101,8 @@ test("builds valid Card JSON 2.0 search cards with unique element_ids and string
   assert.ok(serialized.includes("晴天 (Live)"), "parentheses should not be backslash-escaped");
 
   const buttons = collectButtons(card);
-  assert.equal(buttons.length, 3);
+  // 2 select buttons + 2 source-switch buttons (NetEase/QQ) + 1 cancel button
+  assert.equal(buttons.length, 5);
   const firstAction = parseFeishuCardAction(
     ((buttons[0]!.behaviors as Array<Record<string, unknown>>)[0]!).value,
   );
@@ -111,13 +112,22 @@ test("builds valid Card JSON 2.0 search cards with unique element_ids and string
     index: 1,
   });
 
+  const cancelBtn = buttons.find((button) => button.element_id === "btn_cancel_search");
+  assert.ok(cancelBtn);
   const cancelAction = parseFeishuCardAction(
-    ((buttons[2]!.behaviors as Array<Record<string, unknown>>)[0]!).value,
+    ((cancelBtn.behaviors as Array<Record<string, unknown>>)[0]!).value,
   );
   assert.deepEqual(cancelAction, {
     action: "cancel_search",
     sessionId: "sess_abc123",
   });
+
+  const neteaseSwitch = buttons.find((button) => button.element_id === "btn_src_netease");
+  assert.ok(neteaseSwitch);
+  assert.deepEqual(
+    parseFeishuCardAction(((neteaseSwitch.behaviors as Array<Record<string, unknown>>)[0]!).value),
+    { action: "switch_source", provider: "netease", query: "晴天" },
+  );
 });
 
 test("builds valid queued, queue, current, and notice cards", () => {
@@ -230,8 +240,8 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   });
   assertValidCardButtons(pageZero);
   const pageZeroButtons = collectButtons(pageZero);
-  // 5 select buttons + 1 page button + 1 cancel button
-  assert.equal(pageZeroButtons.length, 7);
+  // 5 select buttons + 1 page button + 2 source-switch buttons + 1 cancel button
+  assert.equal(pageZeroButtons.length, 9);
   const nextPageBtn = pageZeroButtons.find((btn) => btn.element_id === "btn_page_search");
   assert.ok(nextPageBtn);
   assert.deepEqual(
@@ -251,8 +261,8 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   });
   assertValidCardButtons(pageOne);
   const pageOneButtons = collectButtons(pageOne);
-  // 3 select buttons (6, 7, 8) + 1 prev-page button + 1 cancel button
-  assert.equal(pageOneButtons.length, 5);
+  // 3 select buttons (6, 7, 8) + 1 prev-page button + 2 source-switch buttons + 1 cancel button
+  assert.equal(pageOneButtons.length, 7);
   assert.equal(pageOneButtons[0]!.element_id, "btn_select_6");
   const prevPageBtn = pageOneButtons.find((btn) => btn.element_id === "btn_page_search");
   assert.ok(prevPageBtn);
@@ -328,15 +338,50 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
     ...sampleTrack("t9", "晴天"),
     external_urls: { spotify: "https://open.spotify.com/track/t9" },
   };
-  const linkedSearch = buildSearchResultsCard({
-    kind: "search_results",
-    text: "fallback",
-    sessionId: "sess_link",
-    query: "晴天",
-    tracks: [linkedTrack],
-    page: 0,
-    expiresInMinutes: 10,
-    needsChoice: true,
-  });
-  assert.ok(JSON.stringify(linkedSearch).includes("[晴天](https://open.spotify.com/track/t9)"));
+  const linkedSearch = buildSearchResultsCard(
+    {
+      kind: "search_results",
+      text: "fallback",
+      sessionId: "sess_link",
+      query: "晴天",
+      tracks: [
+        {
+          ...linkedTrack,
+          album: {
+            name: "叶惠美",
+            images: [{ url: "https://i.scdn.co/image/cover-1", width: 300, height: 300 }],
+          },
+        },
+      ],
+      initiatedByName: "小林",
+      page: 0,
+      expiresInMinutes: 10,
+      needsChoice: true,
+    },
+    new Map([["https://i.scdn.co/image/cover-1", "img_v3_cover_1"]]),
+  );
+  assertValidCardButtons(linkedSearch);
+  const linkedJson = JSON.stringify(linkedSearch);
+  assert.ok(linkedJson.includes("[晴天](https://open.spotify.com/track/t9)"));
+  assert.ok(linkedJson.includes("img_v3_cover_1"));
+  assert.ok(linkedJson.includes("由 小林 发起"));
+
+  // Form search, requeue URI, playback toggle, and volume adjustment actions parse cleanly.
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "form_search" }, { formValue: { query: "  稻香 周杰伦 " } }),
+    { action: "form_search", query: "稻香 周杰伦" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "queue_uri", uri: "spotify:track:abc" }),
+    { action: "queue_uri", uri: "spotify:track:abc" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "toggle_playback", target: "pause" }),
+    { action: "toggle_playback", target: "pause" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "adjust_volume", delta: "-10" }),
+    { action: "adjust_volume", delta: -10 },
+  );
+  assert.equal(parseFeishuCardAction({ action: "adjust_volume", delta: "0" }), null);
 });

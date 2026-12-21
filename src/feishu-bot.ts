@@ -46,6 +46,17 @@ const DEFAULT_CARD_ACTION_INLINE_TIMEOUT_MS = 2_200;
 const DEFAULT_USER_NAME_LOOKUP_TIMEOUT_MS = 800;
 const USER_NAME_CACHE_TTL_MS = 6 * 60 * 60 * 1_000;
 const USER_NAME_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1_000;
+const IMAGE_KEY_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
+const IMAGE_KEY_MAX_ENTRIES = 500;
+const IMAGE_UPLOAD_DENIED_BACKOFF_MS = 30 * 60 * 1_000;
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 1_500;
+const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+const ALLOWED_COVER_IMAGE_HOSTS = new Set([
+  "i.scdn.co",
+  "mosaic.scdn.co",
+  "image-cdn-ak.spotifycdn.com",
+  "image-cdn-fa.spotifycdn.com",
+]);
 const MAX_CHAT_MEMBER_PAGES = 5;
 const OVERLOAD_LOG_SUMMARY_INTERVAL_MS = 60_000;
 const DEFAULT_FAILURE_REPLY = "这次操作失败了，请稍后再试。";
@@ -75,6 +86,8 @@ export interface FeishuCardActionContext {
   actionValue: unknown;
   actionName?: string;
   actionOption?: string;
+  formValue?: Record<string, unknown>;
+  inputValue?: string;
 }
 
 export type FeishuCardActionHandler = (
@@ -124,6 +137,7 @@ export interface FeishuChannel {
   ): Promise<SendResult>;
   patchCard?(messageId: string, card: FeishuCard2): Promise<void>;
   resolveUserName?(openId: string, chatId?: string): Promise<string | undefined>;
+  uploadImageFromUrl?(imageUrl: string): Promise<string | undefined>;
 }
 
 export interface FeishuChannelFactoryOptions {
@@ -159,6 +173,10 @@ export interface FeishuBotOptions {
   requireMention?: boolean;
   /** Permit direct messages to invoke jukebox commands. */
   allowDirectMessages?: boolean;
+  /** Reply inside Feishu message threads to avoid flooding main group timelines. */
+  replyInThread?: boolean;
+  /** Optional placeholder card sent immediately before slow search/resolve commands and patched in place. */
+  pendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   /** Inject an already-created Channel in tests or an embedding application. */
   channel?: FeishuChannel;
   /** Override Channel construction while preserving the production lifecycle. */
@@ -233,6 +251,11 @@ class SdkFeishuChannel implements FeishuChannel {
     string,
     { name: string | undefined; expiresAt: number }
   >();
+  private readonly imageKeyCache = new Map<
+    string,
+    { imageKey: string; expiresAt: number }
+  >();
+  private imageUploadDeniedUntil = 0;
   private readonly messageHandlers = new Set<(message: NormalizedMessage) => void | Promise<void>>();
   private readonly errorHandlers = new Set<(error: Error) => void>();
   private readonly reconnectingHandlers = new Set<() => void>();
@@ -292,7 +315,7 @@ class SdkFeishuChannel implements FeishuChannel {
         }
       },
       "card.action.trigger": async (raw: unknown) => {
-        const event = normalizeCardAction(raw as RawCardActionEvent);
+        const event = normalizeCardAction(raw as RawCardActionEvent, { includeRaw: true });
         if (!event || !this.cardActionHandler) return undefined;
         return await this.cardActionHandler(event);
       },
@@ -464,6 +487,64 @@ class SdkFeishuChannel implements FeishuChannel {
     });
   }
 
+  async uploadImageFromUrl(imageUrl: string): Promise<string | undefined> {
+    const safeUrl = parseAllowedCoverImageUrl(imageUrl);
+    if (!safeUrl) return undefined;
+
+    const now = Date.now();
+    if (this.imageUploadDeniedUntil > now) return undefined;
+
+    const cached = this.imageKeyCache.get(safeUrl);
+    if (cached && cached.expiresAt > now) {
+      this.imageKeyCache.delete(safeUrl);
+      this.imageKeyCache.set(safeUrl, cached);
+      return cached.imageKey;
+    }
+    if (cached) {
+      this.imageKeyCache.delete(safeUrl);
+    }
+
+    try {
+      const response = await fetch(safeUrl, {
+        signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+      });
+      if (!response.ok) return undefined;
+      const contentLength = Number(response.headers.get("content-length") ?? "0");
+      if (Number.isFinite(contentLength) && contentLength > IMAGE_MAX_BYTES) {
+        return undefined;
+      }
+      const arrayBuffer = await response.arrayBuffer();
+      if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > IMAGE_MAX_BYTES) {
+        return undefined;
+      }
+      const uploaded = await this.rawClient.im.v1.image.create({
+        data: {
+          image_type: "message",
+          image: Buffer.from(arrayBuffer),
+        },
+      });
+      const imageKey = nonEmptyString(uploaded?.image_key);
+      if (!imageKey) return undefined;
+
+      this.imageKeyCache.delete(safeUrl);
+      this.imageKeyCache.set(safeUrl, {
+        imageKey,
+        expiresAt: now + IMAGE_KEY_CACHE_TTL_MS,
+      });
+      while (this.imageKeyCache.size > IMAGE_KEY_MAX_ENTRIES) {
+        const oldest = this.imageKeyCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.imageKeyCache.delete(oldest);
+      }
+      return imageKey;
+    } catch (error) {
+      if (isFeishuPermissionError(error)) {
+        this.imageUploadDeniedUntil = now + IMAGE_UPLOAD_DENIED_BACKOFF_MS;
+      }
+      return undefined;
+    }
+  }
+
   async resolveUserName(openId: string, chatId?: string): Promise<string | undefined> {
     const normalizedOpenId = nonEmptyString(openId);
     if (!normalizedOpenId) return undefined;
@@ -608,6 +689,8 @@ export class FeishuBot implements ChatPlatformBot {
   private readonly busyReply: string;
   private readonly requireMention: boolean;
   private readonly allowDirectMessages: boolean;
+  private readonly replyInThread: boolean;
+  private readonly pendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   private readonly baseSensitiveLogValues: readonly string[];
   private readonly seenMessageIds = new Map<string, number>();
   private readonly userNames = new Map<string, string>();
@@ -682,6 +765,8 @@ export class FeishuBot implements ChatPlatformBot {
     this.busyReply = options.busyReply ?? DEFAULT_BUSY_REPLY;
     this.requireMention = options.requireMention ?? true;
     this.allowDirectMessages = options.allowDirectMessages ?? true;
+    this.replyInThread = options.replyInThread ?? false;
+    this.pendingCardForMessage = options.pendingCardForMessage;
     this.baseSensitiveLogValues = [options.appId, options.appSecret];
 
     const factory = options.channelFactory ?? defaultChannelFactory;
@@ -836,6 +921,15 @@ export class FeishuBot implements ChatPlatformBot {
     await this.stop();
   }
 
+  async uploadCoverImage(imageUrl: string): Promise<string | undefined> {
+    if (!this.channel.uploadImageFromUrl) return undefined;
+    try {
+      return await this.channel.uploadImageFromUrl(imageUrl);
+    } catch {
+      return undefined;
+    }
+  }
+
   private readonly onMessage = (message: NormalizedMessage): void => {
     const sensitiveValues = messageSensitiveValues(message);
 
@@ -867,7 +961,7 @@ export class FeishuBot implements ChatPlatformBot {
 
     this.rememberUserName(message.senderId, message.senderName);
 
-    if (message.rawContentType !== "text") {
+    if (message.rawContentType !== "text" && message.rawContentType !== "post") {
       this.safeLog(
         "info",
         "FEISHU_MESSAGE_NON_TEXT",
@@ -991,6 +1085,7 @@ export class FeishuBot implements ChatPlatformBot {
         event.chatId,
         operatorName,
       );
+      const rawAction = extractRawCardActionFields(event.raw);
       const context: FeishuCardActionContext = {
         platform: "feishu",
         userId: event.operator.openId,
@@ -1002,6 +1097,8 @@ export class FeishuBot implements ChatPlatformBot {
         actionValue: event.action.value,
         actionName: event.action.name,
         actionOption: event.action.option,
+        formValue: rawAction.formValue,
+        inputValue: rawAction.inputValue,
       };
       return await this.cardActionHandler!(context);
     })();
@@ -1147,9 +1244,36 @@ export class FeishuBot implements ChatPlatformBot {
       sensitiveValues,
     );
 
+    const normalizedText = normalizeInboundMessageText(
+      message.content,
+      message.rawContentType,
+    );
+
+    let pendingMessageId: string | undefined;
+    if (this.pendingCardForMessage && this.channel.patchCard) {
+      let pendingCard: FeishuCard2 | null = null;
+      try {
+        pendingCard = this.pendingCardForMessage(normalizedText);
+      } catch {
+        pendingCard = null;
+      }
+      if (pendingCard) {
+        try {
+          const sent = await this.channel.send(
+            message.chatId,
+            { card: pendingCard },
+            this.replySendOptions(message.messageId),
+          );
+          pendingMessageId = sent.messageId;
+        } catch {
+          pendingMessageId = undefined;
+        }
+      }
+    }
+
     let reply: FeishuOutboundReply;
     try {
-      const result = await this.handler(message.content.trim(), context);
+      const result = await this.handler(normalizedText, context);
       reply = normalizeOutboundReply(result);
     } catch (error) {
       this.safeLog(
@@ -1178,6 +1302,35 @@ export class FeishuBot implements ChatPlatformBot {
       return;
     }
 
+    if (pendingMessageId && this.channel.patchCard) {
+      try {
+        const finalCard = reply.kind === "card"
+          ? reply.card
+          : buildNoticeCard("提示", reply.text, "orange");
+        await this.channel.patchCard(pendingMessageId, finalCard);
+        this.safeLog(
+          "info",
+          "FEISHU_REPLY_SENT",
+          "飞书机器人回复已发送",
+          { messageId: message.messageId, replyKind: "card" },
+          sensitiveValues,
+        );
+        return;
+      } catch (error) {
+        this.safeLog(
+          "warn",
+          "FEISHU_CARD_PATCH_FAILED",
+          "更新占位飞书卡片失败，回退为新消息回复",
+          {
+            messageId: message.messageId,
+            chatId: message.chatId,
+            ...errorMetadata(error),
+          },
+          sensitiveValues,
+        );
+      }
+    }
+
     try {
       await this.sendOutboundReply(message, reply, sensitiveValues);
       this.safeLog(
@@ -1201,6 +1354,12 @@ export class FeishuBot implements ChatPlatformBot {
     }
   }
 
+  private replySendOptions(messageId: string): SendOptions {
+    return this.replyInThread
+      ? { replyTo: messageId, replyInThread: true }
+      : { replyTo: messageId };
+  }
+
   private async sendOutboundReply(
     message: Pick<NormalizedMessage, "chatId" | "messageId">,
     reply: FeishuOutboundReply,
@@ -1215,7 +1374,7 @@ export class FeishuBot implements ChatPlatformBot {
       await this.channel.send(
         message.chatId,
         { card: reply.card },
-        { replyTo: message.messageId },
+        this.replySendOptions(message.messageId),
       );
     } catch (error) {
       this.safeLog(
@@ -1242,7 +1401,7 @@ export class FeishuBot implements ChatPlatformBot {
     await this.channel.send(
       message.chatId,
       { text },
-      { replyTo: message.messageId },
+      this.replySendOptions(message.messageId),
     );
   }
 
@@ -1654,9 +1813,71 @@ function isValidNormalizedMessage(
     return false;
   }
   if (nonEmptyString(message.content)) return true;
-  // A bare "@bot" text mention strips down to empty content; allow it so the
+  // A bare "@bot" text/post mention strips down to empty content; allow it so the
   // command layer can reply with the interactive help card.
-  return message.rawContentType === "text" && message.mentionedBot === true;
+  return (
+    (message.rawContentType === "text" || message.rawContentType === "post")
+    && message.mentionedBot === true
+  );
+}
+
+function normalizeInboundMessageText(content: string, rawContentType: string): string {
+  const trimmed = content.trim();
+  if (rawContentType !== "post") return trimmed;
+  // SDK normalizes Feishu `post` rich-text `a` nodes as `[label](href)`.
+  // Unwrap music track URLs directly so link parsing works seamlessly, and
+  // keep plain labels for non-music links.
+  const unwrapped = trimmed.replace(
+    /\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,
+    (_full, label: string, href: string) => {
+      if (/(?:open\.spotify\.com|music\.163\.com|y\.qq\.com|i\.y\.qq\.com)/i.test(href)) {
+        return href;
+      }
+      return label.trim() || href;
+    },
+  );
+  return unwrapped.replace(/\s+/g, " ").trim();
+}
+
+function extractRawCardActionFields(raw: unknown): {
+  formValue?: Record<string, unknown>;
+  inputValue?: string;
+} {
+  if (!raw || typeof raw !== "object") return {};
+  const action = (raw as { action?: unknown }).action;
+  if (!action || typeof action !== "object") return {};
+  const record = action as Record<string, unknown>;
+  const rawForm = record.form_value ?? record.formValue;
+  const formValue = rawForm && typeof rawForm === "object" && !Array.isArray(rawForm)
+    ? (rawForm as Record<string, unknown>)
+    : undefined;
+  const rawInput = record.input_value ?? record.inputValue;
+  const inputValue = typeof rawInput === "string" ? rawInput : undefined;
+  return { formValue, inputValue };
+}
+
+function parseAllowedCoverImageUrl(value: string): string | null {
+  try {
+    const parsed = new URL(value.trim());
+    if (parsed.protocol !== "https:") return null;
+    if (!ALLOWED_COVER_IMAGE_HOSTS.has(parsed.hostname.toLowerCase())) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function isFeishuPermissionError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const raw = error as {
+    status?: unknown;
+    code?: unknown;
+    response?: { status?: unknown; data?: { code?: unknown } };
+    data?: { code?: unknown };
+  };
+  const status = raw.response?.status ?? raw.status;
+  const code = raw.response?.data?.code ?? raw.data?.code ?? raw.code;
+  return status === 403 || code === 99991672 || code === 99991671 || code === 99991668;
 }
 
 function messageSensitiveValues(message: Partial<NormalizedMessage>): string[] {

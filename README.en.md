@@ -97,12 +97,13 @@ The project pins `dingtalk-stream@2.1.6-beta.1`. Although the upstream repositor
    - **Callbacks:** choose **Receive callbacks through a long connection** and subscribe to `card.action.trigger` (required for interactive search selection, pagination, queue refresh, and card skip actions).
 3. Grant the required permissions and publish the application:
    - `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
-   - `im:message:update` (asynchronous card patching when an action takes longer than 2.2 seconds)
+   - `im:message:update` (in-place patching for instant searching placeholders and deferred card actions)
    - `contact:user.base:readonly` (recommended for displaying real requester names; `im:chat.members:read` is also used as a group-member fallback, otherwise requesters appear as `飞书群友`)
+   - `im:resource` (optional: uploads and caches Spotify album cover thumbnails for Feishu cards; gracefully degrades to text-only cards when not granted)
 4. Save the App ID and App Secret, publish the version, and add the bot to the target group.
 5. By default, only group messages that mention `@bot` trigger commands; direct messages can contain commands without a mention. Both policies can be adjusted on the web settings page.
 
-> Interactive card behavior: sending `@bot 晴天 周杰伦`, `@bot 点歌 晴天`, or `@bot 搜歌 稻香` in a Feishu group returns a Card JSON 2.0 search picker with pagination (`换一批（6-10）`). Mentioning `@bot` with no text replies with a quick-help card. Clicking **加入队列** queues the track behind the current song and updates the card in place with queue position, requester name, and ETA. `队列` and `当前` also render interactive cards with refresh and confirmation-guarded skip buttons.
+> Interactive card behavior: sending `@bot 晴天 周杰伦` (including Feishu rich-text `post` messages) immediately replies with a `🔎 正在搜歌…` placeholder card and patches it in place into a paginated Card JSON 2.0 picker with one-click source switching (`改搜网易云` / `改搜QQ音乐`) and initiator/admin-guarded cancel. Help, Queue, Now Playing, and Leaderboard cards include an inline Card JSON 2.0 search form so a pinned card works as a permanent group jukebox; Leaderboard and My Requests cards support one-click requeue; Now Playing shows a progress bar plus admin play/pause and volume ±10% controls. Set `FEISHU_REPLY_IN_THREAD=true` in `.env` to fold replies into threads.
 
 The Feishu integration uses the official [`@larksuiteoapi/node-sdk`](https://github.com/larksuite/node-sdk). See the [official Feishu long-connection guide](https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/event-subscription-guide/long-connection-mode) for platform configuration.
 

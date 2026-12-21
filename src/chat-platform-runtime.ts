@@ -15,6 +15,7 @@ import {
   type FeishuCardActionHandler,
   type FeishuMessageHandler,
 } from "./feishu-bot.js";
+import type { FeishuCard2 } from "./feishu-cards.js";
 
 export interface ChatPlatformRuntimeConfiguration {
   activeChatPlatform: ChatPlatform | null;
@@ -55,6 +56,8 @@ export interface ChatPlatformRuntimeOptions {
   handler: ChatMessageHandler;
   feishuMessageHandler?: FeishuMessageHandler;
   feishuCardActionHandler?: FeishuCardActionHandler;
+  feishuPendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
+  feishuReplyInThread?: boolean;
   dingtalkLogger?: DingTalkBotLogger;
   feishuLogger?: FeishuBotLogger;
   logger?: ChatPlatformRuntimeLogger;
@@ -97,6 +100,10 @@ export class ChatPlatformRuntime {
         busyReplyCooldownMs: settings.busyReplyCooldownMs,
         requireMention: settings.requireMention,
         allowDirectMessages: settings.allowDirectMessages,
+        replyInThread: options.feishuReplyInThread,
+        pendingCardForMessage: isProductionHandler
+          ? options.feishuPendingCardForMessage
+          : undefined,
         handler: isProductionHandler && options.feishuMessageHandler
           ? options.feishuMessageHandler
           : handler,
@@ -108,6 +115,13 @@ export class ChatPlatformRuntime {
 
   get activePlatform(): ChatPlatform | null {
     return this.activeBot?.platform ?? null;
+  }
+
+  async uploadFeishuCoverImage(imageUrl: string): Promise<string | undefined> {
+    if (this.activeBot instanceof FeishuBot) {
+      return this.activeBot.uploadCoverImage(imageUrl);
+    }
+    return undefined;
   }
 
   getActiveState(): ActiveChatPlatformState | undefined {

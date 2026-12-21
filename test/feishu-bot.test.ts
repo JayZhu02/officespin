@@ -761,6 +761,58 @@ test("dispatches empty text when the bot is explicitly mentioned so help cards c
   await bot.stop();
 });
 
+test("accepts post rich-text messages, sends pending search cards patched in place, and forwards thread replies & form_value", async () => {
+  const channel = new FakeChannel();
+  const received: string[] = [];
+  const cardContexts: FeishuCardActionContext[] = [];
+  const bot = new FeishuBot({
+    appId: "cli_rich",
+    appSecret: "rich-secret",
+    connectionStatePollMs: 60_000,
+    replyInThread: true,
+    channel,
+    pendingCardForMessage: (text) => (text.includes("晴天") ? buildNoticeCard("搜歌中", text) : null),
+    handler(text) {
+      received.push(text);
+      return {
+        kind: "card",
+        card: buildNoticeCard("最终结果", text),
+        fallbackText: text,
+      };
+    },
+    cardActionHandler(ctx) {
+      cardContexts.push(ctx);
+      return { toast: { type: "info", content: "ok" } };
+    },
+  });
+
+  await bot.start();
+  channel.emitMessage(message(
+    "post-msg-1",
+    "晴天 [Spotify](https://open.spotify.com/track/abc123)",
+    { rawContentType: "post", mentionedBot: true },
+  ));
+  await waitFor(() => channel.patchedCards.length === 1);
+
+  assert.deepEqual(received, ["晴天 https://open.spotify.com/track/abc123"]);
+  assert.equal(channel.sent.length, 1);
+  assert.deepEqual(channel.sent[0]!.options, { replyTo: "post-msg-1", replyInThread: true });
+  assert.equal(channel.patchedCards[0]!.messageId, "reply-1");
+  assert.equal(channel.patchedCards[0]!.card.header.title.content, "最终结果");
+
+  await channel.emitCardAction({
+    messageId: "om_form_1",
+    chatId: "chat-default",
+    operator: { openId: "ou_sender", name: "Tester" },
+    action: { tag: "button", value: { action: "form_search" } },
+    raw: { action: { form_value: { query: "夜曲" } } },
+  });
+  assert.equal(cardContexts.length, 1);
+  assert.deepEqual(cardContexts[0]!.formValue, { query: "夜曲" });
+
+  await bot.stop();
+});
+
 function message(
   messageId: string,
   content: string,

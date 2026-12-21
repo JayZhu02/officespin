@@ -27,6 +27,9 @@ export interface AppConfig {
     searchResultMinutes: number;
     skipCooldownSeconds?: number;
   };
+  feishu?: {
+    replyInThread: boolean;
+  };
   dataDir: string;
   runtime?: {
     releaseId: string;
@@ -155,6 +158,9 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
       duplicateWindowMinutes: integer("DUPLICATE_WINDOW_MINUTES", 180, 0, 7 * 24 * 60),
       searchResultMinutes: integer("SEARCH_RESULT_MINUTES", 10, 1, 60),
       skipCooldownSeconds: integer("SKIP_COOLDOWN_SECONDS", 0, 0, 300),
+    },
+    feishu: {
+      replyInThread: boolean("FEISHU_REPLY_IN_THREAD", false),
     },
     dataDir: path.resolve(optional("DATA_DIR") ?? "./data"),
     runtime: {

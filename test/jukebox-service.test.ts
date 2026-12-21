@@ -1064,3 +1064,68 @@ test("enforces optional skip cooldown for regular users while allowing admins an
   assert.match(board.text, /晴天/);
   assert.match(board.text, /小林/);
 });
+
+test("protects search card cancellation by initiator/admin, queues track URIs, and adjusts volume for admins only", async () => {
+  const candidate = searchTrack("t1", "晴天", "周杰伦", "叶惠美");
+  const queued: SpotifyTrack[] = [];
+  const volumes: number[] = [];
+  const spotify = {
+    async searchTracks() {
+      return [candidate];
+    },
+    async resolveTrack() {
+      return candidate;
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+    async getPlaybackState() {
+      return { is_playing: true, progress_ms: 10_000, item: candidate, device: { ...device, volume_percent: 45 } };
+    },
+    async getQueue() {
+      return { currently_playing: candidate, queue: queued };
+    },
+    async setVolume(percent: number) {
+      volumes.push(percent);
+    },
+  } as unknown as SpotifyClient;
+  const service = new JukeboxService(spotify, permissiveLedger(), {
+    ...config,
+    feishu: { adminUserIds: new Set(["ou_admin"]) },
+  });
+  const initiator = { platform: "feishu" as const, userId: "ou_alice", userName: "小林" };
+  const bystander = { platform: "feishu" as const, userId: "ou_bob", userName: "阿哲" };
+  const admin = { platform: "feishu" as const, userId: "ou_admin", userName: "管理员" };
+
+  const searchReply = await service.executeRich(
+    { kind: "search", query: "晴天" },
+    initiator,
+  );
+  assert.equal(searchReply.kind, "search_results");
+  assert.equal(searchReply.initiatedByName, "小林");
+
+  // Bystander cannot cancel initiator's search card.
+  assert.throws(
+    () => service.cancelSearchBySession(searchReply.sessionId, { userId: bystander.userId, isAdmin: false }),
+    (error: unknown) => error instanceof UserVisibleError && error.code === "CANCEL_FORBIDDEN",
+  );
+  // Initiator can cancel.
+  const cancelled = service.cancelSearchBySession(searchReply.sessionId, { userId: initiator.userId, isAdmin: false });
+  assert.equal(cancelled.kind, "cancelled");
+  assert.equal(cancelled.cancelled, true);
+
+  // Direct URI requeue works for card buttons.
+  const requeued = await service.queueTrackUri(candidate.uri, bystander);
+  assert.equal(requeued.kind, "queued");
+  assert.equal(requeued.requestedByName, "阿哲");
+
+  // Volume adjustment enforces admin permission.
+  await assert.rejects(
+    service.adjustVolume(10, bystander),
+    (error: unknown) => error instanceof UserVisibleError && error.code === "ADMIN_ONLY",
+  );
+  const adjusted = await service.adjustVolume(10, admin);
+  assert.equal(adjusted.volumePercent, 55);
+  assert.deepEqual(volumes, [55]);
+});
