@@ -29,7 +29,18 @@ export type DingTalkCommandContext = ChatCommandContext & {
   platform: "dingtalk";
 };
 
-export type DingTalkMessageHandler = ChatMessageHandler;
+export type DingTalkOutboundReply =
+  | string
+  | {
+      kind: "markdown";
+      title: string;
+      text: string;
+    };
+
+export type DingTalkMessageHandler = (
+  rawText: string,
+  context: DingTalkCommandContext,
+) => DingTalkOutboundReply | Promise<DingTalkOutboundReply>;
 
 export type DingTalkConnectionStatus = ChatConnectionStatus;
 
@@ -707,7 +718,7 @@ export class DingTalkBot implements ChatPlatformBot {
       messageSensitiveValues,
     );
 
-    let reply: string;
+    let reply: DingTalkOutboundReply;
     try {
       reply = await this.handler(message.text.content, context);
     } catch (error) {
@@ -726,7 +737,10 @@ export class DingTalkBot implements ChatPlatformBot {
       reply = this.failureReply;
     }
 
-    if (typeof reply !== "string" || reply.trim().length === 0) {
+    const isEmptyReply = typeof reply === "string"
+      ? reply.trim().length === 0
+      : reply.text.trim().length === 0;
+    if (isEmptyReply) {
       this.safeLog(
         "warn",
         "DINGTALK_COMMAND_EMPTY_REPLY",
@@ -778,21 +792,40 @@ export class DingTalkBot implements ChatPlatformBot {
     return true;
   }
 
-  private async sendReply(webhook: URL, content: string, senderStaffId?: string): Promise<void> {
+  private async sendReply(
+    webhook: URL,
+    content: DingTalkOutboundReply,
+    senderStaffId?: string,
+  ): Promise<void> {
+    const payload = typeof content === "string"
+      ? {
+          msgtype: "text",
+          text: { content },
+          at: {
+            atUserIds: senderStaffId ? [senderStaffId] : [],
+            isAtAll: false,
+          },
+        }
+      : {
+          msgtype: "markdown",
+          markdown: {
+            title: content.title.slice(0, 64) || "点歌助手",
+            text: senderStaffId
+              ? `@${senderStaffId}\n\n${content.text}`
+              : content.text,
+          },
+          at: {
+            atUserIds: senderStaffId ? [senderStaffId] : [],
+            isAtAll: false,
+          },
+        };
     const response = await this.fetch(webhook, {
       method: "POST",
       redirect: "error",
       headers: {
         "content-type": "application/json; charset=utf-8",
       },
-      body: JSON.stringify({
-        msgtype: "text",
-        text: { content },
-        at: {
-          atUserIds: senderStaffId ? [senderStaffId] : [],
-          isAtAll: false,
-        },
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(this.replyTimeoutMs),
     });
 

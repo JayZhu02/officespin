@@ -403,4 +403,15 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   assert.ok(cpopJson.includes("周杰伦"), "Jay Chou should render as 周杰伦 on Feishu cards");
   assert.ok(!cpopJson.includes("Jay Chou"), "raw English alias should be replaced by Simplified Chinese");
   assert.ok(cpopJson.includes("Coldplay"), "non-Chinese artists should stay unchanged");
+
+  // Mood preset buttons render on help cards and empty queue cards, and parse cleanly.
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "queue_mood", mood: "轻音乐" }),
+    { action: "queue_mood", mood: "轻音乐" },
+  );
+  assert.equal(parseFeishuCardAction({ action: "queue_mood", mood: "" }), null);
+  const helpMoodBtn = collectButtons(helpCard).find((btn) => btn.element_id === "btn_mood_1");
+  assert.ok(helpMoodBtn, "help card should expose one-click mood preset buttons");
+  const emptyQueueMoodBtn = collectButtons(queueCard).find((btn) => btn.element_id === "btn_mood_1");
+  assert.ok(emptyQueueMoodBtn, "empty queue card should expose one-click mood preset buttons");
 });

@@ -505,3 +505,102 @@ test("refuses to listen on a non-loopback interface", async () => {
   await assert.rejects(server.start(), /只能监听本机回环地址/);
   assert.equal(server.getAddress(), undefined);
 });
+
+test("serves /api/leaderboard, /api/queue/random, and /api/queue/playlist with Simplified Chinese artists", async () => {
+  const spotify = new FakeSpotify();
+  spotify.authorized = true;
+  const server = new AuthServer(config(), spotify, {
+    port: 0,
+    requestLedger: {
+      matchQueueRequests: () => [],
+      getLeaderboard: () => ({
+        totalRequests: 4,
+        topTracks: [
+          {
+            trackUri: "spotify:track:jay1",
+            trackName: "愛在西元前",
+            artists: "Jay Chou",
+            count: 3,
+            lastRequestedAt: Date.now(),
+          },
+        ],
+        topRequesters: [{ requestedByName: "小林", count: 3 }],
+      }),
+    },
+    jukebox: {
+      searchTracksForWeb: async () => [],
+      queueTrackForWeb: async () => {
+        throw new Error("unused");
+      },
+      queueRandomForWeb: async (requestedByName) => ({
+        kind: "queued",
+        text: "queued",
+        track: {
+          id: "r1",
+          uri: "spotify:track:r1",
+          name: "大風吹",
+          duration_ms: 210_000,
+          explicit: false,
+          artists: [{ id: "a1", name: "No Party For Cao Dong" }],
+          album: { name: "醜奴兒" },
+        },
+        deviceName: "办公室音箱",
+        queueEstimate: "第 1 首",
+        position: 1,
+        estimatedWaitMs: 60_000,
+        alreadyQueued: false,
+        requestedByName: requestedByName ?? "网页控制台",
+        persisted: true,
+      }),
+      queuePlaylistForWeb: async (query, requestedByName) => ({
+        kind: "batch_queued",
+        text: "batch",
+        sourceTitle: `${query}歌单`,
+        tracks: [
+          {
+            id: "p1",
+            uri: "spotify:track:p1",
+            name: "晴天",
+            duration_ms: 269_000,
+            explicit: false,
+            artists: [{ id: "a2", name: "Jay Chou" }],
+            album: { name: "葉惠美" },
+          },
+        ],
+        skippedCount: 0,
+        deviceName: "办公室音箱",
+        requestedByName: requestedByName ?? "网页控制台",
+      }),
+    },
+  });
+  const address = await startServerOnFetchSafePort(server);
+  try {
+    const boardRes = await fetch(`${address.url}/api/leaderboard`);
+    assert.equal(boardRes.status, 200);
+    const board = await json(boardRes);
+    assert.equal(board.totalRequests, 4);
+    assert.equal((board.topTracks as Array<{ artists: string }>)[0]?.artists, "周杰伦");
+
+    const randomRes = await fetch(`${address.url}/api/queue/random`, {
+      method: "POST",
+      headers: mutationHeaders(address.url),
+      body: JSON.stringify({ requestedByName: "阿哲" }),
+    });
+    assert.equal(randomRes.status, 200);
+    const randomBody = await json(randomRes);
+    assert.equal(randomBody.artists, "草东没有派对");
+    assert.equal(randomBody.requestedByName, "阿哲");
+
+    const playlistRes = await fetch(`${address.url}/api/queue/playlist`, {
+      method: "POST",
+      headers: mutationHeaders(address.url),
+      body: JSON.stringify({ query: "轻音乐", requestedByName: "小林" }),
+    });
+    assert.equal(playlistRes.status, 200);
+    const playlistBody = await json(playlistRes);
+    assert.equal(playlistBody.sourceTitle, "轻音乐歌单");
+    assert.equal((playlistBody.tracks as Array<{ artists: string }>)[0]?.artists, "周杰伦");
+  } finally {
+    await server.stop();
+  }
+});

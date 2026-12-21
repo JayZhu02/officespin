@@ -3,9 +3,11 @@ import type {
   ChatPlatformId,
   ApiErrorResponse,
   DevicesResponse,
+  LeaderboardResponse,
   PlayerAction,
   PlayerResponse,
   QueueAddResponse,
+  QueuePlaylistResponse,
   QueueView,
   RequestHistoryResponse,
   SearchTracksResponse,
@@ -130,6 +132,33 @@ export const jukeboxApi = {
       `/api/history?limit=${encodeURIComponent(String(limit))}`,
       { signal },
     );
+  },
+
+  getLeaderboard(limit = 8, signal?: AbortSignal) {
+    return request<LeaderboardResponse>(
+      `/api/leaderboard?limit=${encodeURIComponent(String(limit))}`,
+      { signal },
+    );
+  },
+
+  queueRandom(requestedByName?: string) {
+    const payload = requestedByName?.trim()
+      ? { requestedByName: requestedByName.trim() }
+      : {};
+    return request<QueueAddResponse>("/api/queue/random", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+
+  queuePlaylist(query: string, requestedByName?: string) {
+    const payload = requestedByName?.trim()
+      ? { query, requestedByName: requestedByName.trim() }
+      : { query };
+    return request<QueuePlaylistResponse>("/api/queue/playlist", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   },
 };
 

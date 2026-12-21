@@ -1,4 +1,5 @@
 import type { AppConfig } from "./config.js";
+import { formatChineseArtistsList } from "./chinese-music-matching.js";
 import { type BotCommand, helpText } from "./commands.js";
 import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
@@ -385,6 +386,33 @@ export class JukeboxService {
     });
   }
 
+  async queueRandomForWeb(
+    requestedByName?: string,
+  ): Promise<Extract<JukeboxReply, { kind: "queued" }>> {
+    return this.serializeRequest(() =>
+      this.randomPickRich({
+        userId: "web-console",
+        userName: requestedByName?.trim() || "网页控制台",
+        isLocalAdmin: true,
+      }));
+  }
+
+  async queuePlaylistForWeb(
+    rawQuery: string,
+    requestedByName?: string,
+  ): Promise<Extract<JukeboxReply, { kind: "batch_queued" }>> {
+    const query = rawQuery.trim();
+    if (!query) {
+      throw new UserVisibleError("请输入场景关键词或 Spotify 歌单链接。", "INVALID_PLAYLIST_QUERY");
+    }
+    return this.serializeRequest(() =>
+      this.queuePlaylistRich(query, {
+        userId: "web-console",
+        userName: requestedByName?.trim() || "网页控制台",
+        isLocalAdmin: true,
+      }));
+  }
+
   refreshConfiguration(): void {
     this.searches.updateTtlMinutes(this.config.policy.searchResultMinutes);
   }
@@ -758,7 +786,7 @@ export class JukeboxService {
     } else {
       lines.push(`共点歌 ${board.totalRequests} 次`, "", "🔥 热门曲目：");
       board.topTracks.forEach((entry, index) => {
-        lines.push(`${index + 1}. ${entry.trackName} — ${entry.artists || "未知歌手"}（${entry.count} 次）`);
+        lines.push(`${index + 1}. ${entry.trackName} — ${formatChineseArtistsList(entry.artists)}（${entry.count} 次）`);
       });
       if (board.topRequesters.length > 0) {
         lines.push("", "🌟 点歌达人：");
@@ -1073,7 +1101,7 @@ function formatSearchResults(
     : `🔎 “${query}” 搜索结果：`;
   const lines = [heading];
   tracks.forEach((track, index) => {
-    const artists = track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+    const artists = formatChineseArtistsList(track.artists);
     const source = track.catalog_source
       ? ` · ${providerLabel(track.catalog_source.provider)}来源`
       : "";
@@ -1086,7 +1114,7 @@ function formatSearchResults(
 }
 
 function recentRequestLabel(record: RecentRequest): string {
-  return `${record.trackName} — ${record.artists || "未知歌手"}`;
+  return `${record.trackName} — ${formatChineseArtistsList(record.artists)}`;
 }
 
 function formatRelativeWait(milliseconds: number): string {
@@ -1121,7 +1149,7 @@ function sameSpotifyItem(left: SpotifyPlayableItem, right: SpotifyTrack): boolea
 
 export function trackLabel(item: SpotifyPlayableItem): string {
   if ("artists" in item) {
-    const artists = item.artists.map((artist) => artist.name).join("、") || "未知歌手";
+    const artists = formatChineseArtistsList(item.artists);
     return `${item.name} — ${artists}`;
   }
   return `${item.name} — ${item.show?.name ?? "播客"}`;

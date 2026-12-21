@@ -49,6 +49,8 @@ class FakeChannel implements FeishuChannel {
   };
   readonly sent: SentMessage[] = [];
   readonly patchedCards: Array<{ messageId: string; card: FeishuCard2 }> = [];
+  readonly deletedMessages: string[] = [];
+  patchFailuresRemaining = 0;
   resolveUserNameImpl?: (openId: string, chatId?: string) => Promise<string | undefined>;
   private readonly messageHandlers = new Set<MessageHandler>();
   private readonly errorHandlers = new Set<ErrorHandler>();
@@ -131,7 +133,15 @@ class FakeChannel implements FeishuChannel {
   }
 
   async patchCard(messageId: string, card: FeishuCard2): Promise<void> {
+    if (this.patchFailuresRemaining > 0) {
+      this.patchFailuresRemaining -= 1;
+      throw new Error("TLS socket reset");
+    }
     this.patchedCards.push({ messageId, card });
+  }
+
+  async deleteMessage(messageId: string): Promise<void> {
+    this.deletedMessages.push(messageId);
   }
 
   async resolveUserName(openId: string, chatId?: string): Promise<string | undefined> {
@@ -809,6 +819,38 @@ test("accepts post rich-text messages, sends pending search cards patched in pla
   });
   assert.equal(cardContexts.length, 1);
   assert.deepEqual(cardContexts[0]!.formValue, { query: "夜曲" });
+
+  await bot.stop();
+});
+
+test("retries transient patchCard failures once and deletes orphaned placeholder cards on fallback", async () => {
+  const channel = new FakeChannel();
+  const bot = new FeishuBot({
+    appId: "cli_retry",
+    appSecret: "secret",
+    channel,
+    logger: new CapturingLogger(),
+    pendingCardForMessage: () => buildNoticeCard("🔎 正在搜歌…", "搜索中", "wathet"),
+    handler: () => ({
+      kind: "card",
+      card: buildNoticeCard("最终结果", "OK", "green"),
+      fallbackText: "OK",
+    }),
+  });
+  await bot.start();
+
+  // Single transient failure should succeed on retry without deleting or sending a duplicate card.
+  channel.patchFailuresRemaining = 1;
+  channel.emitMessage(message("m_retry_ok", "晴天"));
+  await waitFor(() => channel.patchedCards.length === 1);
+  assert.equal(channel.sent.length, 1);
+  assert.equal(channel.deletedMessages.length, 0);
+
+  // Persistent patch failure should delete the orphaned placeholder and fall back to a fresh reply card.
+  channel.patchFailuresRemaining = 5;
+  channel.emitMessage(message("m_retry_fail", "稻香"));
+  await waitFor(() => channel.sent.length === 3);
+  assert.deepEqual(channel.deletedMessages, ["reply-2"]);
 
   await bot.stop();
 });

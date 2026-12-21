@@ -55,6 +55,7 @@ export type FeishuCardAction =
   | { action: "refresh_current" }
   | { action: "show_leaderboard" }
   | { action: "random_pick" }
+  | { action: "queue_mood"; mood: string }
   | { action: "skip_track" };
 
 export type CoverImageKeyMap = ReadonlyMap<string, string>;
@@ -179,6 +180,11 @@ export function parseFeishuCardAction(
         return null;
       }
       return { action: "adjust_volume", delta: parsedDelta };
+    }
+    case "queue_mood": {
+      const mood = typeof record.mood === "string" ? record.mood.trim() : "";
+      if (!mood || mood.length > 24) return null;
+      return { action: "queue_mood", mood };
     }
     case "show_queue":
     case "refresh_queue":
@@ -669,6 +675,9 @@ export function buildNowPlayingAnnouncementCard(
             confirm: SKIP_CONFIRM_DIALOG,
           }),
         ]),
+        { tag: "hr" },
+        { tag: "markdown", content: "**✨ 一键氛围歌单（自动入队 3 首）：**" },
+        moodPresetButtonRow(),
       ],
     },
   };
@@ -711,6 +720,51 @@ export function buildQueueCard(
     }
   }
 
+  const queueElements: Record<string, unknown>[] = [
+    {
+      tag: "markdown",
+      content: lines.join("\n"),
+    },
+    { tag: "hr" },
+    actionButtonRow([
+      callbackButton({
+        elementId: "btn_refresh_queue",
+        label: "刷新队列",
+        type: "default",
+        value: { action: "refresh_queue" },
+      }),
+      callbackButton({
+        elementId: "btn_skip_track",
+        label: "切歌",
+        type: "primary",
+        value: { action: "skip_track" },
+        confirm: SKIP_CONFIRM_DIALOG,
+      }),
+      callbackButton({
+        elementId: "btn_show_current",
+        label: "当前播放",
+        type: "default",
+        value: { action: "show_current" },
+      }),
+      callbackButton({
+        elementId: "btn_random_pick",
+        label: "随机一首",
+        type: "default",
+        value: { action: "random_pick" },
+      }),
+    ]),
+  ];
+
+  if (reply.upcoming.length === 0) {
+    queueElements.push(
+      { tag: "hr" },
+      { tag: "markdown", content: "**✨ 队列空着？一键氛围歌单（入队 3 首）：**" },
+      moodPresetButtonRow(),
+    );
+  }
+
+  queueElements.push({ tag: "hr" }, inlineSearchForm());
+
   return {
     schema: "2.0",
     config: { update_multi: true },
@@ -723,42 +777,7 @@ export function buildQueueCard(
     },
     body: {
       direction: "vertical",
-      elements: [
-        {
-          tag: "markdown",
-          content: lines.join("\n"),
-        },
-        { tag: "hr" },
-        actionButtonRow([
-          callbackButton({
-            elementId: "btn_refresh_queue",
-            label: "刷新队列",
-            type: "default",
-            value: { action: "refresh_queue" },
-          }),
-          callbackButton({
-            elementId: "btn_skip_track",
-            label: "切歌",
-            type: "primary",
-            value: { action: "skip_track" },
-            confirm: SKIP_CONFIRM_DIALOG,
-          }),
-          callbackButton({
-            elementId: "btn_show_current",
-            label: "当前播放",
-            type: "default",
-            value: { action: "show_current" },
-          }),
-          callbackButton({
-            elementId: "btn_random_pick",
-            label: "随机一首",
-            type: "default",
-            value: { action: "random_pick" },
-          }),
-        ]),
-        { tag: "hr" },
-        inlineSearchForm(),
-      ],
+      elements: queueElements,
     },
   };
 }
@@ -855,6 +874,12 @@ export function buildCurrentCard(
         label: "查看队列",
         type: "default",
         value: { action: "show_queue" },
+      }),
+      callbackButton({
+        elementId: "btn_leaderboard",
+        label: "点歌榜",
+        type: "default",
+        value: { action: "show_leaderboard" },
       }),
     ]),
   ];
@@ -974,6 +999,9 @@ export function buildHelpCard(
             confirm: SKIP_CONFIRM_DIALOG,
           }),
         ]),
+        { tag: "hr" },
+        { tag: "markdown", content: "**✨ 一键氛围歌单（自动入队 3 首）：**" },
+        moodPresetButtonRow(),
       ],
     },
   };
@@ -1451,6 +1479,28 @@ function callbackButton(options: {
     };
   }
   return button;
+}
+
+function moodPresetButtonRow(): Record<string, unknown> {
+  const presets = [
+    { elementId: "btn_mood_1", label: "🎧 轻音乐", mood: "轻音乐" },
+    { elementId: "btn_mood_2", label: "☕ 午休歌单", mood: "午休歌单" },
+    { elementId: "btn_mood_3", label: "⚡ 提神歌单", mood: "提神歌单" },
+    { elementId: "btn_mood_4", label: "🎵 华语经典", mood: "华语经典" },
+  ];
+  return actionButtonRow(
+    presets.map((preset) =>
+      callbackButton({
+        elementId: preset.elementId,
+        label: preset.label,
+        type: "default",
+        value: {
+          action: "queue_mood",
+          mood: preset.mood,
+        },
+      }),
+    ),
+  );
 }
 
 function actionButtonRow(buttons: Record<string, unknown>[]): Record<string, unknown> {

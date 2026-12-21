@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Header } from "./Header";
@@ -268,6 +268,128 @@ describe("player states", () => {
     expect(onAddToQueue).toHaveBeenLastCalledWith(
       { uri: "spotify:track:h1", name: "稻香" },
       "前台同事",
+    );
+  });
+
+  it("supports volume mute/unmute toggle and Spotify link in NowPlaying", () => {
+    const onVolume = vi.fn();
+    const { rerender } = render(
+      <NowPlaying
+        authorized
+        loading={false}
+        playback={{
+          ...playback,
+          item: playback.item
+            ? { ...playback.item, externalUrl: "https://open.spotify.com/track/demo" }
+            : null,
+          device: playback.device ? { ...playback.device, volumePercent: 60 } : null,
+        }}
+        deviceIssue={null}
+        busyAction={null}
+        controlsDisabled={false}
+        onAction={vi.fn()}
+        onVolume={onVolume}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "在 Spotify 打开" })).toHaveAttribute(
+      "href",
+      "https://open.spotify.com/track/demo",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "静音" }));
+    expect(onVolume).toHaveBeenLastCalledWith(0);
+
+    rerender(
+      <NowPlaying
+        authorized
+        loading={false}
+        playback={{
+          ...playback,
+          device: playback.device ? { ...playback.device, volumePercent: 0 } : null,
+        }}
+        deviceIssue={null}
+        busyAction={null}
+        controlsDisabled={false}
+        onAction={vi.fn()}
+        onVolume={onVolume}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "取消静音" }));
+    expect(onVolume).toHaveBeenLastCalledWith(60);
+  });
+
+  it("supports leaderboard tab, random pick, and mood playlist chips in QueueRail", async () => {
+    window.localStorage.clear();
+    const onLoadLeaderboard = vi.fn().mockResolvedValue({
+      totalRequests: 5,
+      topTracks: [
+        { trackUri: "spotify:track:top1", trackName: "爱在西元前", artists: "周杰伦", count: 3 },
+      ],
+      topRequesters: [{ requestedByName: "小林", count: 4 }],
+    });
+    const onRandomPick = vi.fn().mockResolvedValue({
+      ok: true,
+      alreadyQueued: false,
+      trackName: "晴天",
+      artists: "周杰伦",
+      deviceName: "办公室音箱",
+      requestedByName: null,
+      position: 1,
+      estimatedWaitMs: 60_000,
+      message: "随机入队",
+    });
+    const onQueuePlaylist = vi.fn().mockResolvedValue({
+      ok: true,
+      sourceTitle: "轻音乐场景",
+      tracks: [],
+      skippedCount: 0,
+      deviceName: "办公室音箱",
+      requestedByName: null,
+      message: "已批量入队",
+    });
+    const onAddToQueue = vi.fn().mockResolvedValue({
+      ok: true,
+      alreadyQueued: false,
+      trackName: "爱在西元前",
+      artists: "周杰伦",
+      deviceName: "办公室音箱",
+      requestedByName: null,
+      position: 1,
+      estimatedWaitMs: 60_000,
+      message: "已入队",
+    });
+
+    render(
+      <QueueRail
+        authorized
+        items={[]}
+        loading={false}
+        refreshing={false}
+        onRefresh={vi.fn()}
+        onAddToQueue={onAddToQueue}
+        onLoadLeaderboard={onLoadLeaderboard}
+        onRandomPick={onRandomPick}
+        onQueuePlaylist={onQueuePlaylist}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "随机一首" }));
+    expect(onRandomPick).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "轻音乐" })).not.toBeDisabled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "轻音乐" }));
+    expect(onQueuePlaylist).toHaveBeenCalledWith("轻音乐", undefined);
+
+    fireEvent.click(screen.getByRole("tab", { name: "点歌榜" }));
+    expect(await screen.findByText("爱在西元前")).toBeInTheDocument();
+    expect(screen.getByText(/小林/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "再次点播热歌 爱在西元前" }));
+    expect(onAddToQueue).toHaveBeenCalledWith(
+      { uri: "spotify:track:top1", name: "爱在西元前" },
+      undefined,
     );
   });
 });

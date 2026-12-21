@@ -1,3 +1,4 @@
+import axios, { type AxiosProxyConfig } from "axios";
 import {
   Client,
   Domain,
@@ -49,8 +50,9 @@ const USER_NAME_NEGATIVE_CACHE_TTL_MS = 5 * 60 * 1_000;
 const IMAGE_KEY_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const IMAGE_KEY_MAX_ENTRIES = 500;
 const IMAGE_UPLOAD_DENIED_BACKOFF_MS = 30 * 60 * 1_000;
-const IMAGE_DOWNLOAD_TIMEOUT_MS = 1_500;
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 2_500;
 const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
+const CARD_PATCH_RETRY_DELAY_MS = 250;
 const ALLOWED_COVER_IMAGE_HOSTS = new Set([
   "i.scdn.co",
   "mosaic.scdn.co",
@@ -136,6 +138,7 @@ export interface FeishuChannel {
     options?: SendOptions,
   ): Promise<SendResult>;
   patchCard?(messageId: string, card: FeishuCard2): Promise<void>;
+  deleteMessage?(messageId: string): Promise<void>;
   resolveUserName?(openId: string, chatId?: string): Promise<string | undefined>;
   uploadImageFromUrl?(imageUrl: string): Promise<string | undefined>;
   canUploadImages?(): boolean;
@@ -148,6 +151,8 @@ export interface FeishuChannelFactoryOptions {
   handshakeTimeoutMs: number;
   requireMention: boolean;
   dmMode: "open" | "disabled";
+  /** Optional proxy URL (or getter) used when downloading external Spotify album covers. */
+  coverProxyUrl?: string | (() => string | undefined);
 }
 
 export type FeishuChannelFactory = (
@@ -176,6 +181,8 @@ export interface FeishuBotOptions {
   allowDirectMessages?: boolean;
   /** Reply inside Feishu message threads to avoid flooding main group timelines. */
   replyInThread?: boolean;
+  /** Optional proxy URL (or getter) used when downloading external Spotify album covers. */
+  coverProxyUrl?: string | (() => string | undefined);
   /** Optional placeholder card sent immediately before slow search/resolve commands and patched in place. */
   pendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   /** Inject an already-created Channel in tests or an embedding application. */
@@ -493,6 +500,12 @@ class SdkFeishuChannel implements FeishuChannel {
     });
   }
 
+  async deleteMessage(messageId: string): Promise<void> {
+    await this.rawClient.im.v1.message.delete({
+      path: { message_id: messageId },
+    });
+  }
+
   canUploadImages(): boolean {
     return Date.now() >= this.imageUploadDeniedUntil;
   }
@@ -525,22 +538,12 @@ class SdkFeishuChannel implements FeishuChannel {
 
     const runUpload = async (): Promise<string | undefined> => {
       try {
-        const response = await fetch(safeUrl, {
-          signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
-        });
-        if (!response.ok) return undefined;
-        const contentLength = Number(response.headers.get("content-length") ?? "0");
-        if (Number.isFinite(contentLength) && contentLength > IMAGE_MAX_BYTES) {
-          return undefined;
-        }
-        const arrayBuffer = await response.arrayBuffer();
-        if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > IMAGE_MAX_BYTES) {
-          return undefined;
-        }
+        const imageBuffer = await this.downloadCoverImage(safeUrl);
+        if (!imageBuffer) return undefined;
         const uploaded = await this.rawClient.im.v1.image.create({
           data: {
             image_type: "message",
-            image: Buffer.from(arrayBuffer),
+            image: imageBuffer,
           },
         });
         const imageKey = nonEmptyString(uploaded?.image_key);
@@ -677,6 +680,40 @@ class SdkFeishuChannel implements FeishuChannel {
       if (oldest === undefined) break;
       this.userNameCache.delete(oldest);
     }
+  }
+
+  private async downloadCoverImage(safeUrl: string): Promise<Buffer | undefined> {
+    const rawProxy = typeof this.options.coverProxyUrl === "function"
+      ? this.options.coverProxyUrl()
+      : this.options.coverProxyUrl;
+    const proxy = toAxiosProxyConfig(rawProxy);
+    if (proxy) {
+      const response = await axios.get<ArrayBuffer>(safeUrl, {
+        responseType: "arraybuffer",
+        timeout: IMAGE_DOWNLOAD_TIMEOUT_MS,
+        maxContentLength: IMAGE_MAX_BYTES,
+        maxBodyLength: IMAGE_MAX_BYTES,
+        proxy,
+        validateStatus: (status) => status >= 200 && status < 300,
+      });
+      const buffer = Buffer.from(response.data);
+      if (buffer.byteLength === 0 || buffer.byteLength > IMAGE_MAX_BYTES) return undefined;
+      return buffer;
+    }
+
+    const response = await fetch(safeUrl, {
+      signal: AbortSignal.timeout(IMAGE_DOWNLOAD_TIMEOUT_MS),
+    });
+    if (!response.ok) return undefined;
+    const contentLength = Number(response.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > IMAGE_MAX_BYTES) {
+      return undefined;
+    }
+    const arrayBuffer = await response.arrayBuffer();
+    if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > IMAGE_MAX_BYTES) {
+      return undefined;
+    }
+    return Buffer.from(arrayBuffer);
   }
 
   private async fetchBotIdentity(): Promise<BotIdentity> {
@@ -816,6 +853,7 @@ export class FeishuBot implements ChatPlatformBot {
       handshakeTimeoutMs,
       requireMention: this.requireMention,
       dmMode: this.allowDirectMessages ? "open" : "disabled",
+      ...(options.coverProxyUrl !== undefined ? { coverProxyUrl: options.coverProxyUrl } : {}),
     });
 
     this.channel.on("message", this.onMessage);
@@ -1219,7 +1257,7 @@ export class FeishuBot implements ChatPlatformBot {
       .then(async (response) => {
         const nextCard = response.card?.data;
         if (!nextCard || !this.channel.patchCard) return;
-        await this.channel.patchCard(event.messageId, nextCard);
+        await this.patchCardWithRetry(event.messageId, nextCard);
       })
       .catch(async (error: unknown) => {
         this.safeLog(
@@ -1367,7 +1405,7 @@ export class FeishuBot implements ChatPlatformBot {
         const finalCard = reply.kind === "card"
           ? reply.card
           : buildNoticeCard("提示", reply.text, "orange");
-        await this.channel.patchCard(pendingMessageId, finalCard);
+        await this.patchCardWithRetry(pendingMessageId, finalCard);
         this.safeLog(
           "info",
           "FEISHU_REPLY_SENT",
@@ -1388,6 +1426,9 @@ export class FeishuBot implements ChatPlatformBot {
           },
           sensitiveValues,
         );
+        if (this.channel.deleteMessage) {
+          await this.channel.deleteMessage(pendingMessageId).catch(() => undefined);
+        }
       }
     }
 
@@ -1411,6 +1452,19 @@ export class FeishuBot implements ChatPlatformBot {
         },
         sensitiveValues,
       );
+    }
+  }
+
+  private async patchCardWithRetry(messageId: string, card: FeishuCard2): Promise<void> {
+    if (!this.channel.patchCard) return;
+    try {
+      await this.channel.patchCard(messageId, card);
+    } catch {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, CARD_PATCH_RETRY_DELAY_MS);
+        timer.unref?.();
+      });
+      await this.channel.patchCard(messageId, card);
     }
   }
 
@@ -2130,6 +2184,29 @@ function sanitizeLogText(
       /\b(access[_-]?token|app[_-]?secret|client[_-]?secret|token)\s*[:=]\s*[^\s,;]+/gi,
       "$1=[redacted]",
     );
+}
+
+function toAxiosProxyConfig(proxyUrl: string | undefined): AxiosProxyConfig | undefined {
+  const trimmed = proxyUrl?.trim();
+  if (!trimmed) return undefined;
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
+    const auth = url.username
+      ? {
+          username: decodeURIComponent(url.username),
+          password: decodeURIComponent(url.password),
+        }
+      : undefined;
+    return {
+      protocol: url.protocol.slice(0, -1),
+      host: url.hostname,
+      port: Number(url.port || (url.protocol === "https:" ? 443 : 80)),
+      auth,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 function writeDefaultLog(

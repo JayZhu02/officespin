@@ -216,6 +216,50 @@ export interface RequestHistoryResponse {
   items: RequestHistoryItemView[];
 }
 
+export interface LeaderboardTrackView {
+  trackUri: string;
+  trackName: string;
+  artists: string;
+  count: number;
+}
+
+export interface LeaderboardRequesterView {
+  requestedByName: string;
+  count: number;
+}
+
+export interface LeaderboardResponse {
+  totalRequests: number;
+  topTracks: LeaderboardTrackView[];
+  topRequesters: LeaderboardRequesterView[];
+}
+
+export interface QueueRandomRequest {
+  requestedByName?: string;
+}
+
+export interface QueuePlaylistRequest {
+  query: string;
+  requestedByName?: string;
+}
+
+export interface QueuePlaylistTrackView {
+  uri: string;
+  name: string;
+  artists: string;
+  durationMs: number;
+}
+
+export interface QueuePlaylistResponse {
+  ok: true;
+  sourceTitle: string;
+  tracks: QueuePlaylistTrackView[];
+  skippedCount: number;
+  deviceName: string | null;
+  requestedByName: string | null;
+  message: string;
+}
+
 export interface ApiErrorResponse {
   error: string;
   message: string;

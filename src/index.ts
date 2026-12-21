@@ -7,6 +7,7 @@ import { ChatPlatformRuntime, type ChatPlatformRuntimeLogger } from "./chat-plat
 import { parseCommand } from "./commands.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { type DingTalkBotLogger, type DingTalkLogMetadata } from "./dingtalk-bot.js";
+import { toDingTalkOutboundReply } from "./dingtalk-replies.js";
 import { UserVisibleError, userMessage } from "./errors.js";
 import {
   type FeishuBotLogger,
@@ -14,6 +15,7 @@ import {
   type FeishuLogMetadata,
 } from "./feishu-bot.js";
 import {
+  buildBatchQueuedCard,
   buildCancelledCard,
   buildCurrentCard,
   buildLeaderboardCard,
@@ -110,6 +112,7 @@ async function main(): Promise<void> {
     feishuLogger: feishuLogger(feishuStructuredLogger),
     logger: chatRuntimeLogger(appLogger),
     feishuReplyInThread: config.feishu?.replyInThread ?? false,
+    feishuCoverProxyUrl: () => config.spotify.proxyUrl,
     feishuPendingCardForMessage: (rawText) => {
       const command = parseCommand(rawText);
       if (command.kind === "request" || command.kind === "search" || command.kind === "playlist") {
@@ -126,6 +129,17 @@ async function main(): Promise<void> {
     handler: async (rawText, context) => {
       try {
         return await jukebox.execute(parseCommand(rawText), context);
+      } catch (error) {
+        return userMessage(error);
+      }
+    },
+    dingtalkMessageHandler: async (rawText, context) => {
+      try {
+        const reply = await jukebox.executeRich(parseCommand(rawText), context, {
+          preferSearchCard: false,
+          treatUnknownAsSearch: true,
+        });
+        return toDingTalkOutboundReply(reply);
       } catch (error) {
         return userMessage(error);
       }
@@ -667,6 +681,26 @@ async function handleFeishuCardAction(
             card: {
               type: "raw",
               data: buildQueuedCard(reply, cardContext.userName, coverKeys),
+            },
+          };
+        }
+        return { toast: { type: "info", content: reply.text } };
+      }
+      case "queue_mood": {
+        const reply = await jukebox.executeRich(
+          { kind: "playlist", query: action.mood },
+          commandContext,
+        );
+        if (reply.kind === "batch_queued") {
+          const coverKeys = await resolveCoverImageKeys(reply, canUploadCover, uploadCover);
+          return {
+            toast: {
+              type: "success",
+              content: `✅ 已从${reply.sourceTitle}加入 ${reply.tracks.length} 首`,
+            },
+            card: {
+              type: "raw",
+              data: buildBatchQueuedCard(reply, coverKeys),
             },
           };
         }

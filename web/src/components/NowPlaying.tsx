@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Disc3,
+  ExternalLink,
   LoaderCircle,
   Music2,
   Pause,
@@ -12,7 +13,7 @@ import {
   VolumeX,
   UserRound,
 } from "lucide-react";
-import type { CSSProperties } from "react";
+import { type CSSProperties, useEffect, useRef } from "react";
 import { formatDuration, itemAlbum, itemArtist, itemArtwork } from "../format";
 import type { DeviceIssue, PlaybackView, PlayerAction } from "../types";
 
@@ -52,6 +53,12 @@ function VolumeIcon({ volume }: { volume: number }) {
   return <Volume2 size={19} strokeWidth={1.8} />;
 }
 
+function safeSpotifyTrackUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  return trimmed.startsWith("https://open.spotify.com/") ? trimmed : null;
+}
+
 export function NowPlaying({
   authorized,
   loading,
@@ -71,6 +78,25 @@ export function NowPlaying({
   const rawVolume = playback?.device?.volumePercent;
   const volume = rawVolume ?? 0;
   const volumeSupported = rawVolume !== null && rawVolume !== undefined && !playback?.device?.isRestricted;
+  const volumeDisabled = controlsDisabled
+    || !authorized
+    || !playback?.device
+    || !volumeSupported
+    || deviceIssue !== null;
+  const lastAudibleVolumeRef = useRef(50);
+  useEffect(() => {
+    if (volume > 0) lastAudibleVolumeRef.current = volume;
+  }, [volume]);
+  const handleToggleMute = () => {
+    if (volumeDisabled) return;
+    if (volume > 0) {
+      lastAudibleVolumeRef.current = volume;
+      onVolume(0);
+    } else {
+      onVolume(lastAudibleVolumeRef.current > 0 ? lastAudibleVolumeRef.current : 50);
+    }
+  };
+  const spotifyTrackUrl = safeSpotifyTrackUrl(item?.externalUrl);
   const transportDisabled = controlsDisabled
     || !authorized
     || !item
@@ -117,8 +143,23 @@ export function NowPlaying({
               <span>{itemAlbum(item)}</span>
             </p>
           ) : null}
-          {item && playback?.requestedByName ? (
-            <p className="track-requester">由 {playback.requestedByName} 点播</p>
+          {item && (playback?.requestedByName || spotifyTrackUrl) ? (
+            <div className="track-meta-row">
+              {playback?.requestedByName ? (
+                <p className="track-requester">由 {playback.requestedByName} 点播</p>
+              ) : null}
+              {spotifyTrackUrl ? (
+                <a
+                  className="track-spotify-link"
+                  href={spotifyTrackUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <ExternalLink size={13} strokeWidth={1.8} aria-hidden="true" />
+                  <span>在 Spotify 打开</span>
+                </a>
+              ) : null}
+            </div>
           ) : null}
 
           {!loading && authorized && deviceMessage ? (
@@ -198,9 +239,17 @@ export function NowPlaying({
               </button>
             </div>
 
-            <label className="volume-control">
-              <span className="sr-only">音量</span>
-              <VolumeIcon volume={volume} />
+            <div className="volume-control">
+              <button
+                type="button"
+                className="volume-mute-button"
+                aria-label={volume === 0 ? "取消静音" : "静音"}
+                title={volume === 0 ? "取消静音" : "静音"}
+                disabled={volumeDisabled}
+                onClick={handleToggleMute}
+              >
+                <VolumeIcon volume={volume} />
+              </button>
               <span className="volume-slider">
                 <span className="volume-fill" style={{ width: `${volume}%` } as CSSProperties} aria-hidden="true" />
                 <input
@@ -209,19 +258,21 @@ export function NowPlaying({
                   max={100}
                   step={1}
                   value={volume}
-                  disabled={
-                    controlsDisabled
-                    || !authorized
-                    || !playback?.device
-                    || !volumeSupported
-                    || deviceIssue !== null
-                  }
+                  disabled={volumeDisabled}
                   aria-label={`音量 ${volume}%`}
                   onChange={(event) => onVolume(Number(event.target.value))}
                 />
               </span>
               <output>{volumeSupported ? `${volume}%` : "—"}</output>
-            </label>
+            </div>
+            {authorized ? (
+              <p className="player-shortcuts-hint" aria-hidden="true">
+                <span>快捷键</span>
+                <kbd>Space</kbd> 播放/暂停
+                <kbd>→</kbd> 切歌
+                <kbd>/</kbd> 搜歌
+              </p>
+            ) : null}
           </div>
         </div>
       </div>

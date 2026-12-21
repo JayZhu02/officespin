@@ -574,12 +574,41 @@ input:disabled {
   white-space: nowrap;
 }
 
-.track-requester {
+.track-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
   margin: 14px 0 0;
+}
+
+.track-requester {
+  margin: 0;
   color: rgba(99, 219, 141, 0.86);
   font-size: 14px;
   font-weight: 500;
   line-height: 1.4;
+}
+
+.track-spotify-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 520;
+  text-decoration: none;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+
+.track-spotify-link:hover {
+  color: var(--accent);
+  border-color: rgba(99, 219, 141, 0.4);
+  background: rgba(99, 219, 141, 0.08);
 }
 
 .device-notice {
@@ -755,8 +784,53 @@ input:disabled {
   display: grid;
   grid-template-columns: auto minmax(70px, 1fr) 34px;
   align-items: center;
-  gap: 17px;
+  gap: 14px;
   color: var(--muted);
+}
+
+.volume-mute-button {
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  color: var(--muted);
+  background: transparent;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.volume-mute-button:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface);
+}
+
+.volume-mute-button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.player-shortcuts-hint {
+  margin: -26px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--dim);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.player-shortcuts-hint kbd {
+  padding: 1px 5px;
+  color: var(--muted);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  font-family: inherit;
+  font-size: 10px;
 }
 
 .volume-slider {
@@ -934,18 +1008,20 @@ input:disabled {
 
 .queue-tab {
   flex: 1 1 0;
+  min-width: 0;
   min-height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  padding: 0 10px;
+  gap: 5px;
+  padding: 0 6px;
   color: var(--muted);
   background: transparent;
   border: 0;
   border-radius: 3px;
   font-size: 12px;
   font-weight: 520;
+  white-space: nowrap;
   cursor: pointer;
   transition: color 140ms ease, background-color 140ms ease;
 }
@@ -960,8 +1036,83 @@ input:disabled {
 }
 
 .queue-search-panel,
-.queue-history-panel {
+.queue-history-panel,
+.queue-leaderboard-panel {
   min-width: 0;
+}
+
+.queue-quick-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 8px 14px 0;
+}
+
+.queue-empty .queue-quick-picks {
+  margin: 14px 0 0;
+}
+
+.queue-quick-chip {
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  color: var(--text-soft);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.queue-quick-chip:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: rgba(99, 219, 141, 0.45);
+  background: rgba(99, 219, 141, 0.08);
+}
+
+.queue-quick-chip.is-accent {
+  color: var(--accent);
+  border-color: rgba(99, 219, 141, 0.36);
+  background: rgba(99, 219, 141, 0.08);
+}
+
+.queue-quick-chip.is-accent:hover:not(:disabled) {
+  color: var(--background);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.queue-quick-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.queue-requester-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 8px 14px 0;
+}
+
+.queue-requester-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
+  color: var(--text-soft);
+  background: var(--surface);
+  border: 1px solid var(--line-soft);
+  border-radius: 3px;
+  font-size: 11px;
+}
+
+.queue-requester-chip strong {
+  color: var(--accent);
+  font-weight: 650;
 }
 
 .queue-search-form {

@@ -5,6 +5,7 @@ import type {
   SpotifyPlaybackState,
   SpotifyQueue,
 } from "./spotify-types.js";
+import { formatChineseArtistsList } from "./chinese-music-matching.js";
 import type {
   DeviceView,
   PlaybackView,
@@ -46,7 +47,7 @@ export function toPlayerItemView(item: SpotifyPlayableItem): PlayerItemView {
   if ("artists" in item) {
     return {
       ...common,
-      subtitle: item.artists.map((artist) => artist.name.trim()).filter(Boolean).join("、") || "未知歌手",
+      subtitle: formatChineseArtistsList(item.artists),
       album: nonEmptyString(item.album?.name),
       imageUrl: selectLargestImage(item.album?.images),
       type: "track",

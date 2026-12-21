@@ -54,10 +54,12 @@ export interface ChatPlatformRuntimeLogger {
 
 export interface ChatPlatformRuntimeOptions {
   handler: ChatMessageHandler;
+  dingtalkMessageHandler?: import("./dingtalk-bot.js").DingTalkMessageHandler;
   feishuMessageHandler?: FeishuMessageHandler;
   feishuCardActionHandler?: FeishuCardActionHandler;
   feishuPendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   feishuReplyInThread?: boolean;
+  feishuCoverProxyUrl?: string | (() => string | undefined);
   dingtalkLogger?: DingTalkBotLogger;
   feishuLogger?: FeishuBotLogger;
   logger?: ChatPlatformRuntimeLogger;
@@ -82,12 +84,15 @@ export class ChatPlatformRuntime {
     this.botFactory = options.botFactory ?? ((platform, configuration, handler) => {
       if (platform === "dingtalk") {
         const settings = configuration.dingtalk;
+        const isProductionHandler = handler === options.handler;
         return new DingTalkBot({
           clientId: settings.clientId ?? "",
           clientSecret: settings.clientSecret ?? "",
           maxQueuedMessages: settings.maxQueuedMessages,
           busyReplyCooldownMs: settings.busyReplyCooldownMs,
-          handler,
+          handler: isProductionHandler && options.dingtalkMessageHandler
+            ? options.dingtalkMessageHandler
+            : handler,
           logger: options.dingtalkLogger,
         });
       }
@@ -101,6 +106,7 @@ export class ChatPlatformRuntime {
         requireMention: settings.requireMention,
         allowDirectMessages: settings.allowDirectMessages,
         replyInThread: options.feishuReplyInThread,
+        coverProxyUrl: options.feishuCoverProxyUrl,
         pendingCardForMessage: isProductionHandler
           ? options.feishuPendingCardForMessage
           : undefined,

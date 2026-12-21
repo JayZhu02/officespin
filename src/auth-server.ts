@@ -12,12 +12,15 @@ import type {
   ActiveChatPlatformState,
   ChatPlatformStatusView,
 } from "./chat-platform-runtime.js";
+import { formatChineseArtistsList } from "./chinese-music-matching.js";
 import type { AppConfig } from "./config.js";
 import type {
   DevicesResponse,
+  LeaderboardResponse,
   PlayerAction,
   PlayerResponse,
   QueueAddResponse,
+  QueuePlaylistResponse,
   QueueView,
   RequestHistoryResponse,
   RuntimeInfoView,
@@ -82,9 +85,10 @@ export interface AuthServerOptions {
   host?: string;
   /** Optional local request history used for conservative queue attribution. */
   requestLedger?: Pick<RequestLedger, "matchQueueRequests">
-    & Partial<Pick<RequestLedger, "getStorageHealth" | "matchTrackRequest" | "getRecentHistory">>;
+    & Partial<Pick<RequestLedger, "getStorageHealth" | "matchTrackRequest" | "getRecentHistory" | "getLeaderboard">>;
   /** Optional jukebox service enabling in-browser search and queue-add endpoints. */
-  jukebox?: Pick<JukeboxService, "searchTracksForWeb" | "queueTrackForWeb">;
+  jukebox?: Pick<JukeboxService, "searchTracksForWeb" | "queueTrackForWeb">
+    & Partial<Pick<JukeboxService, "queueRandomForWeb" | "queuePlaylistForWeb">>;
   /** Read lazily so health reflects the live SDK-owned reconnect state. */
   getDingTalkState?: () => DingTalkConnectionState;
   getChatState?: () => ActiveChatPlatformState | undefined;
@@ -500,10 +504,36 @@ export class AuthServer {
         items: records.map((record) => ({
           trackUri: record.trackUri,
           trackName: record.trackName,
-          artists: record.artists,
+          artists: formatChineseArtistsList(record.artists),
           requestedByName: record.requestedByName,
           requestedAt: new Date(record.requestedAt).toISOString(),
         })),
+      };
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/leaderboard") {
+      requireApiMethod(request, response, ["GET"]);
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit === null ? 8 : Number(rawLimit);
+      const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 20
+        ? parsedLimit
+        : 8;
+      const board = this.requestLedger?.getLeaderboard?.(limit, this.now()) ?? {
+        totalRequests: 0,
+        topTracks: [],
+        topRequesters: [],
+      };
+      const result: LeaderboardResponse = {
+        totalRequests: board.totalRequests,
+        topTracks: board.topTracks.map((entry) => ({
+          trackUri: entry.trackUri,
+          trackName: entry.trackName,
+          artists: formatChineseArtistsList(entry.artists),
+          count: entry.count,
+        })),
+        topRequesters: board.topRequesters,
       };
       sendJson(response, 200, result);
       return;
@@ -526,7 +556,7 @@ export class AuthServer {
           id: track.id,
           uri: track.uri,
           name: track.name,
-          artists: track.artists.map((artist) => artist.name).join("、") || "未知歌手",
+          artists: formatChineseArtistsList(track.artists),
           album: track.album?.name ?? null,
           imageUrl: track.album?.images?.[0]?.url ?? null,
           durationMs: track.duration_ms,
@@ -576,7 +606,7 @@ export class AuthServer {
         requestedByName = trimmed || undefined;
       }
       const queued = await this.jukebox.queueTrackForWeb(uri, requestedByName);
-      const artists = queued.track.artists.map((artist) => artist.name).join("、") || "未知歌手";
+      const artists = formatChineseArtistsList(queued.track.artists);
       const result: QueueAddResponse = {
         ok: true,
         alreadyQueued: queued.alreadyQueued,
@@ -589,6 +619,75 @@ export class AuthServer {
         message: queued.alreadyQueued
           ? `“${queued.track.name}”已在队列中${queued.requestedByName ? `（由 ${queued.requestedByName} 点播）` : ""}`
           : `已将“${queued.track.name}”加入播放队列`,
+      };
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/queue/random") {
+      requireApiMethod(request, response, ["POST"]);
+      assertAuthorized(this.spotify);
+      assertSameOrigin(request);
+      if (!this.jukebox?.queueRandomForWeb) {
+        throw new HttpError(501, "当前服务未启用随机点歌功能。", "RANDOM_PICK_UNAVAILABLE");
+      }
+      const body = await readJsonObject(request);
+      for (const key of Object.keys(body)) {
+        if (key !== "requestedByName") {
+          throw new HttpError(400, "请求参数包含不支持的字段。", "INVALID_PAYLOAD");
+        }
+      }
+      const requestedByName = parseOptionalRequesterName(body.requestedByName);
+      const queued = await this.jukebox.queueRandomForWeb(requestedByName);
+      const artists = formatChineseArtistsList(queued.track.artists);
+      const result: QueueAddResponse = {
+        ok: true,
+        alreadyQueued: queued.alreadyQueued,
+        trackName: queued.track.name,
+        artists,
+        deviceName: queued.deviceName,
+        requestedByName: queued.requestedByName ?? null,
+        position: queued.position,
+        estimatedWaitMs: queued.estimatedWaitMs,
+        message: `🎲 随机点播：已将“${queued.track.name}”加入播放队列`,
+      };
+      sendJson(response, 200, result);
+      return;
+    }
+
+    if (url.pathname === "/api/queue/playlist") {
+      requireApiMethod(request, response, ["POST"]);
+      assertAuthorized(this.spotify);
+      assertSameOrigin(request);
+      if (!this.jukebox?.queuePlaylistForWeb) {
+        throw new HttpError(501, "当前服务未启用歌单批量点歌功能。", "PLAYLIST_QUEUE_UNAVAILABLE");
+      }
+      const body = await readJsonObject(request);
+      const allowedKeys = new Set(["query", "requestedByName"]);
+      for (const key of Object.keys(body)) {
+        if (!allowedKeys.has(key)) {
+          throw new HttpError(400, "请求参数包含不支持的字段。", "INVALID_PAYLOAD");
+        }
+      }
+      const query = typeof body.query === "string" ? body.query.trim() : "";
+      if (!query || query.length > 300) {
+        throw new HttpError(400, "请输入 1 到 300 字的场景关键词或 Spotify 歌单链接。", "INVALID_PLAYLIST_QUERY");
+      }
+      const requestedByName = parseOptionalRequesterName(body.requestedByName);
+      const queued = await this.jukebox.queuePlaylistForWeb(query, requestedByName);
+      const result: QueuePlaylistResponse = {
+        ok: true,
+        sourceTitle: queued.sourceTitle,
+        tracks: queued.tracks.map((track) => ({
+          uri: track.uri,
+          name: track.name,
+          artists: formatChineseArtistsList(track.artists),
+          durationMs: track.duration_ms,
+        })),
+        skippedCount: queued.skippedCount,
+        deviceName: queued.deviceName,
+        requestedByName: queued.requestedByName ?? null,
+        message: `✨ 已从 ${queued.sourceTitle} 批量加入 ${queued.tracks.length} 首歌曲`,
       };
       sendJson(response, 200, result);
       return;
@@ -1331,7 +1430,10 @@ function spotifyErrorStatus(code: string): number {
     code === "DEVICE_NOT_FOUND" ||
     code === "DEVICE_RESTRICTED" ||
     code === "SPOTIFY_PLAYER_NOT_FOUND" ||
-    code === "DUPLICATE_TRACK"
+    code === "DUPLICATE_TRACK" ||
+    code === "RANDOM_POOL_EMPTY" ||
+    code === "RANDOM_POOL_EXHAUSTED" ||
+    code === "PLAYLIST_ALL_DUPLICATE"
   ) {
     return 409;
   }
@@ -1346,6 +1448,18 @@ function spotifyErrorStatus(code: string): number {
     return 502;
   }
   return 400;
+}
+
+function parseOptionalRequesterName(rawValue: unknown): string | undefined {
+  if (rawValue === undefined) return undefined;
+  if (typeof rawValue !== "string") {
+    throw new HttpError(400, "点歌人名称格式无效。", "INVALID_REQUESTER_NAME");
+  }
+  const trimmed = rawValue.trim();
+  if (trimmed.length > 40) {
+    throw new HttpError(400, "点歌人名称不能超过 40 个字符。", "INVALID_REQUESTER_NAME");
+  }
+  return trimmed || undefined;
 }
 
 function safeServerErrorCode(error: unknown): string {

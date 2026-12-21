@@ -85,6 +85,24 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
     return response.items;
   }, []);
 
+  const handleLoadLeaderboard = useCallback(async () => {
+    return jukeboxApi.getLeaderboard(10);
+  }, []);
+
+  const handleRandomPick = useCallback(async (requestedByName?: string) => {
+    const response = await jukeboxApi.queueRandom(requestedByName);
+    jukebox.notify("success", response.message);
+    void jukebox.refreshQueue();
+    return response;
+  }, [jukebox]);
+
+  const handleQueuePlaylist = useCallback(async (query: string, requestedByName?: string) => {
+    const response = await jukeboxApi.queuePlaylist(query, requestedByName);
+    jukebox.notify("success", response.message);
+    void jukebox.refreshQueue();
+    return response;
+  }, [jukebox]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -185,6 +203,9 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
             onSearchTracks={handleSearchTracks}
             onAddToQueue={handleAddToQueue}
             onLoadHistory={handleLoadHistory}
+            onLoadLeaderboard={handleLoadLeaderboard}
+            onRandomPick={handleRandomPick}
+            onQueuePlaylist={handleQueuePlaylist}
           />
         </PanelErrorBoundary>
       </main>
