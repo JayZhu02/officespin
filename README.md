@@ -10,7 +10,7 @@
 <p align="center">飞书 / 钉钉 / 企业微信长连接点歌 · 8 大音乐平台搜歌与链接解析 · Spotify Connect 公放</p>
 
 <p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT--NC-63DB8D.svg" alt="MIT-NC 非商用许可证"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)"></a>
 </p>
 
 办公唱机（OfficeSpin）是一个运行在办公室 Windows 播放电脑上的本机应用：同事可以在**飞书、钉钉或企业微信**群里直接 `@机器人 晴天 周杰伦`，也可以指定 **Spotify、Apple Music、网易云音乐、QQ 音乐、酷狗音乐、酷我音乐、B站音乐/视频、YouTube / YouTube Music** 的来源或粘贴单曲链接。应用通过三大办公平台的官方 WebSocket 长连接 SDK 接收命令（无需公网服务器），经简繁/华语歌手别名匹配、限流、去重和内容过滤后，将可信的 Spotify 对应版本加入指定 Spotify Connect 设备。播放电脑同时提供深色网页控制台，用于配置聊天平台与 Spotify、搜索点歌、查看 24 小时点歌榜与最近点歌、切换设备和控制播放。
@@ -336,6 +336,6 @@ npm.cmd run ops:autostart:uninstall
 
 ## 开源与贡献
 
-办公唱机（OfficeSpin）采用 [MIT Non-Commercial License (MIT-NC)](./LICENSE) 开源（仅限非商业用途，商业授权请联系版权人）。欢迎通过 [Issues](https://github.com/JayZhu02/officespin/issues) 反馈问题，或按 [CONTRIBUTING.md](./CONTRIBUTING.md) 提交改进。
+办公唱机（OfficeSpin）采用 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) 许可协议。欢迎通过 [Issues](https://github.com/JayZhu02/officespin/issues) 反馈问题，或按 [CONTRIBUTING.md](./CONTRIBUTING.md) 提交改进。
 
 发现安全问题时请遵循 [SECURITY.md](./SECURITY.md)，不要在公开 Issue 中披露漏洞细节或真实凭证。飞书、钉钉、企业微信与 Spotify 等是本项目集成的第三方服务，各自的商标、服务条款和内容许可仍归其权利人所有。

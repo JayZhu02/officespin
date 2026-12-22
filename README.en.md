@@ -10,7 +10,7 @@
 <p align="center">Feishu / DingTalk / WeCom long-connection jukebox · 8 music discovery sources · Spotify Connect playback</p>
 
 <p align="center">
-  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT--NC-63DB8D.svg" alt="MIT-NC License"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)"></a>
 </p>
 
 OfficeSpin (办公唱机) is a local application designed to run on an office Windows playback computer. Coworkers can request songs in a **Feishu, DingTalk, or WeCom** group with messages such as `@bot 晴天 周杰伦`, search across **Spotify, Apple Music, NetEase Cloud Music, QQ Music, KuGou, KuWo, and Bilibili**, or paste single-track links from any of the 8 supported platforms (including **YouTube / YouTube Music**). The application receives commands through official WebSocket long-connection SDKs (no public server required), applies Simplified/Traditional Chinese & C-pop artist-alias matching, deduplication, and content filtering, and queues a trustworthy Spotify equivalent on a selected Spotify Connect device. The playback computer also hosts a dark web console with live queue, search, 24-hour charts, history, mood presets, device selection, and playback controls.
@@ -335,6 +335,6 @@ Do not expose ports `3000` or `3001` to a LAN or the internet through port forwa
 
 ## Open source and contributing
 
-OfficeSpin is released under the [MIT Non-Commercial License (MIT-NC)](./LICENSE) (non-commercial use only; contact the copyright holder for commercial licensing). Report ordinary problems through [Issues](https://github.com/JayZhu02/officespin/issues), or follow [CONTRIBUTING.en.md](./CONTRIBUTING.en.md) to propose an improvement.
+OfficeSpin is released under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE). Report ordinary problems through [Issues](https://github.com/JayZhu02/officespin/issues), or follow [CONTRIBUTING.en.md](./CONTRIBUTING.en.md) to propose an improvement.
 
 For security issues, follow [SECURITY.en.md](./SECURITY.en.md) and do not disclose vulnerability details or real credentials in a public issue. Feishu, DingTalk, WeCom, and Spotify are third-party services integrated by this project; their trademarks, terms of service, and content licenses remain with their respective owners.
