@@ -2,7 +2,7 @@
   "name": "officespin",
   "version": "0.1.0",
   "private": true,
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "description": "OfficeSpin (办公唱机): a Feishu, DingTalk, and WeCom office jukebox with a local Web console, multi-platform music discovery, and Spotify Connect playback.",
   "repository": {
     "type": "git",
