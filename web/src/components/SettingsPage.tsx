@@ -294,6 +294,14 @@ function validateSettings(
       || settings.requestPolicy.searchSessionMinutes > 60) {
       errors["requestPolicy.searchSessionMinutes"] = "搜索结果有效期应为 1–60 分钟";
     }
+    const skipCooldown = settings.requestPolicy.skipCooldownSeconds ?? 0;
+    if (!Number.isInteger(skipCooldown) || skipCooldown < 0 || skipCooldown > 300) {
+      errors["requestPolicy.skipCooldownSeconds"] = "切歌冷却应为 0–300 秒";
+    }
+    const skipVotes = settings.requestPolicy.skipVoteThreshold ?? 1;
+    if (!Number.isInteger(skipVotes) || skipVotes < 1 || skipVotes > 10) {
+      errors["requestPolicy.skipVoteThreshold"] = "投票切歌人数应为 1–10 人";
+    }
   }
   return errors;
 }
@@ -832,6 +840,59 @@ export function SettingsPage() {
                   </label>
                 </div>
               </div>
+              <div className="settings-row paired-toggles">
+                <div><span>交互与提醒</span><p>控制群话题防刷屏、开播轻提醒与消息表情回应。</p></div>
+                <div>
+                  <label className="switch-control">
+                    <input
+                      type="checkbox"
+                      checked={draft.feishu.replyInThread ?? false}
+                      onChange={(event) => updateDraft((settings) => ({
+                        ...settings,
+                        feishu: { ...settings.feishu, replyInThread: event.target.checked },
+                      }))}
+                    />
+                    <span aria-hidden="true" />
+                    话题内回复（防群刷屏）
+                  </label>
+                  <label className="switch-control">
+                    <input
+                      type="checkbox"
+                      checked={draft.feishu.reactOnReceive ?? true}
+                      onChange={(event) => updateDraft((settings) => ({
+                        ...settings,
+                        feishu: { ...settings.feishu, reactOnReceive: event.target.checked },
+                      }))}
+                    />
+                    <span aria-hidden="true" />
+                    收到点歌贴 👀 表情
+                  </label>
+                  <label className="switch-control">
+                    <input
+                      type="checkbox"
+                      checked={draft.feishu.announceNowPlaying ?? false}
+                      onChange={(event) => updateDraft((settings) => ({
+                        ...settings,
+                        feishu: { ...settings.feishu, announceNowPlaying: event.target.checked },
+                      }))}
+                    />
+                    <span aria-hidden="true" />
+                    轮到点歌时发送开播提醒卡
+                  </label>
+                  <label className="switch-control">
+                    <input
+                      type="checkbox"
+                      checked={draft.feishu.announceMentionRequester ?? false}
+                      onChange={(event) => updateDraft((settings) => ({
+                        ...settings,
+                        feishu: { ...settings.feishu, announceMentionRequester: event.target.checked },
+                      }))}
+                    />
+                    <span aria-hidden="true" />
+                    开播提醒时 @点歌人
+                  </label>
+                </div>
+              </div>
             </div>
             )}
 
@@ -1168,6 +1229,49 @@ export function SettingsPage() {
                     }))}
                   />
                   <FieldError message={error("requestPolicy.searchSessionMinutes")} />
+                </label>
+              </div>
+            </div>
+            <div className="settings-row split-inputs">
+              <div><span>切歌规则</span><p>控制非管理员切歌的冷却时间与多人投票切歌门槛。</p></div>
+              <div>
+                <label htmlFor="skip-cooldown-seconds">
+                  切歌冷却（秒）
+                  <input
+                    id="skip-cooldown-seconds"
+                    type="number"
+                    min={0}
+                    max={300}
+                    value={draft.requestPolicy.skipCooldownSeconds ?? 0}
+                    aria-invalid={Boolean(error("requestPolicy.skipCooldownSeconds"))}
+                    onChange={(event) => updateDraft((settings) => ({
+                      ...settings,
+                      requestPolicy: {
+                        ...settings.requestPolicy,
+                        skipCooldownSeconds: Number(event.target.value),
+                      },
+                    }))}
+                  />
+                  <FieldError message={error("requestPolicy.skipCooldownSeconds")} />
+                </label>
+                <label htmlFor="skip-vote-threshold">
+                  切歌投票人数（1=直切）
+                  <input
+                    id="skip-vote-threshold"
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={draft.requestPolicy.skipVoteThreshold ?? 1}
+                    aria-invalid={Boolean(error("requestPolicy.skipVoteThreshold"))}
+                    onChange={(event) => updateDraft((settings) => ({
+                      ...settings,
+                      requestPolicy: {
+                        ...settings.requestPolicy,
+                        skipVoteThreshold: Number(event.target.value),
+                      },
+                    }))}
+                  />
+                  <FieldError message={error("requestPolicy.skipVoteThreshold")} />
                 </label>
               </div>
             </div>

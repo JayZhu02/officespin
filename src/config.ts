@@ -31,6 +31,8 @@ export interface AppConfig {
   feishu?: {
     replyInThread: boolean;
     announceNowPlaying?: boolean;
+    announceMentionRequester?: boolean;
+    reactOnReceive?: boolean;
   };
   dataDir: string;
   runtime?: {
@@ -165,6 +167,8 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     feishu: {
       replyInThread: boolean("FEISHU_REPLY_IN_THREAD", false),
       announceNowPlaying: boolean("FEISHU_ANNOUNCE_NOW_PLAYING", false),
+      announceMentionRequester: boolean("FEISHU_ANNOUNCE_MENTION_REQUESTER", false),
+      reactOnReceive: boolean("FEISHU_REACT_ON_RECEIVE", true),
     },
     dataDir: path.resolve(optional("DATA_DIR") ?? "./data"),
     runtime: {

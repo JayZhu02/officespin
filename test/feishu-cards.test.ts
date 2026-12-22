@@ -2,17 +2,26 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  buildAutomationCard,
   buildCancelledCard,
   buildCurrentCard,
   buildDailySummaryCard,
+  buildDevicesCard,
   buildHelpCard,
   buildLeaderboardCard,
+  buildLiveRadioCard,
+  buildLyricsCard,
   buildMineCard,
   buildNoticeCard,
+  buildNowPlayingAnnouncementCard,
   buildProcessingCard,
   buildQueueCard,
   buildQueuedCard,
   buildSearchResultsCard,
+  buildSkipVoteCard,
+  buildStatusCard,
+  buildWelcomeCard,
+  coverImageUrlForItem,
   parseFeishuCardAction,
   toFeishuOutboundReply,
   type FeishuCard2,
@@ -446,4 +455,204 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   assert.ok(summaryJson.includes("今日办公室点歌总结"));
   assert.ok(summaryJson.includes("周杰伦"));
   assert.ok(summaryJson.includes("小王"));
+});
+
+test("builds skip_vote, lyrics, live_radio, devices, automation, status, welcome cards and parses select_static/pinned actions", () => {
+  const skipVoteCard = buildSkipVoteCard({
+    kind: "skip_vote",
+    text: "投票中",
+    trackName: "晴天",
+    currentVotes: 2,
+    requiredVotes: 3,
+    voters: ["小林", "小王"],
+  });
+  assertValidCardButtons(skipVoteCard);
+  assert.ok(JSON.stringify(skipVoteCard).includes("跟投一票 (2/3)"));
+  assert.equal(toFeishuOutboundReply({
+    kind: "skip_vote",
+    text: "投票中",
+    currentVotes: 1,
+    requiredVotes: 3,
+    voters: ["小林"],
+  }).kind, "card");
+
+  const lyricsCard = buildLyricsCard({
+    kind: "lyrics",
+    text: "lyrics",
+    trackName: "晴天",
+    artistName: "周杰伦",
+    progressMs: 12_000,
+    durationMs: 225_000,
+    found: true,
+    synced: true,
+    lines: [
+      { timeMs: 5_000, text: "故事的小黄花" },
+      { timeMs: 11_000, text: "从出生那年就飘着" },
+      { timeMs: 18_000, text: "童年的荡秋千" },
+    ],
+    plainLyrics: null,
+  });
+  assertValidCardButtons(lyricsCard);
+  const lyricsJson = JSON.stringify(lyricsCard);
+  assert.ok(lyricsJson.includes("▶ **从出生那年就飘着**"));
+  assert.ok(lyricsJson.includes("collapsible_panel"));
+
+  const multiImageTrack: SpotifyTrack = {
+    ...sampleTrack("t_cover", "稻香"),
+    album: {
+      name: "魔杰座",
+      images: [
+        { url: "https://i.scdn.co/image/large-640", width: 640, height: 640 },
+        { url: "https://i.scdn.co/image/thumb-64", width: 64, height: 64 },
+      ],
+    },
+  };
+  const chosenCover = coverImageUrlForItem(multiImageTrack);
+  assert.equal(chosenCover, "https://i.scdn.co/image/thumb-64");
+  const announceCard = buildNowPlayingAnnouncementCard(
+    multiImageTrack,
+    "小林",
+    new Map([[chosenCover!, "img_v3_thumb_64"]]),
+    { requesterOpenId: "ou_xiaolin", mentionRequester: true, skipVoteThreshold: 3 },
+  );
+  assertValidCardButtons(announceCard);
+  const announceJson = JSON.stringify(announceCard);
+  assert.ok(announceJson.includes("img_v3_thumb_64"));
+  assert.ok(announceJson.includes('<at id=\\"ou_xiaolin\\"></at>'));
+  assert.ok(announceJson.includes("投票切歌"));
+
+  const radioCard = buildLiveRadioCard(
+    {
+      kind: "radio",
+      text: "radio",
+      playback: {
+        is_playing: true,
+        progress_ms: 45_000,
+        item: multiImageTrack,
+        device: {
+          id: "dev1",
+          is_active: true,
+          is_private_session: false,
+          is_restricted: false,
+          name: "办公室音箱",
+          type: "Computer",
+          volume_percent: 35,
+        },
+      },
+      currentlyPlayingRequestedByName: "小林",
+      upcoming: [
+        { position: 1, item: sampleTrack("u1", "七里香"), requestedByName: "小王", estimatedWaitMs: 120_000 },
+      ],
+      totalUpcoming: 1,
+      skipVoteThreshold: 2,
+      currentSkipVotes: 1,
+    },
+    new Map([[chosenCover!, "img_v3_thumb_64"]]),
+  );
+  assertValidCardButtons(radioCard);
+  const radioJson = JSON.stringify(radioCard);
+  assert.ok(radioJson.includes("实时电台大屏"));
+  assert.ok(radioJson.includes('"tag":"table"'));
+  assert.ok(radioJson.includes('"pinned":"1"'));
+
+  const devicesCard = buildDevicesCard({
+    kind: "devices",
+    text: "devices",
+    isAdmin: true,
+    devices: [
+      {
+        id: "dev1",
+        is_active: true,
+        is_private_session: false,
+        is_restricted: false,
+        name: "办公室音箱",
+        type: "Computer",
+        volume_percent: 40,
+      },
+      {
+        id: "dev2",
+        is_active: false,
+        is_private_session: false,
+        is_restricted: false,
+        name: "会议室音响",
+        type: "Speaker",
+        volume_percent: 60,
+      },
+    ],
+  });
+  assertValidCardButtons(devicesCard);
+  assert.ok(JSON.stringify(devicesCard).includes("select_static"));
+
+  const automationCard = buildAutomationCard({
+    kind: "automation",
+    text: "auto",
+    isAdmin: true,
+    autoPauseSkippedToday: false,
+    settings: {
+      autoDjEnabled: true,
+      autoDjMood: "轻音乐",
+      quietHoursEnabled: true,
+      quietStart: "12:00",
+      quietEnd: "13:30",
+      quietVolume: 20,
+      autoPauseEnabled: true,
+      autoPauseTime: "19:00",
+      dailySummaryEnabled: false,
+      blockedTerms: [],
+    },
+  });
+  assertValidCardButtons(automationCard);
+  assert.ok(JSON.stringify(automationCard).includes("skipTodayAutoPause"));
+
+  const statusCard = buildStatusCard({
+    kind: "status",
+    text: "status",
+    spotifySyncStatus: "fresh",
+    spotifySyncLabel: "已同步",
+    lastSyncText: "刚刚",
+    nextRetryOrCheckText: null,
+    platformLabel: "飞书",
+    botConnected: true,
+    botReconnecting: false,
+    botStatusLabel: "已连接",
+    queuedMessages: 0,
+    droppedMessages: 0,
+    skipVoteThreshold: 2,
+    skipCooldownSeconds: 30,
+    duplicateWindowMinutes: 180,
+  });
+  assertValidCardButtons(statusCard);
+
+  assertValidCardButtons(buildWelcomeCard("group_added"));
+  assertValidCardButtons(buildWelcomeCard("p2p_entered"));
+
+  // Extended action parsing for select_static options and pinned spawn flag.
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "switch_source", query: "晴天" }, { actionOption: "bilibili" }),
+    { action: "switch_source", provider: "bilibili", query: "晴天" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "switch_source", query: "晴天" }, { actionOption: "youtube" }),
+    { action: "switch_source", provider: "youtube", query: "晴天" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "queue_mood", pinned: "1" }, { actionOption: "爵士歌单" }),
+    { action: "queue_mood", mood: "爵士歌单", spawn: true },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "set_volume" }, { actionOption: "35" }),
+    { action: "set_volume", percent: 35 },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "select_device" }, { actionOption: "dev2" }),
+    { action: "select_device", deviceId: "dev2" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "toggle_automation", flag: "skipTodayAutoPause" }),
+    { action: "toggle_automation", flag: "skipTodayAutoPause" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "show_radio", pinned: "1" }),
+    { action: "show_radio", spawn: true },
+  );
 });

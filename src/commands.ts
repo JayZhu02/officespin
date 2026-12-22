@@ -16,6 +16,10 @@ export type BotCommand =
   | { kind: "status" }
   | { kind: "cancelSelection" }
   | { kind: "devices" }
+  | { kind: "switchDevice"; query: string }
+  | { kind: "lyrics" }
+  | { kind: "radio" }
+  | { kind: "automation" }
   | { kind: "skip" }
   | { kind: "pause" }
   | { kind: "resume" }
@@ -72,6 +76,17 @@ export function parseCommand(raw: string): BotCommand {
   if (/^(?:状态|status)$/i.test(text)) return { kind: "status" };
   if (/^(?:取消选择|取消)$/i.test(text)) return { kind: "cancelSelection" };
   if (/^(?:设备|播放器|devices?)$/i.test(text)) return { kind: "devices" };
+  const switchDeviceMatch = text.match(/^(?:切换设备|切设备|选择设备|设备切换|switch\s*device)\s*[:：]?\s*(.+)$/i);
+  if (switchDeviceMatch?.[1]?.trim()) {
+    return { kind: "switchDevice", query: switchDeviceMatch[1].trim() };
+  }
+  if (/^(?:歌词|当前歌词|看歌词|lyrics?)$/i.test(text)) return { kind: "lyrics" };
+  if (/^(?:实时面板|电台面板|电台大屏|置顶电台|实时电台|点歌台|控制台|radio|console)$/i.test(text)) {
+    return { kind: "radio" };
+  }
+  if (/^(?:自动化|定时设置|办公自动化|加班模式|automation)$/i.test(text)) {
+    return { kind: "automation" };
+  }
   if (/^(?:切歌|下一首|跳过|skip)$/i.test(text)) return { kind: "skip" };
   if (/^(?:暂停|pause)$/i.test(text)) return { kind: "pause" };
   if (/^(?:继续|恢复播放|resume)$/i.test(text)) return { kind: "resume" };
@@ -94,11 +109,11 @@ export function helpText(isAdmin: boolean): string {
     "• 点歌 网易云 / QQ 音乐 / Apple Music / 酷狗 / 酷我 / B站 歌名",
     "• 直接发送单曲链接或手机 App 分享文案（支持 8 大音乐平台与短链）",
     "• 歌单 <Spotify 歌单链接> / 来点轻音乐 / 午休歌单 / 提神歌单（一次随机入队 3 首）",
-    "• 当前 / 队列 / 我的点歌 / 点歌榜 / 随机 / 我的ID / 状态 / 设备 / 帮助",
+    "• 当前 / 队列 / 歌词 / 实时面板 / 我的点歌 / 点歌榜 / 随机 / 我的ID / 状态 / 设备 / 帮助",
     "• 取消选择",
   ];
   lines.push("• 切歌");
-  if (isAdmin) lines.push("• 管理员：暂停 / 继续 / 音量 35");
+  if (isAdmin) lines.push("• 管理员：暂停 / 继续 / 音量 35 / 切换设备 <设备名> / 自动化");
   lines.push("提示：歌名容易重名时请补充歌手。群聊中记得先 @机器人。 ");
   return lines.join("\n").trimEnd();
 }

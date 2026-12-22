@@ -34,6 +34,8 @@ import {
   type FeishuOutboundReply,
 } from "./feishu-cards.js";
 import { redactProcessIdentifier } from "./id-redaction.js";
+import { containsMusicShareUrl } from "./music-share-resolver.js";
+import { isMusicTrackReference } from "./music-track-reference.js";
 
 const DEFAULT_MESSAGE_ID_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_MAX_REMEMBERED_MESSAGE_IDS = 10_000;
@@ -68,7 +70,45 @@ export type FeishuConnectionStatus = ChatConnectionStatus;
 export type FeishuConnectionState = ChatConnectionState;
 export type FeishuCommandContext = ChatCommandContext & {
   platform: "feishu";
+  messageId?: string;
+  replyToMessageId?: string;
 };
+
+export interface FeishuWelcomeEvent {
+  kind: "group_added" | "p2p_entered";
+  chatId: string;
+  operatorId?: string;
+  operatorName?: string;
+}
+
+export interface FeishuBotMenuEvent {
+  eventKey: string;
+  operatorId: string;
+  operatorName?: string;
+  chatId?: string;
+}
+
+export interface FeishuReactionEvent {
+  messageId: string;
+  chatId?: string;
+  emojiType: string;
+  operatorId: string;
+  operatorName?: string;
+}
+
+export type FeishuWelcomeHandler = (
+  event: FeishuWelcomeEvent,
+) => FeishuMessageResult | null | undefined | Promise<FeishuMessageResult | null | undefined>;
+
+export type FeishuBotMenuHandler = (
+  event: FeishuBotMenuEvent,
+  context: FeishuCommandContext,
+) => FeishuMessageResult | null | undefined | Promise<FeishuMessageResult | null | undefined>;
+
+export type FeishuReactionHandler = (
+  event: FeishuReactionEvent,
+  context: FeishuCommandContext,
+) => FeishuMessageResult | null | undefined | Promise<FeishuMessageResult | null | undefined>;
 
 export type FeishuMessageResult = string | FeishuOutboundReply;
 
@@ -132,13 +172,28 @@ export interface FeishuChannel {
       event: CardActionEvent,
     ) => FeishuCardCallbackResponse | void | Promise<FeishuCardCallbackResponse | void>,
   ): FeishuUnsubscribe;
+  onWelcome?(
+    handler: (event: FeishuWelcomeEvent) => void | Promise<void>,
+  ): FeishuUnsubscribe;
+  onBotMenu?(
+    handler: (event: FeishuBotMenuEvent) => void | Promise<void>,
+  ): FeishuUnsubscribe;
+  onReaction?(
+    handler: (event: FeishuReactionEvent) => void | Promise<void>,
+  ): FeishuUnsubscribe;
   send(
     to: string,
     input: SendInput,
     options?: SendOptions,
   ): Promise<SendResult>;
+  sendToUser?(
+    openId: string,
+    input: SendInput,
+  ): Promise<SendResult>;
   patchCard?(messageId: string, card: FeishuCard2): Promise<void>;
   deleteMessage?(messageId: string): Promise<void>;
+  getMessageText?(messageId: string): Promise<string | undefined>;
+  addReaction?(messageId: string, emojiType: string): Promise<string | undefined>;
   resolveUserName?(openId: string, chatId?: string): Promise<string | undefined>;
   uploadImageFromUrl?(imageUrl: string): Promise<string | undefined>;
   canUploadImages?(): boolean;
@@ -164,6 +219,9 @@ export interface FeishuBotOptions {
   appSecret: string;
   handler: FeishuMessageHandler;
   cardActionHandler?: FeishuCardActionHandler;
+  welcomeHandler?: FeishuWelcomeHandler;
+  botMenuHandler?: FeishuBotMenuHandler;
+  reactionHandler?: FeishuReactionHandler;
   cardActionInlineTimeoutMs?: number;
   logger?: FeishuBotLogger;
   messageIdTtlMs?: number;
@@ -181,10 +239,19 @@ export interface FeishuBotOptions {
   allowDirectMessages?: boolean;
   /** Reply inside Feishu message threads to avoid flooding main group timelines. */
   replyInThread?: boolean;
+  /** React with a lightweight emoji when receiving a song request message. */
+  reactOnReceive?: boolean;
   /** Optional proxy URL (or getter) used when downloading external Spotify album covers. */
   coverProxyUrl?: string | (() => string | undefined);
   /** Optional placeholder card sent immediately before slow search/resolve commands and patched in place. */
   pendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
+  /** Optional callback notified whenever an outbound card is sent so callers can track message IDs. */
+  onOutboundMessageSent?: (info: {
+    chatId: string;
+    messageId: string;
+    replyKind: FeishuOutboundReply["kind"];
+    rawText: string;
+  }) => void;
   /** Inject an already-created Channel in tests or an embedding application. */
   channel?: FeishuChannel;
   /** Override Channel construction while preserving the production lifecycle. */
@@ -223,6 +290,12 @@ export type FeishuEventCode =
   | "FEISHU_CARD_ACTION_FAILED"
   | "FEISHU_CARD_ACTION_DEFERRED"
   | "FEISHU_CARD_PATCH_FAILED"
+  | "FEISHU_WELCOME_SENT"
+  | "FEISHU_WELCOME_FAILED"
+  | "FEISHU_BOT_MENU_PROCESSING"
+  | "FEISHU_BOT_MENU_FAILED"
+  | "FEISHU_REACTION_PROCESSING"
+  | "FEISHU_REACTION_FAILED"
   | "FEISHU_REPLY_SENT"
   | "FEISHU_REPLY_FAILED";
 
@@ -271,6 +344,9 @@ class SdkFeishuChannel implements FeishuChannel {
   private readonly errorHandlers = new Set<(error: Error) => void>();
   private readonly reconnectingHandlers = new Set<() => void>();
   private readonly reconnectedHandlers = new Set<() => void>();
+  private readonly welcomeHandlers = new Set<(event: FeishuWelcomeEvent) => void | Promise<void>>();
+  private readonly botMenuHandlers = new Set<(event: FeishuBotMenuEvent) => void | Promise<void>>();
+  private readonly reactionHandlers = new Set<(event: FeishuReactionEvent) => void | Promise<void>>();
   private cardActionHandler:
     | ((
         event: CardActionEvent,
@@ -320,8 +396,9 @@ class SdkFeishuChannel implements FeishuChannel {
             botIdentity,
             stripBotMentions: true,
           });
+          const enriched = enrichInteractiveShareMessage(message, raw);
           for (const handler of this.messageHandlers) {
-            await handler(message);
+            await handler(enriched);
           }
         } catch (error) {
           this.emitError(error instanceof Error ? error : new Error(String(error)));
@@ -331,6 +408,34 @@ class SdkFeishuChannel implements FeishuChannel {
         const event = normalizeCardAction(raw as RawCardActionEvent, { includeRaw: true });
         if (!event || !this.cardActionHandler) return undefined;
         return await this.cardActionHandler(event);
+      },
+      "im.chat.member.bot.added_v1": async (raw: unknown) => {
+        const parsed = extractWelcomeEvent(raw, "group_added");
+        if (!parsed) return;
+        for (const handler of this.welcomeHandlers) {
+          await handler(parsed);
+        }
+      },
+      "im.chat.access_event.bot_p2p_chat_entered_v1": async (raw: unknown) => {
+        const parsed = extractWelcomeEvent(raw, "p2p_entered");
+        if (!parsed) return;
+        for (const handler of this.welcomeHandlers) {
+          await handler(parsed);
+        }
+      },
+      "application.bot.menu_v6": async (raw: unknown) => {
+        const parsed = extractBotMenuEvent(raw);
+        if (!parsed) return;
+        for (const handler of this.botMenuHandlers) {
+          await handler(parsed);
+        }
+      },
+      "im.message.reaction.created_v1": async (raw: unknown) => {
+        const parsed = extractReactionEvent(raw, botIdentity.openId);
+        if (!parsed) return;
+        for (const handler of this.reactionHandlers) {
+          await handler(parsed);
+        }
       },
     });
 
@@ -446,6 +551,44 @@ class SdkFeishuChannel implements FeishuChannel {
     };
   }
 
+  onWelcome(handler: (event: FeishuWelcomeEvent) => void | Promise<void>): FeishuUnsubscribe {
+    this.welcomeHandlers.add(handler);
+    return () => {
+      this.welcomeHandlers.delete(handler);
+    };
+  }
+
+  onBotMenu(handler: (event: FeishuBotMenuEvent) => void | Promise<void>): FeishuUnsubscribe {
+    this.botMenuHandlers.add(handler);
+    return () => {
+      this.botMenuHandlers.delete(handler);
+    };
+  }
+
+  onReaction(handler: (event: FeishuReactionEvent) => void | Promise<void>): FeishuUnsubscribe {
+    this.reactionHandlers.add(handler);
+    return () => {
+      this.reactionHandlers.delete(handler);
+    };
+  }
+
+  async sendToUser(openId: string, input: SendInput): Promise<SendResult> {
+    const { msgType, content } = serializeSendInput(input);
+    const createResponse = await this.rawClient.im.v1.message.create({
+      params: { receive_id_type: "open_id" },
+      data: {
+        receive_id: openId,
+        msg_type: msgType,
+        content: JSON.stringify(content),
+      },
+    });
+    const messageId = createResponse?.data?.message_id;
+    if (!messageId) {
+      throw new Error("Feishu create(open_id) response missing message_id");
+    }
+    return { messageId };
+  }
+
   async send(
     to: string,
     input: SendInput,
@@ -504,6 +647,40 @@ class SdkFeishuChannel implements FeishuChannel {
     await this.rawClient.im.v1.message.delete({
       path: { message_id: messageId },
     });
+  }
+
+  async getMessageText(messageId: string): Promise<string | undefined> {
+    const normalizedId = nonEmptyString(messageId);
+    if (!normalizedId) return undefined;
+    try {
+      const response = await this.rawClient.im.v1.message.get({
+        path: { message_id: normalizedId },
+      });
+      const item = response?.data?.items?.[0];
+      if (!item) return undefined;
+      return extractTextFromRawFeishuMessageBody(item.msg_type, item.body?.content);
+    } catch {
+      return undefined;
+    }
+  }
+
+  async addReaction(messageId: string, emojiType: string): Promise<string | undefined> {
+    const normalizedId = nonEmptyString(messageId);
+    const normalizedEmoji = nonEmptyString(emojiType);
+    if (!normalizedId || !normalizedEmoji) return undefined;
+    try {
+      const response = await this.rawClient.im.v1.messageReaction.create({
+        path: { message_id: normalizedId },
+        data: {
+          reaction_type: {
+            emoji_type: normalizedEmoji,
+          },
+        },
+      });
+      return nonEmptyString(response?.data?.reaction_id);
+    } catch {
+      return undefined;
+    }
   }
 
   canUploadImages(): boolean {
@@ -752,6 +929,10 @@ export class FeishuBot implements ChatPlatformBot {
   private readonly channel: FeishuChannel;
   private readonly handler: FeishuMessageHandler;
   private readonly cardActionHandler?: FeishuCardActionHandler;
+  private readonly welcomeHandler?: FeishuWelcomeHandler;
+  private readonly botMenuHandler?: FeishuBotMenuHandler;
+  private readonly reactionHandler?: FeishuReactionHandler;
+  private readonly onOutboundMessageSent?: FeishuBotOptions["onOutboundMessageSent"];
   private readonly cardActionInlineTimeoutMs: number;
   private readonly logger: FeishuBotLogger;
   private readonly now: () => number;
@@ -766,9 +947,11 @@ export class FeishuBot implements ChatPlatformBot {
   private readonly requireMention: boolean;
   private readonly allowDirectMessages: boolean;
   private readonly replyInThread: boolean;
+  private readonly reactOnReceive: boolean;
   private readonly pendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   private readonly baseSensitiveLogValues: readonly string[];
   private readonly seenMessageIds = new Map<string, number>();
+  private readonly seenWelcomeChats = new Map<string, number>();
   private readonly userNames = new Map<string, string>();
   private readonly busyReplyNextAllowedAt = new Map<string, number>();
   private readonly busyReplyTasks = new Set<Promise<void>>();
@@ -795,6 +978,10 @@ export class FeishuBot implements ChatPlatformBot {
 
     this.handler = options.handler;
     this.cardActionHandler = options.cardActionHandler;
+    this.welcomeHandler = options.welcomeHandler;
+    this.botMenuHandler = options.botMenuHandler;
+    this.reactionHandler = options.reactionHandler;
+    this.onOutboundMessageSent = options.onOutboundMessageSent;
     this.cardActionInlineTimeoutMs = positiveInteger(
       options.cardActionInlineTimeoutMs,
       DEFAULT_CARD_ACTION_INLINE_TIMEOUT_MS,
@@ -842,6 +1029,7 @@ export class FeishuBot implements ChatPlatformBot {
     this.requireMention = options.requireMention ?? true;
     this.allowDirectMessages = options.allowDirectMessages ?? true;
     this.replyInThread = options.replyInThread ?? false;
+    this.reactOnReceive = options.reactOnReceive ?? true;
     this.pendingCardForMessage = options.pendingCardForMessage;
     this.baseSensitiveLogValues = [options.appId, options.appSecret];
 
@@ -861,6 +1049,9 @@ export class FeishuBot implements ChatPlatformBot {
     this.channel.on("reconnected", this.onReconnected);
     this.channel.on("error", this.onChannelError);
     this.channel.onCardAction?.(this.onCardAction);
+    this.channel.onWelcome?.(this.onWelcome);
+    this.channel.onBotMenu?.(this.onBotMenu);
+    this.channel.onReaction?.(this.onReaction);
   }
 
   get isRunning(): boolean {
@@ -1016,15 +1207,46 @@ export class FeishuBot implements ChatPlatformBot {
     chatId: string,
     card: FeishuCard2,
     fallbackText: string,
-  ): Promise<void> {
+    options?: { replyToMessageId?: string; replyInThread?: boolean },
+  ): Promise<string | undefined> {
     const normalizedChatId = nonEmptyString(chatId);
-    if (!normalizedChatId || !this.acceptingMessages) return;
+    if (!normalizedChatId || !this.acceptingMessages) return undefined;
+    const sendOptions: SendOptions = options?.replyToMessageId
+      ? {
+          replyTo: options.replyToMessageId,
+          ...(options.replyInThread ?? this.replyInThread ? { replyInThread: true } : {}),
+        }
+      : {};
     try {
-      await this.channel.send(normalizedChatId, { card });
+      const sent = await this.channel.send(normalizedChatId, { card }, sendOptions);
+      return sent.messageId;
     } catch {
       if (fallbackText.trim().length > 0) {
-        await this.channel.send(normalizedChatId, { text: fallbackText }).catch(() => undefined);
+        const fallback = await this.channel
+          .send(normalizedChatId, { text: fallbackText }, sendOptions)
+          .catch(() => undefined);
+        return fallback?.messageId;
       }
+      return undefined;
+    }
+  }
+
+  async patchCardInChat(
+    messageId: string,
+    card: FeishuCard2,
+  ): Promise<"patched" | "not_found" | "failed"> {
+    const normalizedId = nonEmptyString(messageId);
+    if (!normalizedId || !this.acceptingMessages || !this.channel.patchCard) {
+      return "failed";
+    }
+    try {
+      await this.channel.patchCard(normalizedId, card);
+      return "patched";
+    } catch (error) {
+      if (isReplyTargetGoneError(error)) {
+        return "not_found";
+      }
+      return "failed";
     }
   }
 
@@ -1059,7 +1281,14 @@ export class FeishuBot implements ChatPlatformBot {
 
     this.rememberUserName(message.senderId, message.senderName);
 
-    if (message.rawContentType !== "text" && message.rawContentType !== "post") {
+    const supportedContentType =
+      message.rawContentType === "text"
+      || message.rawContentType === "post"
+      || (
+        (message.rawContentType === "interactive" || message.rawContentType === "share_chat")
+        && Boolean(nonEmptyString(message.content))
+      );
+    if (!supportedContentType) {
       this.safeLog(
         "info",
         "FEISHU_MESSAGE_NON_TEXT",
@@ -1194,7 +1423,7 @@ export class FeishuBot implements ChatPlatformBot {
         actionTag: event.action.tag,
         actionValue: event.action.value,
         actionName: event.action.name,
-        actionOption: event.action.option,
+        actionOption: event.action.option ?? rawAction.option,
         formValue: rawAction.formValue,
         inputValue: rawAction.inputValue,
       };
@@ -1342,10 +1571,26 @@ export class FeishuBot implements ChatPlatformBot {
       sensitiveValues,
     );
 
-    const normalizedText = normalizeInboundMessageText(
+    let normalizedText = normalizeInboundMessageText(
       message.content,
       message.rawContentType,
     );
+
+    if (
+      message.replyToMessageId
+      && this.channel.getMessageText
+      && shouldResolveQuotedMessageForText(normalizedText)
+    ) {
+      const quoted = await this.channel.getMessageText(message.replyToMessageId).catch(() => undefined);
+      const quotedTrimmed = nonEmptyString(quoted);
+      if (quotedTrimmed) {
+        normalizedText = mergeQuotedMessageText(normalizedText, quotedTrimmed);
+      }
+    }
+
+    if (this.reactOnReceive && this.channel.addReaction && normalizedText.length > 0) {
+      void this.channel.addReaction(message.messageId, "EYES").catch(() => undefined);
+    }
 
     let pendingMessageId: string | undefined;
     if (this.pendingCardForMessage && this.channel.patchCard) {
@@ -1406,6 +1651,7 @@ export class FeishuBot implements ChatPlatformBot {
           ? reply.card
           : buildNoticeCard("提示", reply.text, "orange");
         await this.patchCardWithRetry(pendingMessageId, finalCard);
+        this.notifyOutboundMessageSent(message.chatId, pendingMessageId, "card", normalizedText);
         this.safeLog(
           "info",
           "FEISHU_REPLY_SENT",
@@ -1433,7 +1679,10 @@ export class FeishuBot implements ChatPlatformBot {
     }
 
     try {
-      await this.sendOutboundReply(message, reply, sensitiveValues);
+      const sentMessageId = await this.sendOutboundReply(message, reply, sensitiveValues);
+      if (sentMessageId) {
+        this.notifyOutboundMessageSent(message.chatId, sentMessageId, reply.kind, normalizedText);
+      }
       this.safeLog(
         "info",
         "FEISHU_REPLY_SENT",
@@ -1452,6 +1701,190 @@ export class FeishuBot implements ChatPlatformBot {
         },
         sensitiveValues,
       );
+    }
+  }
+
+  private readonly onWelcome = (event: FeishuWelcomeEvent): void => {
+    if (!this.acceptingMessages || !this.welcomeHandler) return;
+    const chatId = nonEmptyString(event.chatId);
+    if (!chatId) return;
+    const now = this.now();
+    const dedupeKey = `${event.kind}:${chatId}`;
+    const lastSentAt = this.seenWelcomeChats.get(dedupeKey);
+    if (lastSentAt !== undefined && now - lastSentAt < 60_000) return;
+    this.seenWelcomeChats.set(dedupeKey, now);
+    if (this.seenWelcomeChats.size > 500) {
+      const oldest = this.seenWelcomeChats.keys().next().value;
+      if (oldest !== undefined) this.seenWelcomeChats.delete(oldest);
+    }
+
+    const task = (async () => {
+      try {
+        const result = await this.welcomeHandler!(event);
+        if (!result) return;
+        const reply = normalizeOutboundReply(result);
+        if (reply.kind === "card") {
+          await this.sendCardToChat(chatId, reply.card, reply.fallbackText);
+        } else if (reply.text.trim().length > 0) {
+          await this.channel.send(chatId, { text: reply.text });
+        }
+        this.safeLog(
+          "info",
+          "FEISHU_WELCOME_SENT",
+          "已发送飞书欢迎引导卡片",
+          { chatId, kind: event.kind },
+          compactSensitiveValues(chatId, event.operatorId),
+        );
+      } catch (error) {
+        this.safeLog(
+          "warn",
+          "FEISHU_WELCOME_FAILED",
+          "发送飞书欢迎卡片失败",
+          { chatId, kind: event.kind, ...errorMetadata(error) },
+          compactSensitiveValues(chatId, event.operatorId),
+        );
+      }
+    })().finally(() => {
+      this.inFlightCardTasks.delete(task);
+    });
+    this.inFlightCardTasks.add(task);
+  };
+
+  private readonly onBotMenu = (event: FeishuBotMenuEvent): void => {
+    if (!this.acceptingMessages || !this.botMenuHandler) return;
+    const eventKey = nonEmptyString(event.eventKey);
+    const operatorId = nonEmptyString(event.operatorId);
+    if (!eventKey || !operatorId) return;
+    const sensitiveValues = compactSensitiveValues(event.chatId, operatorId, event.operatorName);
+
+    const task = (async () => {
+      try {
+        const resolvedName = await this.resolveDisplayName(
+          operatorId,
+          event.chatId ?? "",
+          event.operatorName,
+        );
+        const context: FeishuCommandContext = {
+          platform: "feishu",
+          userId: operatorId,
+          userName: resolvedName,
+          conversationId: qualifyFeishuConversationId(event.chatId ?? operatorId),
+        };
+        this.safeLog(
+          "info",
+          "FEISHU_BOT_MENU_PROCESSING",
+          "开始处理飞书机器人菜单事件",
+          { eventKey, openId: operatorId },
+          sensitiveValues,
+        );
+        const result = await this.botMenuHandler!(event, context);
+        if (!result) return;
+        const reply = normalizeOutboundReply(result);
+        if (event.chatId) {
+          if (reply.kind === "card") {
+            const sentId = await this.sendCardToChat(event.chatId, reply.card, reply.fallbackText);
+            if (sentId) this.notifyOutboundMessageSent(event.chatId, sentId, "card", eventKey);
+          } else if (reply.text.trim().length > 0) {
+            await this.channel.send(event.chatId, { text: reply.text });
+          }
+        } else if (this.channel.sendToUser) {
+          if (reply.kind === "card") {
+            await this.channel.sendToUser(operatorId, { card: reply.card }).catch(async () => {
+              if (reply.fallbackText.trim().length > 0) {
+                await this.channel.sendToUser!(operatorId, { text: reply.fallbackText });
+              }
+            });
+          } else if (reply.text.trim().length > 0) {
+            await this.channel.sendToUser(operatorId, { text: reply.text });
+          }
+        }
+      } catch (error) {
+        this.safeLog(
+          "warn",
+          "FEISHU_BOT_MENU_FAILED",
+          "处理飞书机器人菜单事件失败",
+          { eventKey, openId: operatorId, ...errorMetadata(error) },
+          sensitiveValues,
+        );
+      }
+    })().finally(() => {
+      this.inFlightCardTasks.delete(task);
+    });
+    this.inFlightCardTasks.add(task);
+  };
+
+  private readonly onReaction = (event: FeishuReactionEvent): void => {
+    if (!this.acceptingMessages || !this.reactionHandler) return;
+    const messageId = nonEmptyString(event.messageId);
+    const operatorId = nonEmptyString(event.operatorId);
+    const emojiType = nonEmptyString(event.emojiType);
+    if (!messageId || !operatorId || !emojiType) return;
+    const sensitiveValues = compactSensitiveValues(messageId, event.chatId, operatorId);
+
+    const task = (async () => {
+      try {
+        const resolvedName = await this.resolveDisplayName(
+          operatorId,
+          event.chatId ?? "",
+          event.operatorName,
+        );
+        const context: FeishuCommandContext = {
+          platform: "feishu",
+          userId: operatorId,
+          userName: resolvedName,
+          conversationId: qualifyFeishuConversationId(event.chatId ?? messageId),
+          messageId,
+        };
+        this.safeLog(
+          "info",
+          "FEISHU_REACTION_PROCESSING",
+          "开始处理飞书消息表情回应",
+          { messageId, emojiType, openId: operatorId },
+          sensitiveValues,
+        );
+        const result = await this.reactionHandler!(event, context);
+        if (!result) return;
+        const reply = normalizeOutboundReply(result);
+        const targetChatId = nonEmptyString(event.chatId);
+        if (targetChatId) {
+          if (reply.kind === "card") {
+            await this.sendCardToChat(targetChatId, reply.card, reply.fallbackText, {
+              replyToMessageId: messageId,
+            });
+          } else if (reply.text.trim().length > 0) {
+            await this.channel.send(
+              targetChatId,
+              { text: reply.text },
+              this.replySendOptions(messageId),
+            );
+          }
+        }
+      } catch (error) {
+        this.safeLog(
+          "warn",
+          "FEISHU_REACTION_FAILED",
+          "处理飞书表情回应失败",
+          { messageId, emojiType, ...errorMetadata(error) },
+          sensitiveValues,
+        );
+      }
+    })().finally(() => {
+      this.inFlightCardTasks.delete(task);
+    });
+    this.inFlightCardTasks.add(task);
+  };
+
+  private notifyOutboundMessageSent(
+    chatId: string,
+    messageId: string,
+    replyKind: FeishuOutboundReply["kind"],
+    rawText: string,
+  ): void {
+    if (!this.onOutboundMessageSent) return;
+    try {
+      this.onOutboundMessageSent({ chatId, messageId, replyKind, rawText });
+    } catch {
+      // Never disrupt reply flow on tracking hook error.
     }
   }
 
@@ -1478,18 +1911,18 @@ export class FeishuBot implements ChatPlatformBot {
     message: Pick<NormalizedMessage, "chatId" | "messageId">,
     reply: FeishuOutboundReply,
     sensitiveValues: readonly string[],
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     if (reply.kind === "text") {
-      await this.sendReply(message, reply.text);
-      return;
+      return this.sendReply(message, reply.text);
     }
 
     try {
-      await this.channel.send(
+      const sent = await this.channel.send(
         message.chatId,
         { card: reply.card },
         this.replySendOptions(message.messageId),
       );
+      return sent.messageId;
     } catch (error) {
       this.safeLog(
         "warn",
@@ -1503,20 +1936,22 @@ export class FeishuBot implements ChatPlatformBot {
         sensitiveValues,
       );
       if (reply.fallbackText.trim().length > 0) {
-        await this.sendReply(message, reply.fallbackText);
+        return this.sendReply(message, reply.fallbackText);
       }
+      return undefined;
     }
   }
 
   private async sendReply(
     message: Pick<NormalizedMessage, "chatId" | "messageId">,
     text: string,
-  ): Promise<void> {
-    await this.channel.send(
+  ): Promise<string | undefined> {
+    const sent = await this.channel.send(
       message.chatId,
       { text },
       this.replySendOptions(message.messageId),
     );
+    return sent.messageId;
   }
 
   private rememberUserName(userId: string, userName: string | undefined): void {
@@ -1666,7 +2101,8 @@ export class FeishuBot implements ChatPlatformBot {
       message.chatId,
       now + this.busyReplyCooldownMs,
     );
-    const task = this.sendReply(message, this.busyReply)
+    const task: Promise<void> = this.sendReply(message, this.busyReply)
+      .then(() => undefined)
       .catch((error: unknown) => {
         this.safeLog(
           "warn",
@@ -1935,16 +2371,22 @@ function isValidNormalizedMessage(
   );
 }
 
+const KNOWN_MUSIC_HOST_PATTERN = /(?:open\.spotify\.com|spotify\.link|music\.163\.com|y\.music\.163\.com|163cn\.tv|163cn\.link|y\.qq\.com|i\.y\.qq\.com|c6\.y\.qq\.com|music\.apple\.com|kugou\.com|t\d\.kugou\.com|kuwo\.cn|bilibili\.com|b23\.tv|music\.youtube\.com|youtu\.be|youtube\.com)/i;
+
+function isSupportedMusicLink(url: string): boolean {
+  return isMusicTrackReference(url) || containsMusicShareUrl(url) || KNOWN_MUSIC_HOST_PATTERN.test(url);
+}
+
 function normalizeInboundMessageText(content: string, rawContentType: string): string {
   const trimmed = content.trim();
   if (rawContentType !== "post") return trimmed;
   // SDK normalizes Feishu `post` rich-text `a` nodes as `[label](href)`.
-  // Unwrap music track URLs directly so link parsing works seamlessly, and
-  // keep plain labels for non-music links.
+  // Unwrap supported music URLs (all 8 platforms + short links) directly so
+  // link parsing works seamlessly, and keep plain labels for non-music links.
   const unwrapped = trimmed.replace(
     /\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,
     (_full, label: string, href: string) => {
-      if (/(?:open\.spotify\.com|music\.163\.com|y\.qq\.com|i\.y\.qq\.com)/i.test(href)) {
+      if (isSupportedMusicLink(href)) {
         return href;
       }
       return label.trim() || href;
@@ -1953,9 +2395,169 @@ function normalizeInboundMessageText(content: string, rawContentType: string): s
   return unwrapped.replace(/\s+/g, " ").trim();
 }
 
+function shouldResolveQuotedMessageForText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return /^(?:点歌|来一首|来首|播放|搜索|搜歌|点这首|放这首|来这首)$/i.test(trimmed);
+}
+
+function mergeQuotedMessageText(commandText: string, quotedText: string): string {
+  const trimmed = commandText.trim();
+  if (/^(?:搜索|搜歌)$/i.test(trimmed)) {
+    return `搜索 ${quotedText}`;
+  }
+  return `点歌 ${quotedText}`;
+}
+
+export function extractTextFromRawFeishuMessageBody(
+  msgType: string | undefined,
+  rawContent: string | undefined,
+): string | undefined {
+  if (!rawContent) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawContent);
+  } catch {
+    return nonEmptyString(rawContent);
+  }
+  if (!parsed || typeof parsed !== "object") return undefined;
+
+  if (msgType === "text") {
+    const text = (parsed as { text?: unknown }).text;
+    return typeof text === "string" ? text.replace(/@_user_\d+\s*/g, "").trim() || undefined : undefined;
+  }
+
+  const urls: string[] = [];
+  const texts: string[] = [];
+  const visit = (node: unknown, depth = 0): void => {
+    if (depth > 12 || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      const value = node.trim();
+      if (!value) return;
+      if (isMusicTrackReference(value) || containsMusicShareUrl(value)) {
+        urls.push(value);
+      }
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1);
+      return;
+    }
+    if (typeof node === "object") {
+      const record = node as Record<string, unknown>;
+      for (const urlKey of ["href", "url", "pc_url", "ios_url", "android_url"]) {
+        const candidate = record[urlKey];
+        if (typeof candidate === "string" && (isMusicTrackReference(candidate) || containsMusicShareUrl(candidate))) {
+          urls.push(candidate.trim());
+        }
+      }
+      for (const textKey of ["title", "text", "content"]) {
+        const candidate = record[textKey];
+        if (typeof candidate === "string") {
+          const clean = candidate.replace(/@_user_\d+\s*/g, "").trim();
+          if (clean) {
+            if (isMusicTrackReference(clean) || containsMusicShareUrl(clean)) {
+              urls.push(clean);
+            } else if (clean.length <= 200) {
+              texts.push(clean);
+            }
+          }
+        }
+      }
+      for (const value of Object.values(record)) {
+        if (typeof value === "object" && value !== null) {
+          visit(value, depth + 1);
+        }
+      }
+    }
+  };
+  visit(parsed);
+
+  if (urls.length > 0) {
+    return urls[0];
+  }
+  const combined = [...new Set(texts)].join(" ").replace(/\s+/g, " ").trim();
+  return combined || undefined;
+}
+
+function enrichInteractiveShareMessage(message: NormalizedMessage, raw: unknown): NormalizedMessage {
+  if (message.rawContentType !== "interactive" && message.rawContentType !== "share_chat") {
+    return message;
+  }
+  if (nonEmptyString(message.content)) return message;
+  const rawMessage = (raw as { message?: { content?: unknown; message_type?: unknown } } | null)?.message;
+  const rawBody = typeof rawMessage?.content === "string" ? rawMessage.content : undefined;
+  const extracted = extractTextFromRawFeishuMessageBody(message.rawContentType, rawBody);
+  if (!extracted) return message;
+  if (!isMusicTrackReference(extracted) && !containsMusicShareUrl(extracted)) {
+    return message;
+  }
+  return {
+    ...message,
+    content: extracted,
+  };
+}
+
+function extractWelcomeEvent(
+  raw: unknown,
+  kind: FeishuWelcomeEvent["kind"],
+): FeishuWelcomeEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const chatId = nonEmptyString(record.chat_id);
+  if (!chatId) return null;
+  const operatorIdRecord = record.operator_id as { open_id?: unknown } | undefined;
+  const operatorId = nonEmptyString(operatorIdRecord?.open_id) ?? nonEmptyString(record.operator_id);
+  return {
+    kind,
+    chatId,
+    ...(operatorId ? { operatorId } : {}),
+  };
+}
+
+function extractBotMenuEvent(raw: unknown): FeishuBotMenuEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  const eventKey = nonEmptyString(record.event_key);
+  const operator = record.operator as {
+    operator_id?: { open_id?: unknown };
+    operator_name?: unknown;
+  } | undefined;
+  const operatorId = nonEmptyString(operator?.operator_id?.open_id);
+  if (!eventKey || !operatorId) return null;
+  const operatorName = nonEmptyString(operator?.operator_name);
+  const chatId = nonEmptyString(record.chat_id);
+  return {
+    eventKey,
+    operatorId,
+    ...(operatorName ? { operatorName } : {}),
+    ...(chatId ? { chatId } : {}),
+  };
+}
+
+function extractReactionEvent(raw: unknown, botOpenId: string): FeishuReactionEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const record = raw as Record<string, unknown>;
+  if (record.operator_type === "app") return null;
+  const messageId = nonEmptyString(record.message_id);
+  const reactionType = record.reaction_type as { emoji_type?: unknown } | undefined;
+  const emojiType = nonEmptyString(reactionType?.emoji_type);
+  const userIdRecord = record.user_id as { open_id?: unknown } | undefined;
+  const operatorId = nonEmptyString(userIdRecord?.open_id);
+  if (!messageId || !emojiType || !operatorId || operatorId === botOpenId) return null;
+  const chatId = nonEmptyString(record.chat_id);
+  return {
+    messageId,
+    emojiType,
+    operatorId,
+    ...(chatId ? { chatId } : {}),
+  };
+}
+
 function extractRawCardActionFields(raw: unknown): {
   formValue?: Record<string, unknown>;
   inputValue?: string;
+  option?: string;
 } {
   if (!raw || typeof raw !== "object") return {};
   const action = (raw as { action?: unknown }).action;
@@ -1967,7 +2569,9 @@ function extractRawCardActionFields(raw: unknown): {
     : undefined;
   const rawInput = record.input_value ?? record.inputValue;
   const inputValue = typeof rawInput === "string" ? rawInput : undefined;
-  return { formValue, inputValue };
+  const rawOption = record.option;
+  const option = typeof rawOption === "string" ? rawOption : undefined;
+  return { formValue, inputValue, option };
 }
 
 function parseAllowedCoverImageUrl(value: string): string | null {

@@ -71,6 +71,10 @@ export interface FeishuAdminSettings {
   requireMention: boolean;
   allowDirectMessages: boolean;
   adminOpenIds: string[];
+  replyInThread?: boolean;
+  announceNowPlaying?: boolean;
+  announceMentionRequester?: boolean;
+  reactOnReceive?: boolean;
 }
 
 export interface DingTalkAdminSettings {
@@ -96,6 +100,8 @@ export interface RequestPolicyAdminSettings {
   allowExplicit: boolean;
   deduplicateWindowMinutes: number;
   searchSessionMinutes: number;
+  skipCooldownSeconds?: number;
+  skipVoteThreshold?: number;
 }
 
 export interface AdminEditableSettings {

@@ -12,10 +12,13 @@ import {
 import {
   FeishuBot,
   type FeishuBotLogger,
+  type FeishuBotMenuHandler,
   type FeishuCardActionHandler,
   type FeishuMessageHandler,
+  type FeishuReactionHandler,
+  type FeishuWelcomeHandler,
 } from "./feishu-bot.js";
-import type { FeishuCard2 } from "./feishu-cards.js";
+import type { FeishuCard2, FeishuOutboundReply } from "./feishu-cards.js";
 import {
   WeComBot,
   type WeComBotLogger,
@@ -38,6 +41,8 @@ export interface ChatPlatformRuntimeConfiguration {
     busyReplyCooldownMs: number;
     requireMention: boolean;
     allowDirectMessages: boolean;
+    replyInThread?: boolean;
+    reactOnReceive?: boolean;
   };
   wecom?: {
     botId: string | null;
@@ -70,8 +75,18 @@ export interface ChatPlatformRuntimeOptions {
   dingtalkMessageHandler?: import("./dingtalk-bot.js").DingTalkMessageHandler;
   feishuMessageHandler?: FeishuMessageHandler;
   feishuCardActionHandler?: FeishuCardActionHandler;
+  feishuWelcomeHandler?: FeishuWelcomeHandler;
+  feishuBotMenuHandler?: FeishuBotMenuHandler;
+  feishuReactionHandler?: FeishuReactionHandler;
+  feishuOnOutboundMessageSent?: (info: {
+    chatId: string;
+    messageId: string;
+    replyKind: FeishuOutboundReply["kind"];
+    rawText: string;
+  }) => void;
   feishuPendingCardForMessage?: (rawText: string) => FeishuCard2 | null;
   feishuReplyInThread?: boolean;
+  feishuReactOnReceive?: boolean;
   feishuCoverProxyUrl?: string | (() => string | undefined);
   wecomMessageHandler?: WeComMessageHandler;
   wecomCardActionHandler?: WeComCardActionHandler;
@@ -147,7 +162,8 @@ export class ChatPlatformRuntime {
         busyReplyCooldownMs: settings.busyReplyCooldownMs,
         requireMention: settings.requireMention,
         allowDirectMessages: settings.allowDirectMessages,
-        replyInThread: options.feishuReplyInThread,
+        replyInThread: settings.replyInThread ?? options.feishuReplyInThread,
+        reactOnReceive: settings.reactOnReceive ?? options.feishuReactOnReceive,
         coverProxyUrl: options.feishuCoverProxyUrl,
         pendingCardForMessage: isProductionHandler
           ? options.feishuPendingCardForMessage
@@ -156,6 +172,10 @@ export class ChatPlatformRuntime {
           ? options.feishuMessageHandler
           : handler,
         cardActionHandler: isProductionHandler ? options.feishuCardActionHandler : undefined,
+        welcomeHandler: isProductionHandler ? options.feishuWelcomeHandler : undefined,
+        botMenuHandler: isProductionHandler ? options.feishuBotMenuHandler : undefined,
+        reactionHandler: isProductionHandler ? options.feishuReactionHandler : undefined,
+        onOutboundMessageSent: isProductionHandler ? options.feishuOnOutboundMessageSent : undefined,
         logger: options.feishuLogger,
       });
     });
@@ -182,10 +202,22 @@ export class ChatPlatformRuntime {
     chatId: string,
     card: FeishuCard2,
     fallbackText: string,
-  ): Promise<void> {
+    options?: { replyToMessageId?: string; replyInThread?: boolean },
+  ): Promise<string | undefined> {
     if (this.activeBot instanceof FeishuBot) {
-      await this.activeBot.sendCardToChat(chatId, card, fallbackText);
+      return this.activeBot.sendCardToChat(chatId, card, fallbackText, options);
     }
+    return undefined;
+  }
+
+  async patchFeishuCard(
+    messageId: string,
+    card: FeishuCard2,
+  ): Promise<"patched" | "not_found" | "failed"> {
+    if (this.activeBot instanceof FeishuBot) {
+      return this.activeBot.patchCardInChat(messageId, card);
+    }
+    return "failed";
   }
 
   async sendWeComMarkdown(chatId: string, content: string): Promise<void> {

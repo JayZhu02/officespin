@@ -13,11 +13,15 @@ import type {
 
 import { UserVisibleError } from "../src/errors.js";
 import {
+  extractTextFromRawFeishuMessageBody,
   FeishuBot,
   type FeishuBotLogger,
+  type FeishuBotMenuEvent,
   type FeishuCardActionContext,
   type FeishuChannel,
   type FeishuLogMetadata,
+  type FeishuReactionEvent,
+  type FeishuWelcomeEvent,
 } from "../src/feishu-bot.js";
 import {
   buildNoticeCard,
@@ -50,12 +54,17 @@ class FakeChannel implements FeishuChannel {
   readonly sent: SentMessage[] = [];
   readonly patchedCards: Array<{ messageId: string; card: FeishuCard2 }> = [];
   readonly deletedMessages: string[] = [];
+  readonly addedReactions: Array<{ messageId: string; emojiType: string }> = [];
+  readonly quotedMessages = new Map<string, string>();
   patchFailuresRemaining = 0;
   resolveUserNameImpl?: (openId: string, chatId?: string) => Promise<string | undefined>;
   private readonly messageHandlers = new Set<MessageHandler>();
   private readonly errorHandlers = new Set<ErrorHandler>();
   private readonly reconnectingHandlers = new Set<LifecycleHandler>();
   private readonly reconnectedHandlers = new Set<LifecycleHandler>();
+  private readonly welcomeHandlers = new Set<(event: FeishuWelcomeEvent) => void | Promise<void>>();
+  private readonly botMenuHandlers = new Set<(event: FeishuBotMenuEvent) => void | Promise<void>>();
+  private readonly reactionHandlers = new Set<(event: FeishuReactionEvent) => void | Promise<void>>();
   private cardActionHandler: CardActionHandler | undefined;
 
   async connect(): Promise<void> {
@@ -118,6 +127,48 @@ class FakeChannel implements FeishuChannel {
         this.cardActionHandler = undefined;
       }
     };
+  }
+
+  onWelcome(handler: (event: FeishuWelcomeEvent) => void | Promise<void>): () => void {
+    this.welcomeHandlers.add(handler);
+    return () => {
+      this.welcomeHandlers.delete(handler);
+    };
+  }
+
+  onBotMenu(handler: (event: FeishuBotMenuEvent) => void | Promise<void>): () => void {
+    this.botMenuHandlers.add(handler);
+    return () => {
+      this.botMenuHandlers.delete(handler);
+    };
+  }
+
+  onReaction(handler: (event: FeishuReactionEvent) => void | Promise<void>): () => void {
+    this.reactionHandlers.add(handler);
+    return () => {
+      this.reactionHandlers.delete(handler);
+    };
+  }
+
+  async getMessageText(messageId: string): Promise<string | undefined> {
+    return this.quotedMessages.get(messageId);
+  }
+
+  async addReaction(messageId: string, emojiType: string): Promise<string | undefined> {
+    this.addedReactions.push({ messageId, emojiType });
+    return `react-${this.addedReactions.length}`;
+  }
+
+  emitWelcome(event: FeishuWelcomeEvent): void {
+    for (const handler of this.welcomeHandlers) void handler(event);
+  }
+
+  emitBotMenu(event: FeishuBotMenuEvent): void {
+    for (const handler of this.botMenuHandlers) void handler(event);
+  }
+
+  emitReaction(event: FeishuReactionEvent): void {
+    for (const handler of this.reactionHandlers) void handler(event);
   }
 
   async send(
@@ -899,3 +950,107 @@ async function waitFor(
     await delay(5);
   }
 }
+
+test("supports 8-platform post unwrapping, quote-reply song requests, receive reactions, welcome/menu/reaction events, and interactive share card parsing", async () => {
+  const channel = new FakeChannel();
+  channel.quotedMessages.set("om_shared_1", "https://b23.tv/abc12345");
+  const received: string[] = [];
+  const menuEvents: string[] = [];
+  const reactionEvents: string[] = [];
+
+  const bot = new FeishuBot({
+    appId: "cli_ext",
+    appSecret: "ext-secret",
+    connectionStatePollMs: 60_000,
+    reactOnReceive: true,
+    channel,
+    handler(text) {
+      received.push(text);
+      return `ok:${text}`;
+    },
+    welcomeHandler(event) {
+      return {
+        kind: "card",
+        card: buildNoticeCard("欢迎", event.kind),
+        fallbackText: event.kind,
+      };
+    },
+    botMenuHandler(event) {
+      menuEvents.push(event.eventKey);
+      return `menu:${event.eventKey}`;
+    },
+    reactionHandler(event) {
+      reactionEvents.push(`${event.messageId}:${event.emojiType}`);
+      return `reacted:${event.emojiType}`;
+    },
+  });
+
+  await bot.start();
+
+  // 1. 8-platform post link unwrapping (Apple Music / Bilibili short link).
+  channel.emitMessage(message(
+    "m_post_bili",
+    "听这首 [B站](https://b23.tv/xyz999) 和 [Apple](https://music.apple.com/cn/album/test/123?i=456)",
+    { rawContentType: "post", mentionedBot: true },
+  ));
+  // 2. Quote-replying a colleague's shared song link with bare "@bot 点歌".
+  channel.emitMessage(message(
+    "m_quote_1",
+    "点歌",
+    { replyToMessageId: "om_shared_1", mentionedBot: true },
+  ));
+  // 3. Interactive share card carrying music URL.
+  channel.emitMessage(message(
+    "m_share_card",
+    "https://music.163.com/song?id=186016",
+    { rawContentType: "interactive", mentionedBot: true },
+  ));
+  await waitFor(() => received.length === 3);
+
+  assert.equal(
+    received[0],
+    "听这首 https://b23.tv/xyz999 和 https://music.apple.com/cn/album/test/123?i=456",
+  );
+  assert.equal(received[1], "点歌 https://b23.tv/abc12345");
+  assert.equal(received[2], "https://music.163.com/song?id=186016");
+  assert.ok(channel.addedReactions.some((item) => item.messageId === "m_quote_1" && item.emojiType === "EYES"));
+
+  // 4. Welcome event (deduplicated within 60s for same chat).
+  channel.emitWelcome({ kind: "group_added", chatId: "oc_new_group" });
+  channel.emitWelcome({ kind: "group_added", chatId: "oc_new_group" });
+  await waitFor(() => channel.sent.some((item) => item.to === "oc_new_group"));
+  assert.equal(channel.sent.filter((item) => item.to === "oc_new_group").length, 1);
+
+  // 5. Bot menu click event.
+  channel.emitBotMenu({
+    eventKey: "show_current",
+    operatorId: "ou_u1",
+    operatorName: "小林",
+    chatId: "oc_menu_chat",
+  });
+  await waitFor(() => menuEvents.length === 1 && channel.sent.some((item) => item.to === "oc_menu_chat"));
+  assert.deepEqual(menuEvents, ["show_current"]);
+
+  // 6. Message reaction event.
+  channel.emitReaction({
+    messageId: "om_card_1",
+    chatId: "oc_react_chat",
+    emojiType: "NEXT",
+    operatorId: "ou_u2",
+    operatorName: "小王",
+  });
+  await waitFor(() => reactionEvents.length === 1 && channel.sent.some((item) => item.to === "oc_react_chat"));
+  assert.deepEqual(reactionEvents, ["om_card_1:NEXT"]);
+
+  // 7. Interactive raw share card body extraction helper.
+  const extracted = extractTextFromRawFeishuMessageBody(
+    "interactive",
+    JSON.stringify({
+      header: { title: { content: "分享单曲" } },
+      elements: [{ tag: "a", href: "https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV" }],
+    }),
+  );
+  assert.equal(extracted, "https://y.qq.com/n/ryqq/songDetail/0039MnYb0qxYhV");
+
+  await bot.stop();
+});

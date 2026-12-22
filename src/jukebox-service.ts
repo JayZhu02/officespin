@@ -2,6 +2,7 @@ import type { AppConfig } from "./config.js";
 import { formatChineseArtistsList, toSimplifiedChinese } from "./chinese-music-matching.js";
 import { type BotCommand, helpText } from "./commands.js";
 import type { ChatConnectionState, ChatPlatform } from "./chat-platform.js";
+import type { LyricsResponse, OfficeAutomationSettings } from "./control-api.js";
 import type { DingTalkConnectionState } from "./dingtalk-bot.js";
 import { UserVisibleError } from "./errors.js";
 import type { JukeboxReply, MineQueuedEntry, QueueCardEntry } from "./jukebox-reply.js";
@@ -54,6 +55,25 @@ export interface JukeboxServiceOptions {
   catalog?: MusicCatalogPort;
   /** Optional dynamic office track/artist/URI blocklist. */
   getBlockedTerms?: () => readonly string[];
+  /** Optional synced/plain lyrics lookup service. */
+  lyricsService?: {
+    lookup(params: {
+      trackName: string;
+      artistName: string;
+      durationMs?: number;
+    }): Promise<LyricsResponse>;
+  };
+  /** Optional office automation store for reading & toggling schedules from chat. */
+  automationStore?: {
+    getSettings(): Promise<OfficeAutomationSettings>;
+    updateSettings(value: unknown): Promise<OfficeAutomationSettings>;
+  };
+  /** Optional office automation runner for overtime one-off auto-pause skip. */
+  automationRunner?: {
+    skipTodayAutoPause(overrideNow?: Date): void;
+    restoreTodayAutoPause(overrideNow?: Date): void;
+    isTodayAutoPauseSkipped(overrideNow?: Date): boolean;
+  };
 }
 
 export type SpotifyCatalogPort = Pick<
@@ -71,7 +91,7 @@ export type PlaybackControlPort = Pick<
 export type JukeboxSpotifyPort = SpotifyCatalogPort
   & PlaybackReadPort
   & PlaybackControlPort
-  & Partial<Pick<SpotifyClient, "getPlaylistTracks">>;
+  & Partial<Pick<SpotifyClient, "getPlaylistTracks" | "selectDevice">>;
 export type RequestHistoryPort = Pick<
   RequestLedger,
   | "assertTrackNotDuplicate"
@@ -108,6 +128,9 @@ export class JukeboxService {
   private readonly now: () => number;
   private readonly catalog: MusicCatalogPort;
   private readonly getBlockedTerms?: () => readonly string[];
+  private readonly lyricsService?: JukeboxServiceOptions["lyricsService"];
+  private readonly automationStore?: JukeboxServiceOptions["automationStore"];
+  private readonly automationRunner?: JukeboxServiceOptions["automationRunner"];
 
   constructor(
     private readonly spotify: JukeboxSpotifyPort,
@@ -120,6 +143,9 @@ export class JukeboxService {
     this.getChatState = options.getChatState;
     this.catalog = options.catalog ?? spotify;
     this.getBlockedTerms = options.getBlockedTerms;
+    this.lyricsService = options.lyricsService;
+    this.automationStore = options.automationStore;
+    this.automationRunner = options.automationRunner;
     this.searches = new SearchSessionStore(config.policy.searchResultMinutes, { now: this.now });
   }
 
@@ -148,9 +174,15 @@ export class JukeboxService {
       case "select":
         return this.serializeRequest(() => this.selectSearchResultRich(command.index, context));
       case "current":
-        return this.currentSongRich();
+        return this.currentSongRich(isAdmin);
       case "queue":
         return this.queueRich();
+      case "radio":
+        return this.radioRich();
+      case "lyrics":
+        return this.lyricsRich();
+      case "automation":
+        return this.automationRich(isAdmin);
       case "mine":
         return this.mineRich(context);
       case "leaderboard":
@@ -169,11 +201,13 @@ export class JukeboxService {
         };
       }
       case "status":
-        return { kind: "text", text: this.status() };
+        return this.statusRich();
       case "cancelSelection":
         return this.cancelSelectionRich(context);
       case "devices":
-        return { kind: "text", text: await this.devices() };
+        return this.devicesRich(isAdmin);
+      case "switchDevice":
+        return this.switchDeviceByQueryRich(command.query, context);
       case "skip": {
         const cooldownSeconds = this.config.policy.skipCooldownSeconds ?? 0;
         const now = this.now();
@@ -193,6 +227,7 @@ export class JukeboxService {
         if (!isAdmin && voteThreshold > 1) {
           const playback = await this.spotify.getPlaybackState().catch(() => undefined);
           const trackKey = playback?.item?.uri ?? playback?.item?.id ?? "__active__";
+          const trackName = playback?.item?.name;
           if (!this.skipVoteState || this.skipVoteState.trackKey !== trackKey) {
             this.skipVoteState = { trackKey, voters: new Map() };
           }
@@ -201,6 +236,7 @@ export class JukeboxService {
           if (voters.length < voteThreshold) {
             return {
               kind: "skip_vote",
+              ...(trackName ? { trackName } : {}),
               currentVotes: voters.length,
               requiredVotes: voteThreshold,
               voters,
@@ -237,7 +273,12 @@ export class JukeboxService {
         await this.spotify.setVolume(command.percent);
         return { kind: "text", text: `🔊 音量已设为 ${command.percent}%。` };
       case "help":
-        return { kind: "help", text: helpText(isAdmin), isAdmin };
+        return {
+          kind: "help",
+          text: helpText(isAdmin),
+          isAdmin,
+          skipVoteThreshold: Math.max(1, this.config.policy.skipVoteThreshold ?? 1),
+        };
       case "unknown":
         if (
           options.treatUnknownAsSearch
@@ -337,6 +378,74 @@ export class JukeboxService {
       volumePercent: nextVolume,
       text: `🔊 音量已设为 ${nextVolume}%。`,
     };
+  }
+
+  async selectDeviceById(
+    deviceId: string,
+    context: CommandContext,
+  ): Promise<{ deviceName: string; text: string }> {
+    this.assertAdmin(this.isAdminContext(context));
+    if (!this.spotify.selectDevice) {
+      throw new UserVisibleError("当前运行环境暂不支持远程切换播放设备。", "DEVICE_SWITCH_UNSUPPORTED");
+    }
+    const device = await this.spotify.selectDevice(deviceId, false);
+    return {
+      deviceName: device.name,
+      text: `🔈 已将播放设备切换为「${device.name}」。`,
+    };
+  }
+
+  async toggleAutomationFlag(
+    flag: "autoDjEnabled" | "quietHoursEnabled" | "autoPauseEnabled" | "skipTodayAutoPause",
+    context: CommandContext,
+  ): Promise<{ reply: Extract<JukeboxReply, { kind: "automation" }>; notice: string }> {
+    this.assertAdmin(this.isAdminContext(context));
+    if (!this.automationStore) {
+      throw new UserVisibleError("当前运行环境暂未启用办公自动化配置。", "AUTOMATION_UNAVAILABLE");
+    }
+    if (flag === "skipTodayAutoPause") {
+      if (!this.automationRunner) {
+        throw new UserVisibleError("当前运行环境暂不支持临时跳过下班停播。", "AUTOMATION_UNAVAILABLE");
+      }
+      const currentlySkipped = this.automationRunner.isTodayAutoPauseSkipped();
+      if (currentlySkipped) {
+        this.automationRunner.restoreTodayAutoPause();
+      } else {
+        this.automationRunner.skipTodayAutoPause();
+      }
+      const reply = await this.automationRich(true);
+      return {
+        reply,
+        notice: currentlySkipped
+          ? "已恢复今晚下班自动暂停。"
+          : "🌙 已开启今晚加班模式：跳过今天下班定时暂停（明天照常）。",
+      };
+    }
+
+    const current = await this.automationStore.getSettings();
+    const nextValue = !current[flag];
+    await this.automationStore.updateSettings({
+      ...current,
+      [flag]: nextValue,
+    });
+    const labels: Record<"autoDjEnabled" | "quietHoursEnabled" | "autoPauseEnabled", string> = {
+      autoDjEnabled: "歌荒自动续播（Auto-DJ）",
+      quietHoursEnabled: "午休静音时段",
+      autoPauseEnabled: "下班定时暂停",
+    };
+    const reply = await this.automationRich(true);
+    return {
+      reply,
+      notice: `${nextValue ? "✅ 已开启" : "⏸️ 已关闭"}${labels[flag]}。`,
+    };
+  }
+
+  async getRadioSnapshot(): Promise<Extract<JukeboxReply, { kind: "radio" }>> {
+    return this.radioRich();
+  }
+
+  getSkipVoteThreshold(): number {
+    return Math.max(1, this.config.policy.skipVoteThreshold ?? 1);
   }
 
   getSearchPageBySession(
@@ -639,13 +748,23 @@ export class JukeboxService {
     return result;
   }
 
-  private async currentSongRich(): Promise<Extract<JukeboxReply, { kind: "current" }>> {
+  private currentSkipVoteCount(item: SpotifyPlayableItem | null | undefined): number {
+    if (!this.skipVoteState) return 0;
+    const trackKey = item?.uri ?? item?.id ?? "__active__";
+    return this.skipVoteState.trackKey === trackKey ? this.skipVoteState.voters.size : 0;
+  }
+
+  private async currentSongRich(isAdmin = false): Promise<Extract<JukeboxReply, { kind: "current" }>> {
     const playback = await this.spotify.getPlaybackState();
+    const skipVoteThreshold = Math.max(1, this.config.policy.skipVoteThreshold ?? 1);
     if (!playback?.item) {
       return {
         kind: "current",
         playback: playback ?? null,
         requestedByName: null,
+        isAdmin,
+        skipVoteThreshold,
+        currentSkipVotes: 0,
         text: "当前没有检测到正在播放的曲目。",
       };
     }
@@ -667,6 +786,9 @@ export class JukeboxService {
       kind: "current",
       playback,
       requestedByName,
+      isAdmin,
+      skipVoteThreshold,
+      currentSkipVotes: this.currentSkipVoteCount(playback.item),
       text: lines.join("\n"),
     };
   }
@@ -717,6 +839,150 @@ export class JukeboxService {
       currentlyPlayingRequestedByName,
       upcoming,
       totalUpcoming: projection.items.length,
+      skipVoteThreshold: Math.max(1, this.config.policy.skipVoteThreshold ?? 1),
+      currentSkipVotes: this.currentSkipVoteCount(queue.currently_playing ?? playback?.item),
+    };
+  }
+
+  private async radioRich(): Promise<Extract<JukeboxReply, { kind: "radio" }>> {
+    const now = this.now();
+    const [playbackResult, queueResult] = await Promise.allSettled([
+      this.spotify.getPlaybackState(),
+      this.spotify.getQueue(),
+    ]);
+    const playback = playbackResult.status === "fulfilled" ? (playbackResult.value ?? null) : null;
+    const queue = queueResult.status === "fulfilled"
+      ? queueResult.value
+      : { currently_playing: playback?.item ?? null, queue: [] };
+    const projection = projectQueueItems(queue.queue, playbackRemainingMs(playback ?? undefined));
+    const attributions = this.ledger.matchQueueRequests(queue.queue, now);
+    const activeItem = playback?.item ?? queue.currently_playing ?? null;
+    const currentlyPlayingRequestedByName = activeItem
+      ? this.ledger.matchTrackRequest?.(activeItem, now)?.requestedByName ?? null
+      : null;
+    const upcoming: QueueCardEntry[] = projection.items.slice(0, 5).map((entry) => ({
+      position: entry.position,
+      item: entry.item,
+      requestedByName: attributions[entry.index]?.requestedByName ?? null,
+      estimatedWaitMs: entry.estimatedWaitMs,
+    }));
+    const lines = [
+      "📻 办公唱机 · 实时电台面板",
+      activeItem
+        ? `${playback?.is_playing ? "▶️ 正在播放" : "⏸️ 已暂停"}：${trackLabel(activeItem)}${currentlyPlayingRequestedByName ? ` · 由 ${currentlyPlayingRequestedByName} 点` : ""}`
+        : "当前没有正在播放的曲目",
+    ];
+    if (upcoming.length > 0) {
+      lines.push("", "接下来排队：");
+      upcoming.forEach((entry) => {
+        lines.push(`${entry.position}. ${trackLabel(entry.item)}`);
+      });
+    }
+    return {
+      kind: "radio",
+      text: lines.join("\n"),
+      playback,
+      currentlyPlayingRequestedByName,
+      upcoming,
+      totalUpcoming: projection.items.length,
+      skipVoteThreshold: Math.max(1, this.config.policy.skipVoteThreshold ?? 1),
+      currentSkipVotes: this.currentSkipVoteCount(activeItem),
+    };
+  }
+
+  private async lyricsRich(): Promise<Extract<JukeboxReply, { kind: "lyrics" }>> {
+    const playback = await this.spotify.getPlaybackState();
+    const item = playback?.item ?? null;
+    if (!item) {
+      return {
+        kind: "lyrics",
+        text: "当前没有正在播放的曲目，无法查询歌词。",
+        trackName: null,
+        artistName: null,
+        progressMs: null,
+        durationMs: null,
+        found: false,
+        synced: false,
+        lines: [],
+        plainLyrics: null,
+      };
+    }
+    const artistName = "artists" in item
+      ? formatChineseArtistsList(item.artists)
+      : (item.show?.name ?? "");
+    const rawArtistName = "artists" in item
+      ? item.artists.map((artist) => artist.name).join(" ")
+      : (item.show?.name ?? "");
+    if (!this.lyricsService) {
+      return {
+        kind: "lyrics",
+        text: `🎤 ${item.name} — ${artistName}\n当前运行环境未启用歌词服务。`,
+        trackName: item.name,
+        artistName,
+        progressMs: playback?.progress_ms ?? null,
+        durationMs: item.duration_ms ?? null,
+        found: false,
+        synced: false,
+        lines: [],
+        plainLyrics: null,
+      };
+    }
+    const result = await this.lyricsService.lookup({
+      trackName: item.name,
+      artistName: rawArtistName || artistName,
+      durationMs: item.duration_ms,
+    });
+    if (!result.found) {
+      return {
+        kind: "lyrics",
+        text: `🎤 ${item.name} — ${artistName}\n暂未找到这首歌的公开歌词。`,
+        trackName: item.name,
+        artistName,
+        progressMs: playback?.progress_ms ?? null,
+        durationMs: item.duration_ms ?? null,
+        found: false,
+        synced: false,
+        lines: [],
+        plainLyrics: null,
+      };
+    }
+    const previewLines = result.synced && result.lines.length > 0
+      ? result.lines.slice(0, 12).map((line) => line.text)
+      : (result.plainLyrics ?? "").split(/\r?\n/).filter((line) => line.trim()).slice(0, 12);
+    return {
+      kind: "lyrics",
+      text: [`🎤 ${item.name} — ${artistName}`, "", ...previewLines].join("\n"),
+      trackName: item.name,
+      artistName,
+      progressMs: playback?.progress_ms ?? null,
+      durationMs: item.duration_ms ?? null,
+      found: true,
+      synced: result.synced,
+      lines: result.lines,
+      plainLyrics: result.plainLyrics,
+    };
+  }
+
+  private async automationRich(
+    isAdmin: boolean,
+  ): Promise<Extract<JukeboxReply, { kind: "automation" }>> {
+    if (!this.automationStore) {
+      throw new UserVisibleError("当前运行环境暂未启用办公自动化功能。", "AUTOMATION_UNAVAILABLE");
+    }
+    const settings = await this.automationStore.getSettings();
+    const autoPauseSkippedToday = this.automationRunner?.isTodayAutoPauseSkipped() ?? false;
+    const lines = [
+      "⏰ 办公自动化状态",
+      `• 歌荒自动续播（Auto-DJ）：${settings.autoDjEnabled ? `开启（${settings.autoDjMood}）` : "关闭"}`,
+      `• 午休静音时段：${settings.quietHoursEnabled ? `开启（${settings.quietStart}–${settings.quietEnd}，音量 ${settings.quietVolume}%）` : "关闭"}`,
+      `• 下班定时暂停：${settings.autoPauseEnabled ? `开启（${settings.autoPauseTime}${autoPauseSkippedToday ? " · 今晚加班已跳过" : ""}）` : "关闭"}`,
+    ];
+    return {
+      kind: "automation",
+      text: lines.join("\n"),
+      settings,
+      autoPauseSkippedToday,
+      isAdmin,
     };
   }
 
@@ -984,22 +1250,55 @@ export class JukeboxService {
     };
   }
 
-  private async devices(): Promise<string> {
+  private async devicesRich(isAdmin: boolean): Promise<Extract<JukeboxReply, { kind: "devices" }>> {
     const devices = await this.spotify.getDevices();
-    if (devices.length === 0) return "没有发现 Spotify 设备。请打开公司电脑上的 Spotify，并先手动播放一次。";
-
-    return [
-      "Spotify 设备：",
-      ...devices.map((device) => {
-        const active = device.is_active ? "🟢" : "⚪";
-        const restricted = device.is_restricted ? "（不可控制）" : "";
-        const volume = device.volume_percent === null ? "音量未知" : `音量 ${device.volume_percent}%`;
-        return `${active} ${device.name} · ${device.type} · ${volume}${restricted}`;
-      }),
-    ].join("\n");
+    const text = devices.length === 0
+      ? "没有发现 Spotify 设备。请打开公司电脑上的 Spotify，并先手动播放一次。"
+      : [
+          "Spotify 设备：",
+          ...devices.map((device) => {
+            const active = device.is_active ? "🟢" : "⚪";
+            const restricted = device.is_restricted ? "（不可控制）" : "";
+            const volume = device.volume_percent === null ? "音量未知" : `音量 ${device.volume_percent}%`;
+            return `${active} ${device.name} · ${device.type} · ${volume}${restricted}`;
+          }),
+        ].join("\n");
+    return {
+      kind: "devices",
+      text,
+      devices,
+      isAdmin,
+    };
   }
 
-  private status(): string {
+  private async switchDeviceByQueryRich(
+    query: string,
+    context: CommandContext,
+  ): Promise<JukeboxReply> {
+    this.assertAdmin(this.isAdminContext(context));
+    if (!this.spotify.selectDevice) {
+      throw new UserVisibleError("当前运行环境暂不支持远程切换播放设备。", "DEVICE_SWITCH_UNSUPPORTED");
+    }
+    const devices = await this.spotify.getDevices();
+    const normalized = query.trim().toLowerCase();
+    const exact = devices.find(
+      (device) => device.id?.toLowerCase() === normalized || device.name.trim().toLowerCase() === normalized,
+    );
+    const partial = exact ?? devices.find((device) => device.name.toLowerCase().includes(normalized));
+    if (!partial?.id) {
+      throw new UserVisibleError(
+        `没有找到名称包含“${query}”的 Spotify 设备，可先发送「设备」查看可用列表。`,
+        "DEVICE_NOT_FOUND",
+      );
+    }
+    const selected = await this.spotify.selectDevice(partial.id, false);
+    return {
+      kind: "text",
+      text: `🔈 已将播放设备切换为「${selected.name}」。`,
+    };
+  }
+
+  private statusRich(): Extract<JukeboxReply, { kind: "status" }> {
     const now = this.now();
     const sync = this.spotify.getSyncState();
     const activeChat = this.getChatState?.();
@@ -1015,28 +1314,53 @@ export class JukeboxService {
       rate_limited: "Spotify 限流中",
       offline: "Spotify 暂不可达",
     }[sync.status];
-    const lines = ["📡 运行状态", `Spotify：${syncLabel}`];
-
-    if (sync.lastSuccessfulAt) {
-      lines.push(`最后同步：${formatStatusAge(sync.lastSuccessfulAt, now)}`);
-    } else {
-      lines.push("最后同步：暂无成功记录");
+    const lastSyncText = sync.lastSuccessfulAt
+      ? formatStatusAge(sync.lastSuccessfulAt, now)
+      : "暂无成功记录";
+    const nextRetryOrCheckText = sync.nextRetryAt
+      ? `下次 API 重试：${formatStatusCountdown(sync.nextRetryAt, now)}`
+      : sync.nextCheckAt
+        ? `下次连通检查：${formatStatusCountdown(sync.nextCheckAt, now)}`
+        : null;
+    const lines = ["📡 运行状态", `Spotify：${syncLabel}`, `最后同步：${lastSyncText}`];
+    if (nextRetryOrCheckText) {
+      lines.push(nextRetryOrCheckText);
     }
-    if (sync.nextRetryAt) {
-      lines.push(`下次 API 重试：${formatStatusCountdown(sync.nextRetryAt, now)}`);
-    } else if (sync.nextCheckAt) {
-      lines.push(`下次连通检查：${formatStatusCountdown(sync.nextCheckAt, now)}`);
-    }
 
+    let botConnected = false;
+    let botReconnecting = false;
+    let botStatusLabel = "状态暂不可用";
+    let queuedMessages = 0;
+    let droppedMessages = 0;
     if (!bot) {
       lines.push("聊天机器人：状态暂不可用");
     } else {
-      const botLabel = bot.connected
+      botConnected = bot.connected;
+      botReconnecting = bot.reconnecting;
+      queuedMessages = bot.queuedMessages;
+      droppedMessages = bot.droppedMessages;
+      botStatusLabel = bot.connected
         ? (bot.reconnecting ? "重连中" : "已连接")
         : bot.reconnecting ? "重连中" : "未连接";
-      lines.push(`${platformLabel}：${botLabel} · 积压 ${bot.queuedMessages} · 已丢弃 ${bot.droppedMessages}`);
+      lines.push(`${platformLabel}：${botStatusLabel} · 积压 ${bot.queuedMessages} · 已丢弃 ${bot.droppedMessages}`);
     }
-    return lines.join("\n");
+    return {
+      kind: "status",
+      text: lines.join("\n"),
+      spotifySyncStatus: sync.status,
+      spotifySyncLabel: syncLabel,
+      lastSyncText,
+      nextRetryOrCheckText,
+      platformLabel,
+      botConnected,
+      botReconnecting,
+      botStatusLabel,
+      queuedMessages,
+      droppedMessages,
+      skipVoteThreshold: Math.max(1, this.config.policy.skipVoteThreshold ?? 1),
+      skipCooldownSeconds: this.config.policy.skipCooldownSeconds ?? 0,
+      duplicateWindowMinutes: this.config.policy.duplicateWindowMinutes,
+    };
   }
 
   private cancelSelectionRich(

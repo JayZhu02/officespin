@@ -236,6 +236,28 @@ export class OfficeAutomationRunner {
     this.timer = undefined;
   }
 
+  /** Overtime mode: skip today's scheduled auto-pause without changing tomorrow's schedule. */
+  skipTodayAutoPause(overrideNow?: Date): void {
+    const now = overrideNow ?? this.options.now?.() ?? new Date();
+    this.lastAutoPauseDate = formatDayKey(now);
+    this.options.logger?.info({
+      eventCode: "OFFICE_AUTOMATION_AUTO_PAUSE_SKIPPED_TODAY",
+      date: this.lastAutoPauseDate,
+    });
+  }
+
+  restoreTodayAutoPause(overrideNow?: Date): void {
+    const now = overrideNow ?? this.options.now?.() ?? new Date();
+    if (this.lastAutoPauseDate === formatDayKey(now)) {
+      this.lastAutoPauseDate = null;
+    }
+  }
+
+  isTodayAutoPauseSkipped(overrideNow?: Date): boolean {
+    const now = overrideNow ?? this.options.now?.() ?? new Date();
+    return this.lastAutoPauseDate === formatDayKey(now);
+  }
+
   async tick(overrideNow?: Date): Promise<void> {
     if (this.runningTick) return;
     if (!this.options.spotify.isAuthorized()) return;

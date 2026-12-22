@@ -112,6 +112,10 @@ test("a complete PUT persists every editable field, increments revision, and app
       requireMention: false,
       allowDirectMessages: true,
       adminOpenIds: ["ou_admin_a", "ou_admin_b"],
+      replyInThread: true,
+      announceNowPlaying: true,
+      announceMentionRequester: true,
+      reactOnReceive: false,
     },
     dingtalk: {
       clientId: "ding-app-key",
@@ -133,6 +137,8 @@ test("a complete PUT persists every editable field, increments revision, and app
       allowExplicit: true,
       deduplicateWindowMinutes: 45,
       searchSessionMinutes: 12,
+      skipCooldownSeconds: 20,
+      skipVoteThreshold: 3,
     },
   });
 
@@ -165,10 +171,16 @@ test("a complete PUT persists every editable field, increments revision, and app
   assert.equal(applied[0]?.spotify.clientSecret, "spotify-web-secret");
   assert.equal(applied[0]?.dingtalk.busyReplyCooldownMs, 17_000);
   assert.deepEqual(applied[0]?.feishu.adminUserIds, ["ou_admin_a", "ou_admin_b"]);
+  assert.equal(applied[0]?.feishu.replyInThread, true);
+  assert.equal(applied[0]?.feishu.announceNowPlaying, true);
+  assert.equal(applied[0]?.feishu.announceMentionRequester, true);
+  assert.equal(applied[0]?.feishu.reactOnReceive, false);
   assert.deepEqual(applied[0]?.policy, {
     allowExplicit: true,
     duplicateWindowMinutes: 45,
     searchResultMinutes: 12,
+    skipCooldownSeconds: 20,
+    skipVoteThreshold: 3,
   });
 
   const reloaded = new SettingsStore(harness.directory, {
@@ -464,6 +476,10 @@ function editableSettings(
       requireMention: true,
       allowDirectMessages: true,
       adminOpenIds: [],
+      replyInThread: false,
+      announceNowPlaying: false,
+      announceMentionRequester: false,
+      reactOnReceive: true,
     },
     dingtalk: overrides.dingtalk ?? {
       clientId: "",
@@ -485,6 +501,8 @@ function editableSettings(
       allowExplicit: false,
       deduplicateWindowMinutes: 180,
       searchSessionMinutes: 10,
+      skipCooldownSeconds: 0,
+      skipVoteThreshold: 1,
     },
   };
 }

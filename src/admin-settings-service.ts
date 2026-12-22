@@ -45,6 +45,10 @@ export interface AdminEditableSettings {
     requireMention: boolean;
     allowDirectMessages: boolean;
     adminOpenIds: string[];
+    replyInThread?: boolean;
+    announceNowPlaying?: boolean;
+    announceMentionRequester?: boolean;
+    reactOnReceive?: boolean;
   };
   dingtalk: {
     clientId: string;
@@ -66,6 +70,8 @@ export interface AdminEditableSettings {
     allowExplicit: boolean;
     deduplicateWindowMinutes: number;
     searchSessionMinutes: number;
+    skipCooldownSeconds?: number;
+    skipVoteThreshold?: number;
   };
 }
 
@@ -336,9 +342,10 @@ function parseEditableSettings(value: unknown): AdminEditableSettings {
     }
   }
   const activeChatPlatform = chatPlatform(root.activeChatPlatform, "activeChatPlatform");
-  const feishu = exactObject(
+  const feishu = objectWithOptionalKeys(
     root.feishu,
     ["appId", "requireMention", "allowDirectMessages", "adminOpenIds"],
+    ["replyInThread", "announceNowPlaying", "announceMentionRequester", "reactOnReceive"],
     "feishu",
   );
   const dingtalk = exactObject(
@@ -358,9 +365,10 @@ function parseEditableSettings(value: unknown): AdminEditableSettings {
     ["clientId", "deviceName", "proxyUrl"],
     "spotify",
   );
-  const requestPolicy = exactObject(
+  const requestPolicy = objectWithOptionalKeys(
     root.requestPolicy,
     ["allowExplicit", "deduplicateWindowMinutes", "searchSessionMinutes"],
+    ["skipCooldownSeconds", "skipVoteThreshold"],
     "requestPolicy",
   );
 
@@ -374,6 +382,23 @@ function parseEditableSettings(value: unknown): AdminEditableSettings {
         "feishu.allowDirectMessages",
       ),
       adminOpenIds: identifierList(feishu.adminOpenIds, "feishu.adminOpenIds"),
+      ...(feishu.replyInThread !== undefined
+        ? { replyInThread: booleanValue(feishu.replyInThread, "feishu.replyInThread") }
+        : {}),
+      ...(feishu.announceNowPlaying !== undefined
+        ? { announceNowPlaying: booleanValue(feishu.announceNowPlaying, "feishu.announceNowPlaying") }
+        : {}),
+      ...(feishu.announceMentionRequester !== undefined
+        ? {
+            announceMentionRequester: booleanValue(
+              feishu.announceMentionRequester,
+              "feishu.announceMentionRequester",
+            ),
+          }
+        : {}),
+      ...(feishu.reactOnReceive !== undefined
+        ? { reactOnReceive: booleanValue(feishu.reactOnReceive, "feishu.reactOnReceive") }
+        : {}),
     },
     dingtalk: {
       clientId: boundedString(dingtalk.clientId, "dingtalk.clientId", 512),
@@ -417,6 +442,26 @@ function parseEditableSettings(value: unknown): AdminEditableSettings {
         1,
         60,
       ),
+      ...(requestPolicy.skipCooldownSeconds !== undefined
+        ? {
+            skipCooldownSeconds: safeInteger(
+              requestPolicy.skipCooldownSeconds,
+              "requestPolicy.skipCooldownSeconds",
+              0,
+              300,
+            ),
+          }
+        : {}),
+      ...(requestPolicy.skipVoteThreshold !== undefined
+        ? {
+            skipVoteThreshold: safeInteger(
+              requestPolicy.skipVoteThreshold,
+              "requestPolicy.skipVoteThreshold",
+              1,
+              10,
+            ),
+          }
+        : {}),
     },
   };
 }
@@ -474,6 +519,18 @@ function settingsPatchFor(settings: AdminEditableSettings): RuntimeSettingsOverr
       adminUserIds: replace(settings.feishu.adminOpenIds),
       requireMention: replace(settings.feishu.requireMention),
       allowDirectMessages: replace(settings.feishu.allowDirectMessages),
+      ...(settings.feishu.replyInThread !== undefined
+        ? { replyInThread: replace(settings.feishu.replyInThread) }
+        : {}),
+      ...(settings.feishu.announceNowPlaying !== undefined
+        ? { announceNowPlaying: replace(settings.feishu.announceNowPlaying) }
+        : {}),
+      ...(settings.feishu.announceMentionRequester !== undefined
+        ? { announceMentionRequester: replace(settings.feishu.announceMentionRequester) }
+        : {}),
+      ...(settings.feishu.reactOnReceive !== undefined
+        ? { reactOnReceive: replace(settings.feishu.reactOnReceive) }
+        : {}),
     },
     ...(settings.wecom
       ? {
@@ -493,6 +550,12 @@ function settingsPatchFor(settings: AdminEditableSettings): RuntimeSettingsOverr
       allowExplicit: replace(settings.requestPolicy.allowExplicit),
       duplicateWindowMinutes: replace(settings.requestPolicy.deduplicateWindowMinutes),
       searchResultMinutes: replace(settings.requestPolicy.searchSessionMinutes),
+      ...(settings.requestPolicy.skipCooldownSeconds !== undefined
+        ? { skipCooldownSeconds: replace(settings.requestPolicy.skipCooldownSeconds) }
+        : {}),
+      ...(settings.requestPolicy.skipVoteThreshold !== undefined
+        ? { skipVoteThreshold: replace(settings.requestPolicy.skipVoteThreshold) }
+        : {}),
     },
   };
 }
@@ -556,6 +619,11 @@ function candidateRuntimeSettings(
       busyReplyCooldownMs: current.feishu.busyReplyCooldownMs,
       requireMention: settings.feishu.requireMention,
       allowDirectMessages: settings.feishu.allowDirectMessages,
+      replyInThread: settings.feishu.replyInThread ?? current.feishu.replyInThread,
+      announceNowPlaying: settings.feishu.announceNowPlaying ?? current.feishu.announceNowPlaying,
+      announceMentionRequester: settings.feishu.announceMentionRequester
+        ?? current.feishu.announceMentionRequester,
+      reactOnReceive: settings.feishu.reactOnReceive ?? current.feishu.reactOnReceive,
     },
     wecom: {
       botId: settings.wecom ? (settings.wecom.botId || null) : current.wecom.botId,
@@ -585,6 +653,10 @@ function candidateRuntimeSettings(
       allowExplicit: settings.requestPolicy.allowExplicit,
       duplicateWindowMinutes: settings.requestPolicy.deduplicateWindowMinutes,
       searchResultMinutes: settings.requestPolicy.searchSessionMinutes,
+      skipCooldownSeconds: settings.requestPolicy.skipCooldownSeconds
+        ?? current.policy.skipCooldownSeconds,
+      skipVoteThreshold: settings.requestPolicy.skipVoteThreshold
+        ?? current.policy.skipVoteThreshold,
     },
   };
 }
@@ -618,6 +690,8 @@ export function chatConfiguration(
       busyReplyCooldownMs: settings.feishu.busyReplyCooldownMs,
       requireMention: settings.feishu.requireMention,
       allowDirectMessages: settings.feishu.allowDirectMessages,
+      replyInThread: settings.feishu.replyInThread,
+      reactOnReceive: settings.feishu.reactOnReceive,
     },
     wecom: {
       botId: settings.wecom.botId,
@@ -637,6 +711,10 @@ function editableSettingsFrom(view: RuntimeSettingsView): AdminEditableSettings 
       requireMention: view.feishu.requireMention.value,
       allowDirectMessages: view.feishu.allowDirectMessages.value,
       adminOpenIds: [...view.feishu.adminUserIds.value],
+      replyInThread: view.feishu.replyInThread.value,
+      announceNowPlaying: view.feishu.announceNowPlaying.value,
+      announceMentionRequester: view.feishu.announceMentionRequester.value,
+      reactOnReceive: view.feishu.reactOnReceive.value,
     },
     dingtalk: {
       clientId: view.dingtalk.clientId.value ?? "",
@@ -658,6 +736,8 @@ function editableSettingsFrom(view: RuntimeSettingsView): AdminEditableSettings 
       allowExplicit: view.policy.allowExplicit.value,
       deduplicateWindowMinutes: view.policy.duplicateWindowMinutes.value,
       searchSessionMinutes: view.policy.searchResultMinutes.value,
+      skipCooldownSeconds: view.policy.skipCooldownSeconds.value,
+      skipVoteThreshold: view.policy.skipVoteThreshold.value,
     },
   };
 }
@@ -735,6 +815,27 @@ function exactObject(
 ): Record<string, unknown> {
   const record = objectValue(value, field);
   assertExactKeys(record, keys, field);
+  return record;
+}
+
+function objectWithOptionalKeys(
+  value: unknown,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+  field: string,
+): Record<string, unknown> {
+  const record = objectValue(value, field);
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new AdminSettingsRequestError(`${field} 字段不完整或包含未知字段。`);
+    }
+  }
+  for (const key of requiredKeys) {
+    if (!Object.hasOwn(record, key)) {
+      throw new AdminSettingsRequestError(`${field} 字段不完整或包含未知字段。`);
+    }
+  }
   return record;
 }
 

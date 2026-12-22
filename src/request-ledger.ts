@@ -67,6 +67,7 @@ export interface UserRequestSummary {
 
 export interface QueueRequestAttribution {
   requestedByName: string;
+  requestedByUserId?: string;
   requestedAt: number;
   conversationId?: string;
 }
@@ -442,6 +443,28 @@ export class RequestLedger {
     item: { uri?: string } | null | undefined,
     now = Date.now(),
   ): QueueRequestAttribution | null {
+    const detailed = this.matchTrackRequestWithUser(item, now);
+    if (!detailed) return null;
+    return detailed.conversationId
+      ? {
+          requestedByName: detailed.requestedByName,
+          requestedAt: detailed.requestedAt,
+          conversationId: detailed.conversationId,
+        }
+      : {
+          requestedByName: detailed.requestedByName,
+          requestedAt: detailed.requestedAt,
+        };
+  }
+
+  /**
+   * Like `matchTrackRequest`, but also includes the requester's platform user ID
+   * (for Feishu `<at id="...">` now-playing mentions).
+   */
+  matchTrackRequestWithUser(
+    item: { uri?: string } | null | undefined,
+    now = Date.now(),
+  ): QueueRequestAttribution | null {
     const uri = item?.uri?.trim();
     if (!uri) return null;
     const cutoff = now - Math.max(
@@ -459,13 +482,17 @@ export class RequestLedger {
     if (!latest) return null;
     const requestedByName = displayNameFor(latest);
     if (!requestedByName) return null;
-    return latest.conversationId
-      ? {
-          requestedByName,
-          requestedAt: latest.requestedAt,
-          conversationId: latest.conversationId,
-        }
-      : { requestedByName, requestedAt: latest.requestedAt };
+    const attribution: QueueRequestAttribution = {
+      requestedByName,
+      requestedAt: latest.requestedAt,
+    };
+    if (latest.userId) {
+      attribution.requestedByUserId = latest.userId;
+    }
+    if (latest.conversationId) {
+      attribution.conversationId = latest.conversationId;
+    }
+    return attribution;
   }
 
   private prune(now: number): void {

@@ -26,6 +26,10 @@ export interface RuntimeSettings {
     busyReplyCooldownMs: number;
     requireMention: boolean;
     allowDirectMessages: boolean;
+    replyInThread: boolean;
+    announceNowPlaying: boolean;
+    announceMentionRequester: boolean;
+    reactOnReceive: boolean;
   };
   wecom: {
     botId: string | null;
@@ -45,6 +49,8 @@ export interface RuntimeSettings {
     allowExplicit: boolean;
     duplicateWindowMinutes: number;
     searchResultMinutes: number;
+    skipCooldownSeconds: number;
+    skipVoteThreshold: number;
   };
 }
 
@@ -72,6 +78,10 @@ export interface RuntimeSettingsOverrides {
     busyReplyCooldownMs: RuntimeSettingOverride<number>;
     requireMention: RuntimeSettingOverride<boolean>;
     allowDirectMessages: RuntimeSettingOverride<boolean>;
+    replyInThread: RuntimeSettingOverride<boolean>;
+    announceNowPlaying: RuntimeSettingOverride<boolean>;
+    announceMentionRequester: RuntimeSettingOverride<boolean>;
+    reactOnReceive: RuntimeSettingOverride<boolean>;
   };
   wecom: {
     botId: RuntimeSettingOverride<string>;
@@ -89,6 +99,8 @@ export interface RuntimeSettingsOverrides {
     allowExplicit: RuntimeSettingOverride<boolean>;
     duplicateWindowMinutes: RuntimeSettingOverride<number>;
     searchResultMinutes: RuntimeSettingOverride<number>;
+    skipCooldownSeconds: RuntimeSettingOverride<number>;
+    skipVoteThreshold: RuntimeSettingOverride<number>;
   };
 }
 
@@ -160,6 +172,10 @@ export interface RuntimeSettingsView {
     busyReplyCooldownMs: RuntimeValueView<number>;
     requireMention: RuntimeValueView<boolean>;
     allowDirectMessages: RuntimeValueView<boolean>;
+    replyInThread: RuntimeValueView<boolean>;
+    announceNowPlaying: RuntimeValueView<boolean>;
+    announceMentionRequester: RuntimeValueView<boolean>;
+    reactOnReceive: RuntimeValueView<boolean>;
   };
   wecom: {
     botId: RuntimeValueView<string | null>;
@@ -179,6 +195,8 @@ export interface RuntimeSettingsView {
     allowExplicit: RuntimeValueView<boolean>;
     duplicateWindowMinutes: RuntimeValueView<number>;
     searchResultMinutes: RuntimeValueView<number>;
+    skipCooldownSeconds: RuntimeValueView<number>;
+    skipVoteThreshold: RuntimeValueView<number>;
   };
 }
 
@@ -199,6 +217,10 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
     busyReplyCooldownMs: 60_000,
     requireMention: true,
     allowDirectMessages: true,
+    replyInThread: false,
+    announceNowPlaying: false,
+    announceMentionRequester: false,
+    reactOnReceive: true,
   },
   wecom: {
     botId: null,
@@ -218,6 +240,8 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
     allowExplicit: false,
     duplicateWindowMinutes: 180,
     searchResultMinutes: 10,
+    skipCooldownSeconds: 0,
+    skipVoteThreshold: 1,
   },
 };
 
@@ -250,6 +274,10 @@ export function createInheritedRuntimeSettingsOverrides(): RuntimeSettingsOverri
       busyReplyCooldownMs: inherit(),
       requireMention: inherit(),
       allowDirectMessages: inherit(),
+      replyInThread: inherit(),
+      announceNowPlaying: inherit(),
+      announceMentionRequester: inherit(),
+      reactOnReceive: inherit(),
     },
     wecom: {
       botId: inherit(),
@@ -267,6 +295,8 @@ export function createInheritedRuntimeSettingsOverrides(): RuntimeSettingsOverri
       allowExplicit: inherit(),
       duplicateWindowMinutes: inherit(),
       searchResultMinutes: inherit(),
+      skipCooldownSeconds: inherit(),
+      skipVoteThreshold: inherit(),
     },
   };
 }
@@ -331,6 +361,16 @@ export function runtimeSettingsEnvironmentFromProcessEnv(
         env.FEISHU_ALLOW_DIRECT_MESSAGES,
         "FEISHU_ALLOW_DIRECT_MESSAGES",
       ),
+      replyInThread: optionalBoolean(env.FEISHU_REPLY_IN_THREAD, "FEISHU_REPLY_IN_THREAD"),
+      announceNowPlaying: optionalBoolean(
+        env.FEISHU_ANNOUNCE_NOW_PLAYING,
+        "FEISHU_ANNOUNCE_NOW_PLAYING",
+      ),
+      announceMentionRequester: optionalBoolean(
+        env.FEISHU_ANNOUNCE_MENTION_REQUESTER,
+        "FEISHU_ANNOUNCE_MENTION_REQUESTER",
+      ),
+      reactOnReceive: optionalBoolean(env.FEISHU_REACT_ON_RECEIVE, "FEISHU_REACT_ON_RECEIVE"),
     },
     wecom: {
       botId: wecomBotId,
@@ -371,6 +411,18 @@ export function runtimeSettingsEnvironmentFromProcessEnv(
         1,
         60,
       ),
+      skipCooldownSeconds: optionalInteger(
+        env.SKIP_COOLDOWN_SECONDS,
+        "SKIP_COOLDOWN_SECONDS",
+        0,
+        300,
+      ),
+      skipVoteThreshold: optionalInteger(
+        env.SKIP_VOTE_THRESHOLD,
+        "SKIP_VOTE_THRESHOLD",
+        1,
+        10,
+      ),
     },
   });
 }
@@ -391,7 +443,7 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
     ["clientId", "adminUserIds", "maxQueuedMessages", "busyReplyCooldownMs"],
     "settings.dingtalk",
   );
-  assertKeys(
+  assertKnownKeys(
     feishu,
     [
       "appId",
@@ -400,9 +452,25 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
       "busyReplyCooldownMs",
       "requireMention",
       "allowDirectMessages",
+      "replyInThread",
+      "announceNowPlaying",
+      "announceMentionRequester",
+      "reactOnReceive",
     ],
     "settings.feishu",
   );
+  for (const requiredKey of [
+    "appId",
+    "adminUserIds",
+    "maxQueuedMessages",
+    "busyReplyCooldownMs",
+    "requireMention",
+    "allowDirectMessages",
+  ]) {
+    if (!Object.hasOwn(feishu, requiredKey)) {
+      throw invalid(`settings.feishu.${requiredKey}`, "缺少该字段。");
+    }
+  }
   if (wecomRaw) {
     assertKeys(
       wecomRaw,
@@ -417,11 +485,22 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
     );
   }
   assertKeys(spotify, ["clientId", "deviceName", "proxyUrl"], "settings.spotify");
-  assertKeys(
+  assertKnownKeys(
     policy,
-    ["allowExplicit", "duplicateWindowMinutes", "searchResultMinutes"],
+    [
+      "allowExplicit",
+      "duplicateWindowMinutes",
+      "searchResultMinutes",
+      "skipCooldownSeconds",
+      "skipVoteThreshold",
+    ],
     "settings.policy",
   );
+  for (const requiredKey of ["allowExplicit", "duplicateWindowMinutes", "searchResultMinutes"]) {
+    if (!Object.hasOwn(policy, requiredKey)) {
+      throw invalid(`settings.policy.${requiredKey}`, "缺少该字段。");
+    }
+  }
 
   return {
     activeChatPlatform: parseOverride(
@@ -474,6 +553,34 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
         "feishu.allowDirectMessages",
         (entry) => parseBoolean(entry, "feishu.allowDirectMessages"),
       ),
+      replyInThread: feishu.replyInThread === undefined
+        ? inherit()
+        : parseOverride(
+            feishu.replyInThread,
+            "feishu.replyInThread",
+            (entry) => parseBoolean(entry, "feishu.replyInThread"),
+          ),
+      announceNowPlaying: feishu.announceNowPlaying === undefined
+        ? inherit()
+        : parseOverride(
+            feishu.announceNowPlaying,
+            "feishu.announceNowPlaying",
+            (entry) => parseBoolean(entry, "feishu.announceNowPlaying"),
+          ),
+      announceMentionRequester: feishu.announceMentionRequester === undefined
+        ? inherit()
+        : parseOverride(
+            feishu.announceMentionRequester,
+            "feishu.announceMentionRequester",
+            (entry) => parseBoolean(entry, "feishu.announceMentionRequester"),
+          ),
+      reactOnReceive: feishu.reactOnReceive === undefined
+        ? inherit()
+        : parseOverride(
+            feishu.reactOnReceive,
+            "feishu.reactOnReceive",
+            (entry) => parseBoolean(entry, "feishu.reactOnReceive"),
+          ),
     },
     wecom: wecomRaw
       ? {
@@ -520,6 +627,20 @@ export function parseRuntimeSettingsOverrides(value: unknown): RuntimeSettingsOv
         "policy.searchResultMinutes",
         (entry) => parseInteger(entry, "policy.searchResultMinutes", 1, 60),
       ),
+      skipCooldownSeconds: policy.skipCooldownSeconds === undefined
+        ? inherit()
+        : parseOverride(
+            policy.skipCooldownSeconds,
+            "policy.skipCooldownSeconds",
+            (entry) => parseInteger(entry, "policy.skipCooldownSeconds", 0, 300),
+          ),
+      skipVoteThreshold: policy.skipVoteThreshold === undefined
+        ? inherit()
+        : parseOverride(
+            policy.skipVoteThreshold,
+            "policy.skipVoteThreshold",
+            (entry) => parseInteger(entry, "policy.skipVoteThreshold", 1, 10),
+          ),
     },
   };
 }
@@ -630,6 +751,10 @@ export function createRuntimeSettingsView(
       busyReplyCooldownMs: resolved.views.feishu.busyReplyCooldownMs,
       requireMention: resolved.views.feishu.requireMention,
       allowDirectMessages: resolved.views.feishu.allowDirectMessages,
+      replyInThread: resolved.views.feishu.replyInThread,
+      announceNowPlaying: resolved.views.feishu.announceNowPlaying,
+      announceMentionRequester: resolved.views.feishu.announceMentionRequester,
+      reactOnReceive: resolved.views.feishu.reactOnReceive,
     },
     wecom: {
       botId: resolved.views.wecom.botId,
@@ -649,6 +774,8 @@ export function createRuntimeSettingsView(
       allowExplicit: resolved.views.policy.allowExplicit,
       duplicateWindowMinutes: resolved.views.policy.duplicateWindowMinutes,
       searchResultMinutes: resolved.views.policy.searchResultMinutes,
+      skipCooldownSeconds: resolved.views.policy.skipCooldownSeconds,
+      skipVoteThreshold: resolved.views.policy.skipVoteThreshold,
     },
   };
 }
@@ -723,6 +850,26 @@ function buildResolvedViews(
     environment.feishu?.allowDirectMessages,
     DEFAULT_RUNTIME_SETTINGS.feishu.allowDirectMessages,
   );
+  const feishuReplyInThread = resolveValue(
+    overrides.feishu.replyInThread,
+    environment.feishu?.replyInThread,
+    DEFAULT_RUNTIME_SETTINGS.feishu.replyInThread,
+  );
+  const feishuAnnounceNowPlaying = resolveValue(
+    overrides.feishu.announceNowPlaying,
+    environment.feishu?.announceNowPlaying,
+    DEFAULT_RUNTIME_SETTINGS.feishu.announceNowPlaying,
+  );
+  const feishuAnnounceMentionRequester = resolveValue(
+    overrides.feishu.announceMentionRequester,
+    environment.feishu?.announceMentionRequester,
+    DEFAULT_RUNTIME_SETTINGS.feishu.announceMentionRequester,
+  );
+  const feishuReactOnReceive = resolveValue(
+    overrides.feishu.reactOnReceive,
+    environment.feishu?.reactOnReceive,
+    DEFAULT_RUNTIME_SETTINGS.feishu.reactOnReceive,
+  );
   const wecomBotId = resolveValue(
     overrides.wecom.botId,
     environment.wecom?.botId,
@@ -788,6 +935,16 @@ function buildResolvedViews(
     environment.policy?.searchResultMinutes,
     DEFAULT_RUNTIME_SETTINGS.policy.searchResultMinutes,
   );
+  const skipCooldownSeconds = resolveValue(
+    overrides.policy.skipCooldownSeconds,
+    environment.policy?.skipCooldownSeconds,
+    DEFAULT_RUNTIME_SETTINGS.policy.skipCooldownSeconds,
+  );
+  const skipVoteThreshold = resolveValue(
+    overrides.policy.skipVoteThreshold,
+    environment.policy?.skipVoteThreshold,
+    DEFAULT_RUNTIME_SETTINGS.policy.skipVoteThreshold,
+  );
 
   return {
     settings: {
@@ -807,6 +964,10 @@ function buildResolvedViews(
         busyReplyCooldownMs: feishuBusyReplyCooldownMs.value,
         requireMention: feishuRequireMention.value,
         allowDirectMessages: feishuAllowDirectMessages.value,
+        replyInThread: feishuReplyInThread.value,
+        announceNowPlaying: feishuAnnounceNowPlaying.value,
+        announceMentionRequester: feishuAnnounceMentionRequester.value,
+        reactOnReceive: feishuReactOnReceive.value,
       },
       wecom: {
         botId: wecomBotId.value,
@@ -826,6 +987,8 @@ function buildResolvedViews(
         allowExplicit: allowExplicit.value,
         duplicateWindowMinutes: duplicateWindowMinutes.value,
         searchResultMinutes: searchResultMinutes.value,
+        skipCooldownSeconds: skipCooldownSeconds.value,
+        skipVoteThreshold: skipVoteThreshold.value,
       },
     },
     views: {
@@ -845,6 +1008,10 @@ function buildResolvedViews(
         busyReplyCooldownMs: feishuBusyReplyCooldownMs,
         requireMention: feishuRequireMention,
         allowDirectMessages: feishuAllowDirectMessages,
+        replyInThread: feishuReplyInThread,
+        announceNowPlaying: feishuAnnounceNowPlaying,
+        announceMentionRequester: feishuAnnounceMentionRequester,
+        reactOnReceive: feishuReactOnReceive,
       },
       wecom: {
         botId: wecomBotId,
@@ -864,6 +1031,8 @@ function buildResolvedViews(
         allowExplicit,
         duplicateWindowMinutes,
         searchResultMinutes,
+        skipCooldownSeconds,
+        skipVoteThreshold,
       },
     },
   };
@@ -921,6 +1090,10 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
         "busyReplyCooldownMs",
         "requireMention",
         "allowDirectMessages",
+        "replyInThread",
+        "announceNowPlaying",
+        "announceMentionRequester",
+        "reactOnReceive",
       ],
       "settings.feishu",
     );
@@ -950,6 +1123,26 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
         value.allowDirectMessages,
         "feishu.allowDirectMessages",
         (entry) => parseBoolean(entry, "feishu.allowDirectMessages"),
+      ),
+      replyInThread: optionalOverride(
+        value.replyInThread,
+        "feishu.replyInThread",
+        (entry) => parseBoolean(entry, "feishu.replyInThread"),
+      ),
+      announceNowPlaying: optionalOverride(
+        value.announceNowPlaying,
+        "feishu.announceNowPlaying",
+        (entry) => parseBoolean(entry, "feishu.announceNowPlaying"),
+      ),
+      announceMentionRequester: optionalOverride(
+        value.announceMentionRequester,
+        "feishu.announceMentionRequester",
+        (entry) => parseBoolean(entry, "feishu.announceMentionRequester"),
+      ),
+      reactOnReceive: optionalOverride(
+        value.reactOnReceive,
+        "feishu.reactOnReceive",
+        (entry) => parseBoolean(entry, "feishu.reactOnReceive"),
       ),
     });
   }
@@ -1005,7 +1198,13 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
     const value = objectAt(root.policy, "settings.policy");
     assertKnownKeys(
       value,
-      ["allowExplicit", "duplicateWindowMinutes", "searchResultMinutes"],
+      [
+        "allowExplicit",
+        "duplicateWindowMinutes",
+        "searchResultMinutes",
+        "skipCooldownSeconds",
+        "skipVoteThreshold",
+      ],
       "settings.policy",
     );
     normalized.policy = compactPatch({
@@ -1020,6 +1219,16 @@ function normalizeSettingsPatch(patch: RuntimeSettingsOverridesPatch): RuntimeSe
         value.searchResultMinutes,
         "policy.searchResultMinutes",
         (entry) => parseInteger(entry, "policy.searchResultMinutes", 1, 60),
+      ),
+      skipCooldownSeconds: optionalOverride(
+        value.skipCooldownSeconds,
+        "policy.skipCooldownSeconds",
+        (entry) => parseInteger(entry, "policy.skipCooldownSeconds", 0, 300),
+      ),
+      skipVoteThreshold: optionalOverride(
+        value.skipVoteThreshold,
+        "policy.skipVoteThreshold",
+        (entry) => parseInteger(entry, "policy.skipVoteThreshold", 1, 10),
       ),
     });
   }
