@@ -1178,27 +1178,57 @@ export class JukeboxService {
     } else {
       const preset = MOOD_PLAYLIST_PRESETS[query.toLowerCase()];
       sourceTitle = preset?.label ?? `「${query}」场景歌单`;
-      const searchQuery = preset?.searchQuery ?? query;
-      pool = await this.catalog.searchTracks(
-        searchQuery,
-        this.config.policy.allowExplicit,
-        10,
-      );
+      if (preset?.searchQueries && preset.searchQueries.length > 0) {
+        const pickedQueries = shuffleCopy(preset.searchQueries).slice(0, Math.max(batchSize, 3));
+        const settled = await Promise.allSettled(
+          pickedQueries.map((itemQuery) =>
+            this.catalog.searchTracks(itemQuery, this.config.policy.allowExplicit, 6),
+          ),
+        );
+        const merged = new Map<string, SpotifyTrack>();
+        for (const result of settled) {
+          if (result.status !== "fulfilled") continue;
+          for (const track of result.value) {
+            if (!merged.has(track.uri)) merged.set(track.uri, track);
+          }
+        }
+        pool = [...merged.values()];
+        if (pool.length === 0) {
+          pool = await this.catalog.searchTracks(
+            preset.searchQuery,
+            this.config.policy.allowExplicit,
+            10,
+          );
+        }
+      } else {
+        const searchQuery = preset?.searchQuery ?? query;
+        pool = await this.catalog.searchTracks(
+          searchQuery,
+          this.config.policy.allowExplicit,
+          10,
+        );
+      }
     }
 
-    const candidates = [...pool];
-    for (let i = candidates.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      const tmp = candidates[i]!;
-      candidates[i] = candidates[j]!;
-      candidates[j] = tmp;
-    }
+    const filteredPool = pool.filter(
+      (track) => track.duration_ms >= 60_000 && track.duration_ms <= 10 * 60_000,
+    );
+    const effectivePool = filteredPool.length >= batchSize ? filteredPool : pool;
+    const candidates = shuffleCopy(effectivePool);
 
     const queuedTracks: SpotifyTrack[] = [];
+    const queuedPrimaryArtists = new Set<string>();
+    const deferredSameArtist: SpotifyTrack[] = [];
     let skippedCount = 0;
     let deviceName: string | null = null;
-    for (const track of candidates) {
-      if (queuedTracks.length >= batchSize) break;
+
+    const tryQueueTrack = async (track: SpotifyTrack, requireDistinctArtist: boolean): Promise<void> => {
+      if (queuedTracks.length >= batchSize) return;
+      const artistKey = primaryArtistKey(track);
+      if (requireDistinctArtist && artistKey && queuedPrimaryArtists.has(artistKey)) {
+        deferredSameArtist.push(track);
+        return;
+      }
       try {
         this.assertTrackNotBlocked(track);
         this.ledger.assertTrackNotDuplicate(track, this.now());
@@ -1208,7 +1238,7 @@ export class JukeboxService {
           && (error.code === "DUPLICATE_TRACK" || error.code === "TRACK_BLOCKED")
         ) {
           skippedCount += 1;
-          continue;
+          return;
         }
         throw error;
       }
@@ -1222,6 +1252,18 @@ export class JukeboxService {
         context.conversationId,
       );
       queuedTracks.push(track);
+      if (artistKey) queuedPrimaryArtists.add(artistKey);
+    };
+
+    // Pass 1: maximize artist diversity so a 3-track batch does not cluster on one singer.
+    for (const track of candidates) {
+      if (queuedTracks.length >= batchSize) break;
+      await tryQueueTrack(track, true);
+    }
+    // Pass 2: fill remaining slots only if distinct artists were exhausted.
+    for (const track of deferredSameArtist) {
+      if (queuedTracks.length >= batchSize) break;
+      await tryQueueTrack(track, false);
     }
 
     if (queuedTracks.length === 0) {
@@ -1403,19 +1445,242 @@ export class JukeboxService {
   }
 }
 
-const MOOD_PLAYLIST_PRESETS: Record<string, { label: string; searchQuery: string }> = {
-  轻音乐: { label: "轻音乐场景", searchQuery: "lo-fi chill instrumental study" },
-  纯音乐: { label: "纯音乐场景", searchQuery: "piano acoustic instrumental relax" },
-  lofi: { label: "Lo-Fi 专注场景", searchQuery: "lofi hip hop beats chill" },
-  午休歌单: { label: "午休放松歌单", searchQuery: "acoustic soft relaxing afternoon" },
-  专注歌单: { label: "深度专注歌单", searchQuery: "deep focus ambient instrumental" },
-  工作歌单: { label: "办公节奏歌单", searchQuery: "chill beats work office" },
-  提神歌单: { label: "午后提神歌单", searchQuery: "upbeat pop dance energy" },
-  下班歌单: { label: "下班舒缓歌单", searchQuery: "city pop chill evening groove" },
-  华语经典: { label: "华语经典歌单", searchQuery: "經典華語 懷舊 Jay Chou Eason Chan" },
-  爵士歌单: { label: "爵士咖啡馆歌单", searchQuery: "smooth jazz cafe lounge" },
-  咖啡馆: { label: "咖啡馆氛围歌单", searchQuery: "coffee shop jazz acoustic" },
+export interface MoodPlaylistPreset {
+  label: string;
+  searchQuery: string;
+  /** Pool of varied queries sampled per batch to keep tracks fresh and artist-diverse. */
+  searchQueries: readonly string[];
+}
+
+export const MOOD_PLAYLIST_PRESETS: Readonly<Record<string, MoodPlaylistPreset>> = {
+  轻音乐: {
+    label: "轻音乐场景",
+    searchQuery: "Joe Hisaishi Ryuichi Sakamoto instrumental",
+    searchQueries: [
+      "Joe Hisaishi piano",
+      "Ryuichi Sakamoto piano",
+      "Yiruma piano",
+      "Ludovico Einaudi",
+      "Bandari instrumental",
+      "Olafur Arnalds",
+      "Max Richter piano",
+      "Secret Garden instrumental",
+      "林海 鋼琴 純音樂",
+      "Studio Ghibli piano instrumental",
+      "Kotaro Oshio acoustic guitar",
+      "Nujabes instrumental",
+    ],
+  },
+  纯音乐: {
+    label: "纯音乐场景",
+    searchQuery: "piano acoustic cello instrumental",
+    searchQueries: [
+      "Ludovico Einaudi solo piano",
+      "Yiruma river flows in you",
+      "Richard Clayderman piano",
+      "Kotaro Oshio fingerstyle guitar",
+      "Sungha Jung acoustic guitar",
+      "Tommy Emmanuel acoustic",
+      "Yo-Yo Ma cello",
+      "2CELLOS instrumental",
+      "Joe Hisaishi orchestral",
+      "Ryuichi Sakamoto instrumental",
+      "林海 琵琶語 純音樂",
+      "Secret Garden violin piano",
+    ],
+  },
+  lofi: {
+    label: "Lo-Fi 专注场景",
+    searchQuery: "lofi hip hop beats chill",
+    searchQueries: [
+      "Nujabes lofi beats",
+      "Uyama Hiroto instrumental",
+      "J Dilla instrumental beats",
+      "Jinsang lofi",
+      "Idealism lofi chill",
+      "Kupla lofi beats",
+      "eevee lofi chill",
+      "Lofi Girl chill beats",
+      "Tokyo lofi jazzhop",
+      "rainy day lofi instrumental",
+      "chillhop beats instrumental",
+      "jazzhop study beats",
+    ],
+  },
+  午休歌单: {
+    label: "午休放松歌单",
+    searchQuery: "acoustic soft relaxing afternoon",
+    searchQueries: [
+      "Norah Jones acoustic",
+      "Jack Johnson chill",
+      "Laufey acoustic",
+      "Bruno Major soft",
+      "Cigarettes After Sex",
+      "Honne warm on a cold night",
+      "FKJ chill",
+      "Cheer Chen 陳綺貞",
+      "Joanna Wang 王若琳",
+      "Khalil Fong 方大同 慢歌",
+      "Mao Buyi 毛不易",
+      "Waa Wei 魏如萱",
+    ],
+  },
+  专注歌单: {
+    label: "深度专注歌单",
+    searchQuery: "deep focus ambient instrumental",
+    searchQueries: [
+      "Nils Frahm piano",
+      "Olafur Arnalds ambient",
+      "Brian Eno ambient",
+      "Tycho instrumental",
+      "Bonobo instrumental",
+      "Explosions in the Sky",
+      "Hans Zimmer ambient score",
+      "Max Richter focus",
+      "Ludovico Einaudi focus",
+      "Kiasmos ambient",
+      "Hammock ambient instrumental",
+      "Ryuichi Sakamoto ambient",
+    ],
+  },
+  工作歌单: {
+    label: "办公节奏歌单",
+    searchQuery: "chill beats work office",
+    searchQueries: [
+      "Tom Misch groovy",
+      "Parcels indie groove",
+      "Honne chill pop",
+      "FKJ french kiwi juice",
+      "Khruangbin groove",
+      "PREP city pop",
+      "Men I Trust indie",
+      "Sunset Rollercoaster 落日飛車",
+      "Accusefive 告五人",
+      "Fujii Kaze 藤井風",
+      "Khalil Fong 方大同 R&B",
+      "David Tao 陶喆 R&B",
+    ],
+  },
+  提神歌单: {
+    label: "午后提神歌单",
+    searchQuery: "upbeat pop dance energy",
+    searchQueries: [
+      "Dua Lipa upbeat pop",
+      "Bruno Mars funk pop",
+      "The Weeknd upbeat",
+      "Daft Punk funk",
+      "Coldplay upbeat",
+      "Maroon 5 pop",
+      "OneRepublic upbeat",
+      "YOASOBI J-pop",
+      "Official HIGE DANdism",
+      "Mayday 五月天 快歌",
+      "Jolin Tsai 蔡依林 舞曲",
+      "JJ Lin 林俊傑 輕快",
+      "Accusefive 告五人 輕快",
+      "Kenshi Yonezu 米津玄師",
+    ],
+  },
+  下班歌单: {
+    label: "下班舒缓歌单",
+    searchQuery: "city pop chill evening groove",
+    searchQueries: [
+      "Tatsuro Yamashita city pop",
+      "Mariya Takeuchi city pop",
+      "Miki Matsubara stay with me",
+      "Sunset Rollercoaster 落日飛車",
+      "9m88 city pop",
+      "Fujii Kaze 藤井風",
+      "Khalil Fong 方大同",
+      "Tia Ray 袁婭維 R&B",
+      "John Mayer chill",
+      "Daniel Caesar R&B",
+      "Bruno Major evening",
+      "Kenshi Yonezu 米津玄師 抒情",
+    ],
+  },
+  华语经典: {
+    label: "华语经典歌单",
+    searchQuery: "華語經典 懷舊金曲",
+    searchQueries: [
+      "Eason Chan 經典",
+      "JJ Lin 林俊傑",
+      "Stefanie Sun 孫燕姿",
+      "Faye Wong 王菲",
+      "Mayday 五月天",
+      "David Tao 陶喆",
+      "Leehom Wang 王力宏",
+      "Jolin Tsai 蔡依林",
+      "Jacky Cheung 張學友",
+      "Fish Leong 梁靜茹",
+      "G.E.M. 鄧紫棋",
+      "Ronghao Li 李榮浩",
+      "A-Mei 張惠妹",
+      "Karen Mok 莫文蔚",
+      "Yoga Lin 林宥嘉",
+      "Hins Cheung 張敬軒",
+      "Steve Chou 周傳雄",
+      "Vae Xu 許嵩",
+      "Beyond 粵語經典",
+      "Jay Chou 周杰倫",
+    ],
+  },
+  爵士歌单: {
+    label: "爵士咖啡馆歌单",
+    searchQuery: "smooth jazz cafe lounge",
+    searchQueries: [
+      "Bill Evans piano jazz",
+      "Chet Baker cool jazz",
+      "Miles Davis cool jazz",
+      "Stan Getz bossa nova",
+      "Laufey jazz",
+      "Norah Jones jazz",
+      "Joanna Wang 王若琳 jazz",
+      "Robert Glasper jazz",
+      "Ryo Fukui jazz piano",
+      "Hiromi jazz piano",
+      "Ella Fitzgerald jazz",
+      "Frank Sinatra jazz classics",
+    ],
+  },
+  咖啡馆: {
+    label: "咖啡馆氛围歌单",
+    searchQuery: "coffee shop jazz acoustic",
+    searchQueries: [
+      "Lisa Ono 小野麗莎 bossa nova",
+      "Joao Gilberto bossa nova",
+      "Norah Jones coffee shop",
+      "Laufey coffee shop",
+      "Joanna Wang 王若琳",
+      "Cheer Chen 陳綺貞",
+      "Crowd Lu 盧廣仲",
+      "Khalil Fong 方大同 acoustic",
+      "Corinne Bailey Rae",
+      "John Mayer acoustic",
+      "Jason Mraz acoustic",
+      "IU acoustic ballad",
+    ],
+  },
 };
+
+function shuffleCopy<T>(items: readonly T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = copy[i]!;
+    copy[i] = copy[j]!;
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+function primaryArtistKey(track: SpotifyTrack): string {
+  const primary = track.artists[0];
+  if (!primary) return "";
+  if (primary.id?.trim()) return `id:${primary.id.trim().toLowerCase()}`;
+  const normalized = formatChineseArtistsList([primary]).trim().toLowerCase();
+  return normalized ? `name:${normalized}` : "";
+}
 
 function buildQueueEstimate(
   requestedTrack: SpotifyTrack,

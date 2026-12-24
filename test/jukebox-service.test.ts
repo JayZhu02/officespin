@@ -3,7 +3,11 @@ import test from "node:test";
 
 import type { AppConfig } from "../src/config.js";
 import { UserVisibleError } from "../src/errors.js";
-import { JukeboxService, formatDuration } from "../src/jukebox-service.js";
+import {
+  JukeboxService,
+  MOOD_PLAYLIST_PRESETS,
+  formatDuration,
+} from "../src/jukebox-service.js";
 import type { MusicCatalogPort } from "../src/music-catalog-router.js";
 import type { RequestLedger } from "../src/request-ledger.js";
 import type { SpotifyClient } from "../src/spotify-client.js";
@@ -1263,4 +1267,99 @@ test("supports playlist batch queueing and multi-user vote-to-skip with admin by
   );
   assert.equal(adminSkip.kind, "skipped");
   assert.equal(skips, 2);
+});
+
+test("华语经典 samples multiple distinct queries and prefers distinct primary artists in a batch", async () => {
+  const searchedQueries: string[] = [];
+  const queued: SpotifyTrack[] = [];
+  const spotify = {
+    async searchTracks(query: string) {
+      searchedQueries.push(query);
+      const tag = searchedQueries.length;
+      if (tag === 1) {
+        return [
+          searchTrack("jay-1", "晴天", "周杰伦", "叶惠美"),
+          searchTrack("jay-2", "稻香", "周杰伦", "魔杰座"),
+          searchTrack("jay-3", "七里香", "周杰伦", "七里香"),
+          searchTrack("jay-4", "夜曲", "周杰伦", "十一月的萧邦"),
+        ];
+      }
+      if (tag === 2) {
+        return [
+          searchTrack("eason-1", "十年", "陈奕迅", "黑白灰"),
+          searchTrack("eason-2", "富士山下", "陈奕迅", "What's Going On"),
+        ];
+      }
+      return [
+        searchTrack("sun-1", "遇见", "孙燕姿", "The Moment"),
+        searchTrack("jj-1", "江南", "林俊杰", "第二天堂"),
+      ];
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+  } as unknown as SpotifyClient;
+
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const reply = await service.executeRich(
+    { kind: "playlist", query: "华语经典" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林", conversationId: "feishu:oc_1" },
+  );
+
+  assert.equal(reply.kind, "batch_queued");
+  assert.equal(reply.tracks.length, 3);
+  assert.equal(searchedQueries.length, 3, "should sample 3 varied queries for 华语经典");
+  assert.equal(new Set(searchedQueries).size, 3, "sampled queries should be distinct");
+
+  const primaryArtists = reply.tracks.map((t) => t.artists[0]?.name);
+  assert.equal(
+    new Set(primaryArtists).size,
+    3,
+    `expected 3 distinct primary artists, got: ${primaryArtists.join(", ")}`,
+  );
+  assert.equal(queued.length, 3);
+});
+
+test("every mood playlist preset has a diverse multi-query pool and filters ultra-short/long tracks", async () => {
+  const keys = Object.keys(MOOD_PLAYLIST_PRESETS);
+  assert.equal(keys.length, 11);
+  for (const [key, preset] of Object.entries(MOOD_PLAYLIST_PRESETS)) {
+    assert.ok(preset.searchQueries.length >= 12, `${key} should have at least 12 varied queries`);
+    assert.equal(
+      new Set(preset.searchQueries).size,
+      preset.searchQueries.length,
+      `${key} searchQueries should be unique`,
+    );
+  }
+
+  const queued: SpotifyTrack[] = [];
+  let callIndex = 0;
+  const spotify = {
+    async searchTracks() {
+      callIndex += 1;
+      return [
+        { ...searchTrack(`short-${callIndex}`, "Intro Skit", `ArtistS${callIndex}`, "Album"), duration_ms: 25_000 },
+        { ...searchTrack(`long-${callIndex}`, "1 Hour Rain Noise", `ArtistL${callIndex}`, "Album"), duration_ms: 3_600_000 },
+        { ...searchTrack(`good-${callIndex}`, `Real Song ${callIndex}`, `ArtistG${callIndex}`, "Album"), duration_ms: 210_000 },
+      ];
+    },
+    async addToQueue(track: SpotifyTrack) {
+      queued.push(track);
+      return device;
+    },
+  } as unknown as SpotifyClient;
+
+  const service = new JukeboxService(spotify, permissiveLedger(), config);
+  const reply = await service.executeRich(
+    { kind: "playlist", query: "轻音乐" },
+    { platform: "feishu", userId: "ou_u1", userName: "小林", conversationId: "feishu:oc_1" },
+  );
+  assert.equal(reply.kind, "batch_queued");
+  assert.equal(reply.tracks.length, 3);
+  assert.ok(
+    reply.tracks.every((t) => t.duration_ms >= 60_000 && t.duration_ms <= 10 * 60_000),
+    "should filter out intro skits and 1-hour ambient tracks when normal tracks are available",
+  );
+  assert.equal(queued.length, 3);
 });
