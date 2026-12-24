@@ -1677,9 +1677,10 @@ function shuffleCopy<T>(items: readonly T[]): T[] {
 function primaryArtistKey(track: SpotifyTrack): string {
   const primary = track.artists[0];
   if (!primary) return "";
-  if (primary.id?.trim()) return `id:${primary.id.trim().toLowerCase()}`;
   const normalized = formatChineseArtistsList([primary]).trim().toLowerCase();
-  return normalized ? `name:${normalized}` : "";
+  if (normalized) return `name:${normalized}`;
+  if (primary.id?.trim()) return `id:${primary.id.trim().toLowerCase()}`;
+  return "";
 }
 
 function buildQueueEstimate(

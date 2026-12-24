@@ -183,6 +183,18 @@ class FakeChannel implements FeishuChannel {
     return { messageId: `reply-${this.sent.length}` };
   }
 
+  async sendToUser(
+    openId: string,
+    input: SendInput,
+    options?: SendOptions,
+  ): Promise<SendResult> {
+    if ("card" in input && this.failCardSends) {
+      throw new Error("card rejected");
+    }
+    this.sent.push({ to: openId, input, options });
+    return { messageId: `user-reply-${this.sent.length}` };
+  }
+
   async patchCard(messageId: string, card: FeishuCard2): Promise<void> {
     if (this.patchFailuresRemaining > 0) {
       this.patchFailuresRemaining -= 1;
@@ -957,6 +969,7 @@ test("supports 8-platform post unwrapping, quote-reply song requests, receive re
   const received: string[] = [];
   const menuEvents: string[] = [];
   const reactionEvents: string[] = [];
+  const outboundTracked: Array<{ chatId: string; messageId: string; rawText: string }> = [];
 
   const bot = new FeishuBot({
     appId: "cli_ext",
@@ -977,7 +990,21 @@ test("supports 8-platform post unwrapping, quote-reply song requests, receive re
     },
     botMenuHandler(event) {
       menuEvents.push(event.eventKey);
+      if (event.eventKey === "show_radio") {
+        return {
+          kind: "card",
+          card: buildNoticeCard("实时电台", "live"),
+          fallbackText: "live",
+        };
+      }
       return `menu:${event.eventKey}`;
+    },
+    onOutboundMessageSent(info) {
+      outboundTracked.push({
+        chatId: info.chatId,
+        messageId: info.messageId,
+        rawText: info.rawText,
+      });
     },
     reactionHandler(event) {
       reactionEvents.push(`${event.messageId}:${event.emojiType}`);
@@ -1021,15 +1048,24 @@ test("supports 8-platform post unwrapping, quote-reply song requests, receive re
   await waitFor(() => channel.sent.some((item) => item.to === "oc_new_group"));
   assert.equal(channel.sent.filter((item) => item.to === "oc_new_group").length, 1);
 
-  // 5. Bot menu click event.
+  // 5. Bot menu click event (with chatId and P2P without chatId via sendToUser).
   channel.emitBotMenu({
     eventKey: "show_current",
     operatorId: "ou_u1",
     operatorName: "小林",
     chatId: "oc_menu_chat",
   });
-  await waitFor(() => menuEvents.length === 1 && channel.sent.some((item) => item.to === "oc_menu_chat"));
-  assert.deepEqual(menuEvents, ["show_current"]);
+  channel.emitBotMenu({
+    eventKey: "show_radio",
+    operatorId: "ou_u1",
+    operatorName: "小林",
+  });
+  await waitFor(() =>
+    menuEvents.length === 2
+    && channel.sent.some((item) => item.to === "oc_menu_chat")
+    && outboundTracked.some((item) => item.chatId === "ou_u1" && item.rawText === "show_radio"));
+  assert.deepEqual(menuEvents, ["show_current", "show_radio"]);
+  assert.ok(outboundTracked.some((item) => item.chatId === "ou_u1" && item.rawText === "show_radio"));
 
   // 6. Message reaction event.
   channel.emitReaction({

@@ -214,15 +214,12 @@ async function main(): Promise<void> {
     },
     feishuOnOutboundMessageSent: ({ chatId, messageId, replyKind, rawText }) => {
       if (replyKind !== "card") return;
-      const command = parseCommand(rawText);
-      if (command.kind === "radio" || rawText === "show_radio") {
+      const menuCmd = feishuMenuCommandFor(rawText);
+      const command = menuCmd ?? parseCommand(rawText);
+      if (command.kind === "radio") {
         liveRadio.track(chatId, messageId);
         trackInteractiveCard(messageId, chatId);
-      } else if (
-        command.kind === "current"
-        || command.kind === "skip"
-        || rawText === "show_current"
-      ) {
+      } else if (command.kind === "current" || command.kind === "skip") {
         trackInteractiveCard(messageId, chatId);
       }
     },
@@ -240,7 +237,12 @@ async function main(): Promise<void> {
           treatUnknownAsSearch: false,
         });
         const coverKeys = await resolveFeishuCovers(reply);
-        if (reply.kind === "queued" || reply.kind === "batch_queued" || reply.kind === "skipped") {
+        if (
+          reply.kind === "queued"
+          || reply.kind === "batch_queued"
+          || reply.kind === "skipped"
+          || reply.kind === "skip_vote"
+        ) {
           void liveRadio.refreshAll(true);
         }
         return toFeishuOutboundReply(reply, coverKeys);
@@ -722,7 +724,13 @@ interface FeishuCardActionHooks {
 }
 
 function feishuMenuCommandFor(eventKey: string): import("./commands.js").BotCommand | null {
-  switch (eventKey.trim().toLowerCase()) {
+  const raw = eventKey.trim();
+  const normalized = raw.toLowerCase();
+  if (normalized.startsWith("mood:")) {
+    const mood = raw.slice(5).trim();
+    return mood ? { kind: "playlist", query: mood } : null;
+  }
+  switch (normalized) {
     case "show_current":
     case "current":
       return { kind: "current" };
@@ -738,6 +746,9 @@ function feishuMenuCommandFor(eventKey: string): import("./commands.js").BotComm
     case "random_pick":
     case "random":
       return { kind: "random" };
+    case "skip_track":
+    case "skip":
+      return { kind: "skip" };
     case "show_lyrics":
     case "lyrics":
       return { kind: "lyrics" };
@@ -756,6 +767,28 @@ function feishuMenuCommandFor(eventKey: string): import("./commands.js").BotComm
     case "show_help":
     case "help":
       return { kind: "help" };
+    case "mood_chinese":
+      return { kind: "playlist", query: "华语经典" };
+    case "mood_chill":
+      return { kind: "playlist", query: "轻音乐" };
+    case "mood_instrumental":
+      return { kind: "playlist", query: "纯音乐" };
+    case "mood_lofi":
+      return { kind: "playlist", query: "lofi" };
+    case "mood_lunch":
+      return { kind: "playlist", query: "午休歌单" };
+    case "mood_focus":
+      return { kind: "playlist", query: "专注歌单" };
+    case "mood_work":
+      return { kind: "playlist", query: "工作歌单" };
+    case "mood_energy":
+      return { kind: "playlist", query: "提神歌单" };
+    case "mood_offwork":
+      return { kind: "playlist", query: "下班歌单" };
+    case "mood_jazz":
+      return { kind: "playlist", query: "爵士歌单" };
+    case "mood_cafe":
+      return { kind: "playlist", query: "咖啡馆" };
     default:
       return null;
   }

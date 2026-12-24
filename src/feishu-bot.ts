@@ -1789,11 +1789,17 @@ export class FeishuBot implements ChatPlatformBot {
           }
         } else if (this.channel.sendToUser) {
           if (reply.kind === "card") {
-            await this.channel.sendToUser(operatorId, { card: reply.card }).catch(async () => {
-              if (reply.fallbackText.trim().length > 0) {
-                await this.channel.sendToUser!(operatorId, { text: reply.fallbackText });
-              }
-            });
+            const sent = await this.channel
+              .sendToUser(operatorId, { card: reply.card })
+              .catch(async () => {
+                if (reply.fallbackText.trim().length > 0) {
+                  await this.channel.sendToUser!(operatorId, { text: reply.fallbackText });
+                }
+                return undefined;
+              });
+            if (sent?.messageId) {
+              this.notifyOutboundMessageSent(operatorId, sent.messageId, "card", eventKey);
+            }
           } else if (reply.text.trim().length > 0) {
             await this.channel.sendToUser(operatorId, { text: reply.text });
           }
