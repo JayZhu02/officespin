@@ -1,0 +1,50 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible bug in OfficeSpin / 报告可复现的程序问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请勿在公开 Issue 中粘贴 `.env`、App Secret、Spotify Token、真实 `open_id` / `chat_id` 或完整原始日志。安全漏洞请通过 [SECURITY.md](../../SECURITY.md) 私下报告。
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Chat Platform / 聊天平台
+      options:
+        - Feishu / 飞书
+        - DingTalk / 钉钉
+        - WeCom / 企业微信
+        - Web Console only / 仅网页控制台
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment / 运行环境
+      description: OS & Node.js version (e.g. Windows 11, Node v22.14.0)
+      placeholder: Windows 11 / Node.js v22.x
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Redacted logs or screenshots / 脱敏日志或截图
+      description: Optional. Make sure secrets, tokens, and real user/group IDs are removed.

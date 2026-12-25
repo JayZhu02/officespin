@@ -1,0 +1,24 @@
+name: Feature Request / 功能建议
+description: Propose a new feature or improvement / 提出新功能或体验改进建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Use case / 使用场景
+      description: What office jukebox workflow or problem does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望方案
+      description: Describe how you envision it working in Feishu/DingTalk/WeCom or the Web console.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Additional context / 补充说明
+      description: Optional mockups, references, or constraints.

@@ -10,10 +10,11 @@
 <p align="center">Feishu / DingTalk / WeCom long-connection jukebox · 8 music discovery sources · Spotify Connect playback</p>
 
 <p align="center">
+  <a href="https://github.com/JayZhu02/officespin/actions/workflows/ci.yml"><img src="https://github.com/JayZhu02/officespin/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="MIT + NO CLAUDE License (MITNC-1.0)"></a>
 </p>
 
-OfficeSpin (办公唱机) is a local application designed to run on an office Windows playback computer. Coworkers can request songs in a **Feishu, DingTalk, or WeCom** group with messages such as `@bot 晴天 周杰伦`, search across **Spotify, Apple Music, NetEase Cloud Music, QQ Music, KuGou, KuWo, and Bilibili**, or paste single-track links from any of the 8 supported platforms (including **YouTube / YouTube Music**). The application receives commands through official WebSocket long-connection SDKs (no public server required), applies Simplified/Traditional Chinese & C-pop artist-alias matching, deduplication, and content filtering, and queues a trustworthy Spotify equivalent on a selected Spotify Connect device. The playback computer also hosts a dark web console with live queue, search, 24-hour charts, history, mood presets, device selection, and playback controls.
+OfficeSpin (办公唱机) is a local application designed to run on an office Windows playback computer. Coworkers can request songs in a **Feishu, DingTalk, or WeCom** group with messages such as `@bot 晴天 周杰伦`, search across **Spotify, Apple Music, NetEase Cloud Music, QQ Music, KuGou, KuWo, and Bilibili**, or paste single-track links from any of the 8 supported platforms (including **YouTube / YouTube Music**). The application receives commands through official WebSocket long-connection SDKs (no public server required), applies Simplified/Traditional Chinese & C-pop artist-alias matching, deduplication, and content filtering, and queues a trustworthy Spotify equivalent on a selected Spotify Connect device. The playback computer also hosts a dark web console with live queue, search, persistent cumulative charts (All-Time / 30d / 7d / Today), history, mood presets, device selection, and playback controls.
 
 The bot command vocabulary is currently Chinese. Command examples in this document are intentionally left untranslated so they can be copied and used as written.
 
@@ -31,7 +32,11 @@ Local browser ── React player (Queue / Search / History / Charts) ───�
 ## Implemented features
 
 - `搜索+<title/artist/album>`, `搜歌 <keywords>`, or a bare Feishu `@bot <title artist>`: on Feishu, unrecognized non-volume text triggers search automatically and returns an interactive Card JSON 2.0 picker with up to 10 ranked candidates across two pages (`换一批（6-10）`). Built-in OpenCC Simplified/Traditional conversion and 150+ C-pop Chinese↔English artist aliases automatically resolve Mandarin queries (such as `爱在西元前 周杰伦` -> `愛在西元前 — Jay Chou`), and Feishu cards display Chinese artists in Simplified Chinese
-- **Playlist batch queueing & mood presets:** paste a Spotify playlist URL or send mood commands such as `来点轻音乐`, `午休歌单`, `专注歌单`, `提神歌单`, `下班歌单`, `华语经典`, or `爵士歌单` to queue 3 shuffled non-duplicate tracks at once
+- **Playlist batch queueing & 11 diversified mood presets:** paste a Spotify playlist URL or send mood commands (`来点轻音乐`, `纯音乐`, `lofi`, `午休歌单`, `专注歌单`, `工作歌单`, `提神歌单`, `下班歌单`, `华语经典`, `爵士歌单`, `咖啡馆`) — each backed by 12+ varied search queries, primary-artist deduplication, and track-duration filtering to queue 3 distinct tracks at once
+- **Full Feishu Card 2.0 experience:**
+  - **Live Radio Dashboard (`实时面板` / `电台大屏`):** pinnable auto-refreshing control card showing live cover art, progress bar, playback/volume controls, and quick mood presets; buttons on pinned cards spawn fresh replies without overwriting the pinned dashboard
+  - **Dedicated interactive cards:** `歌词` (lyrics), `设备` (Spotify Connect device switcher), `自动化` (office automation toggles), `状态` (system health), and vote-to-skip progress cards
+  - **Quote-reply requests, emoji reactions, welcome cards & floating bot menu:** quote a coworker's shared song link with `@bot 点歌` to queue it; automatic 👀 acknowledgment reaction and emoji-based skip voting; welcome cards on group add / P2P chat entry; custom floating menu (`application.bot.menu_v6`) support for one-tap controls and mood playlists
 - Empty `@bot` mention on Feishu replies with a quick-help interactive card featuring an inline search form plus **Now Playing**, **Queue**, **Charts**, **Random**, and **Skip** buttons
 - **Optional vote-to-skip & now-playing announcements:** set `SKIP_VOTE_THRESHOLD=2` (or higher) to require N distinct non-admin votes before skipping, and `FEISHU_ANNOUNCE_NOW_PLAYING=true` to announce when a colleague's requested track starts playing in Feishu
 - `点歌 <title/artist/Spotify URL>` queues Spotify, NetEase, and QQ single-track links directly behind the current track; keyword requests on Feishu open the interactive search card first (DingTalk keeps high-confidence auto-queueing with five candidates on ambiguity)
@@ -41,7 +46,7 @@ Local browser ── React player (Queue / Search / History / Charts) ───�
 - **Office automation, track blocklist & end-of-day summary:** configure Auto-DJ idle queue refill, lunch/quiet-hours automatic volume ducking & restoration, daily off-work auto-pause, optional end-of-day summary cards pushed to active Feishu/WeCom groups, and a track/artist/URI blocklist in `/settings` -> Office Automation
 - External results are conservatively matched to Spotify by title, artist, album, and duration; if no trustworthy equivalent exists, OfficeSpin rejects the request instead of queuing an unrelated track with the same title
 - Successful requests report the expected queue position, requester display name, and an estimated wait based on the current track's remaining time and the tracks ahead
-- `我的点歌` (aliases: `我的`, `额度`) renders an interactive card showing the user's three most recent requests, queue position, and estimated wait; `点歌榜` (aliases: `热歌`, `排行榜`, `top`) renders a 24-hour top-tracks and top-requesters card
+- `我的点歌` (aliases: `我的`, `额度`) renders an interactive card showing the user's three most recent requests, queue position, and estimated wait; `点歌榜` (aliases: `总榜`, `热歌`, `排行榜`, `top`, plus `月榜` / `周榜` / `今日点歌榜`) is persisted continuously in `data/leaderboard-history.json` with one-click **All-Time / 30d / 7d / Today** switching in both Feishu cards and the Web console
 - `当前`, `队列`, `状态`, `设备`, `取消选择`, and `帮助`; every user can also run `切歌` (Feishu card skip buttons include a native confirmation dialog and show `由 xxx 切到下一首`; optional non-admin cooldown via `SKIP_COOLDOWN_SECONDS`); Feishu cards include clickable Spotify track links
 - Administrator commands: `暂停`, `继续`, and `音量 35`
 - Feishu, DingTalk, and WeCom configurations are saved separately, with only one platform active at a time; switching connects the new platform first and keeps the old connection if the attempt fails
@@ -98,15 +103,18 @@ The project pins `dingtalk-stream@2.1.6-beta.1`. Although the upstream repositor
 
 1. Create a custom enterprise application in the [Feishu Open Platform](https://open.feishu.cn/) and enable its bot capability.
 2. Under **Events and Callbacks**:
-   - **Events:** choose **Receive events through a long connection** and subscribe to `im.message.receive_v1`.
-   - **Callbacks:** choose **Receive callbacks through a long connection** and subscribe to `card.action.trigger` (required for interactive search selection, pagination, queue refresh, and card skip actions).
+   - **Events:** choose **Receive events through a long connection** and subscribe to `im.message.receive_v1` (required); optionally subscribe to `im.chat.member.bot.added_v1` (group welcome), `im.chat.access_event.bot_p2p_chat_entered_v1` (DM welcome), `im.message.reaction.created_v1` (emoji reactions), and `application.bot.menu_v6` (custom bot menu).
+   - **Callbacks:** choose **Receive callbacks through a long connection** and subscribe to `card.action.trigger` (required for interactive search selection, pagination, queue refresh, leaderboard period switching, and card skip actions).
 3. Grant the required permissions and publish the application:
    - `im:message`, `im:message:send_as_bot`, `im:message.group_at_msg:readonly`, `im:message.p2p_msg:readonly`
-   - `im:message:update` (in-place patching for instant searching placeholders and deferred card actions)
+   - `im:message:update` (in-place patching for instant searching placeholders, live radio auto-refresh, and deferred card actions)
+   - `im:message:readonly` (optional, recommended: reads quoted messages for quote-reply song requests)
+   - `im:message.reactions:write_only` (optional, recommended: adds 👀 acknowledgment reactions on incoming requests)
    - `contact:user.base:readonly` (recommended for displaying real requester names; `im:chat.members:read` is also used as a group-member fallback, otherwise requesters appear as `飞书群友`)
    - `im:resource` (optional: uploads and caches Spotify album cover thumbnails for Feishu cards; gracefully degrades to text-only cards when not granted)
-4. Save the App ID and App Secret, publish the version, and add the bot to the target group.
-5. By default, only group messages that mention `@bot` trigger commands; direct messages can contain commands without a mention. Both policies can be adjusted on the web settings page.
+4. (Optional) Under **Features -> Bot -> Custom Menu**, enable **Floating Menu** with **Push Event** actions using built-in Event Keys: `show_radio`, `show_current`, `show_queue`, `show_lyrics`, `skip_track`, `mood_chinese`, `mood_energy`, `mood_chill`, `mood_lunch`, `mood_work`, `mood_focus`, `mood_offwork`, `mood_lofi`, `mood_instrumental`, `mood_jazz`, `mood_cafe`, `random_pick`, `show_mine`, `show_leaderboard`, `show_devices`, `show_automation`, `show_status`, `show_help`.
+5. Save the App ID and App Secret, publish the version, and add the bot to the target group.
+6. By default, only group messages that mention `@bot` trigger commands; direct messages can contain commands without a mention. Both policies and Feishu UX flags can be hot-reloaded from `/settings`.
 
 > Interactive card behavior: sending `@bot 晴天 周杰伦` (including Feishu rich-text `post` messages) immediately replies with a `🔎 正在搜歌…` placeholder card and patches it in place into a paginated Card JSON 2.0 picker with one-click source switching (`改搜网易云` / `改搜QQ音乐` / `改搜Apple Music` / `改搜酷狗` / `改搜酷我`) and initiator/admin-guarded cancel. Help, Queue, Now Playing, and Leaderboard cards include an inline Card JSON 2.0 search form so a pinned card works as a permanent group jukebox; Leaderboard and My Requests cards support one-click requeue; Now Playing shows a progress bar plus admin play/pause and volume ±10% controls. Set `FEISHU_REPLY_IN_THREAD=true` in `.env` to fold replies into threads.
 

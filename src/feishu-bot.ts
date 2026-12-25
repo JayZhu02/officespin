@@ -1439,7 +1439,6 @@ export class FeishuBot implements ChatPlatformBot {
         timeoutHandle = setTimeout(() => {
           resolve({ settled: false });
         }, this.cardActionInlineTimeoutMs);
-        timeoutHandle.unref?.();
       }),
     ]);
     if (timeoutHandle !== undefined) {
@@ -1900,8 +1899,7 @@ export class FeishuBot implements ChatPlatformBot {
       await this.channel.patchCard(messageId, card);
     } catch {
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, CARD_PATCH_RETRY_DELAY_MS);
-        timer.unref?.();
+        setTimeout(resolve, CARD_PATCH_RETRY_DELAY_MS);
       });
       await this.channel.patchCard(messageId, card);
     }
@@ -2001,7 +1999,6 @@ export class FeishuBot implements ChatPlatformBot {
               () => resolve(undefined),
               DEFAULT_USER_NAME_LOOKUP_TIMEOUT_MS,
             );
-            timeoutHandle.unref?.();
           }),
         ]);
         const normalized = nonEmptyString(resolved);
