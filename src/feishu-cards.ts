@@ -86,7 +86,7 @@ export type FeishuCardAction =
   | { action: "show_automation"; spawn?: boolean }
   | { action: "show_mine"; spawn?: boolean }
   | { action: "show_help"; spawn?: boolean }
-  | { action: "show_leaderboard"; spawn?: boolean }
+  | { action: "show_leaderboard"; period?: import("./control-api.js").LeaderboardPeriod; spawn?: boolean }
   | { action: "random_pick"; spawn?: boolean }
   | { action: "queue_mood"; mood: string; spawn?: boolean }
   | { action: "skip_track"; spawn?: boolean };
@@ -291,6 +291,10 @@ export function parseFeishuCardAction(
       if (!rawMood || rawMood.length > 24) return null;
       return withSpawn({ action: "queue_mood", mood: rawMood });
     }
+    case "show_leaderboard": {
+      const period = parseLeaderboardPeriod(record.period);
+      return withSpawn(period ? { action: "show_leaderboard", period } : { action: "show_leaderboard" });
+    }
     case "show_queue":
     case "refresh_queue":
     case "show_current":
@@ -304,7 +308,6 @@ export function parseFeishuCardAction(
     case "show_automation":
     case "show_mine":
     case "show_help":
-    case "show_leaderboard":
     case "random_pick":
     case "skip_track":
       return withSpawn({ action });
@@ -1376,14 +1379,79 @@ export function buildMineCard(
   };
 }
 
+function parseLeaderboardPeriod(
+  value: unknown,
+): import("./control-api.js").LeaderboardPeriod | undefined {
+  if (value === "all" || value === "30d" || value === "7d" || value === "today") {
+    return value;
+  }
+  return undefined;
+}
+
+function formatLeaderboardDate(timestamp: number): string {
+  const date = new Date(timestamp);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function leaderboardPeriodText(
+  period: import("./control-api.js").LeaderboardPeriod,
+): string {
+  switch (period) {
+    case "today":
+      return "今日";
+    case "7d":
+      return "近 7 天";
+    case "30d":
+      return "近 30 天";
+    case "all":
+    default:
+      return "累计总榜";
+  }
+}
+
 export function buildLeaderboardCard(
   reply: Extract<JukeboxReply, { kind: "leaderboard" }>,
 ): FeishuCard2 {
-  const elements: Record<string, unknown>[] = [];
+  const period = reply.period ?? "all";
+  const periodLabel = leaderboardPeriodText(period);
+  const sinceSuffix = period === "all" && reply.sinceAt !== null
+    ? ` · 自 ${formatLeaderboardDate(reply.sinceAt)} 起持续记录`
+    : "";
+  const elements: Record<string, unknown>[] = [
+    actionButtonRow([
+      callbackButton({
+        elementId: "btn_board_all",
+        label: "总榜",
+        type: period === "all" ? "primary" : "default",
+        value: { action: "show_leaderboard", period: "all" },
+      }),
+      callbackButton({
+        elementId: "btn_board_30d",
+        label: "近 30 天",
+        type: period === "30d" ? "primary" : "default",
+        value: { action: "show_leaderboard", period: "30d" },
+      }),
+      callbackButton({
+        elementId: "btn_board_7d",
+        label: "近 7 天",
+        type: period === "7d" ? "primary" : "default",
+        value: { action: "show_leaderboard", period: "7d" },
+      }),
+      callbackButton({
+        elementId: "btn_board_today",
+        label: "今日",
+        type: period === "today" ? "primary" : "default",
+        value: { action: "show_leaderboard", period: "today" },
+      }),
+    ]),
+  ];
   if (reply.totalRequests === 0) {
     elements.push({
       tag: "markdown",
-      content: "最近 24 小时暂无点歌记录，快 `@机器人 歌名` 或在下方输入框点第一首歌吧！",
+      content: `${periodLabel}暂无点歌记录，快 \`@机器人 歌名\` 或在下方输入框点第一首歌吧！`,
     });
   } else {
     elements.push({ tag: "markdown", content: "**🔥 热门曲目**" });
@@ -1453,7 +1521,7 @@ export function buildLeaderboardCard(
         elementId: "btn_refresh_board",
         label: "刷新榜单",
         type: "default",
-        value: { action: "show_leaderboard" },
+        value: { action: "show_leaderboard", period },
       }),
       callbackButton({
         elementId: "btn_show_queue",
@@ -1490,8 +1558,8 @@ export function buildLeaderboardCard(
       subtitle: {
         tag: "plain_text",
         content: reply.totalRequests > 0
-          ? `最近 24 小时共点歌 ${reply.totalRequests} 次`
-          : "最近 24 小时统计",
+          ? `${periodLabel} · 共点歌 ${reply.totalRequests} 次${sinceSuffix}`
+          : `${periodLabel}统计${sinceSuffix}`,
       },
     },
     body: {

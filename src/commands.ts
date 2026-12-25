@@ -1,3 +1,4 @@
+import type { LeaderboardPeriod } from "./control-api.js";
 import { containsMusicShareUrl } from "./music-share-resolver.js";
 import { isMusicTrackReference } from "./music-track-reference.js";
 import { isSpotifyPlaylistReference } from "./spotify-track-reference.js";
@@ -10,7 +11,7 @@ export type BotCommand =
   | { kind: "current" }
   | { kind: "queue" }
   | { kind: "mine" }
-  | { kind: "leaderboard" }
+  | { kind: "leaderboard"; period?: LeaderboardPeriod }
   | { kind: "random" }
   | { kind: "identity" }
   | { kind: "status" }
@@ -46,8 +47,17 @@ export function parseCommand(raw: string): BotCommand {
   const selectMatch = text.match(/^(?:(?:选择|选|第)\s*)?(\d{1,2})(?:\s*(?:首|号))?$/);
   if (selectMatch?.[1]) return { kind: "select", index: Number(selectMatch[1]) };
 
-  if (/^(?:点歌榜|热歌榜|今日热歌|热歌|排行榜|榜单|top|charts?)$/i.test(text)) {
-    return { kind: "leaderboard" };
+  if (/^(?:今日点歌榜|今日热歌|今日榜单|今天点歌榜|今天热歌|日榜)$/i.test(text)) {
+    return { kind: "leaderboard", period: "today" };
+  }
+  if (/^(?:本周点歌榜|本周热歌|本周榜单|周榜|近\s*7\s*天点歌榜|7\s*天榜)$/i.test(text)) {
+    return { kind: "leaderboard", period: "7d" };
+  }
+  if (/^(?:本月点歌榜|本月热歌|本月榜单|月榜|近\s*30\s*天点歌榜|30\s*天榜)$/i.test(text)) {
+    return { kind: "leaderboard", period: "30d" };
+  }
+  if (/^(?:点歌榜|历史点歌榜|累计点歌榜|总榜|热歌榜|热歌|排行榜|榜单|top|charts?)$/i.test(text)) {
+    return { kind: "leaderboard", period: "all" };
   }
   if (/^(?:随便放|随便来一首|来首随机|随机点歌|随机|猜你喜欢|shuffle|random)$/i.test(text)) {
     return { kind: "random" };

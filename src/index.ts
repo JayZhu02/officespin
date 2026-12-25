@@ -1305,10 +1305,20 @@ async function handleFeishuCardAction(
         return { toast: { type: "info", content: reply.text } };
       }
       case "show_leaderboard": {
-        const reply = await jukebox.executeRich({ kind: "leaderboard" }, commandContext);
+        const reply = await jukebox.executeRich(
+          { kind: "leaderboard", period: action.period },
+          commandContext,
+        );
         if (reply.kind === "leaderboard") {
+          const periodLabel = reply.period === "today"
+            ? "今日榜"
+            : reply.period === "7d"
+              ? "近 7 天榜"
+              : reply.period === "30d"
+                ? "近 30 天榜"
+                : "总榜";
           return await deliver({
-            toast: { type: "info", content: "点歌榜已刷新" },
+            toast: { type: "info", content: `点歌榜已切换至${periodLabel}` },
             card: { type: "raw", data: buildLeaderboardCard(reply) },
           }, { fallbackText: reply.text });
         }

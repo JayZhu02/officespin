@@ -221,6 +221,8 @@ export interface RequestHistoryResponse {
   items: RequestHistoryItemView[];
 }
 
+export type LeaderboardPeriod = "all" | "30d" | "7d" | "today";
+
 export interface LeaderboardTrackView {
   trackUri: string;
   trackName: string;
@@ -234,6 +236,8 @@ export interface LeaderboardRequesterView {
 }
 
 export interface LeaderboardResponse {
+  period: LeaderboardPeriod;
+  sinceAt: string | null;
   totalRequests: number;
   topTracks: LeaderboardTrackView[];
   topRequesters: LeaderboardRequesterView[];

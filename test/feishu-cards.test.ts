@@ -330,6 +330,8 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   const boardCard = buildLeaderboardCard({
     kind: "leaderboard",
     text: "board",
+    period: "all",
+    sinceAt: Date.UTC(2026, 11, 20),
     totalRequests: 4,
     topTracks: [
       { trackUri: "spotify:track:t1", trackName: "晴天", artists: "周杰伦", count: 2 },
@@ -338,9 +340,14 @@ test("paginates search cards beyond 5 tracks, adds skip confirmations, and build
   });
   assertValidCardButtons(boardCard);
   assert.equal(boardCard.header.template, "yellow");
+  assert.match(boardCard.header.subtitle?.content ?? "", /累计总榜/);
   assert.deepEqual(
     parseFeishuCardAction({ action: "show_leaderboard" }),
     { action: "show_leaderboard" },
+  );
+  assert.deepEqual(
+    parseFeishuCardAction({ action: "show_leaderboard", period: "7d" }),
+    { action: "show_leaderboard", period: "7d" },
   );
 
   // Spotify external URL renders as a clickable markdown link in search/current cards.

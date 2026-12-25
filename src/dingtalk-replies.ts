@@ -148,8 +148,15 @@ export function toDingTalkOutboundReply(reply: JukeboxReply): DingTalkOutboundRe
       };
     }
     case "leaderboard": {
+      const periodLabel = reply.period === "today"
+        ? "今日"
+        : reply.period === "7d"
+          ? "近 7 天"
+          : reply.period === "30d"
+            ? "近 30 天"
+            : "持续累计总榜";
       const lines = [
-        `#### 🏆 办公室点歌榜（最近 24 小时 · 共 ${reply.totalRequests} 次）`,
+        `#### 🏆 办公室点歌榜（${periodLabel} · 共 ${reply.totalRequests} 次）`,
         "",
       ];
       if (reply.totalRequests === 0) {

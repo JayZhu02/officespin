@@ -1015,8 +1015,10 @@ test("enforces optional skip cooldown for regular users while allowing admins an
     },
   } as unknown as SpotifyClient;
   const ledger = {
-    getLeaderboard() {
+    getLeaderboard(_limit = 5, _now = now, period = "all" as const) {
       return {
+        period,
+        sinceAt: now,
         totalRequests: 3,
         topTracks: [
           {

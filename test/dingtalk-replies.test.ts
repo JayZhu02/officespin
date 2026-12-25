@@ -58,6 +58,8 @@ test("formats search results, queued, current, queue, leaderboard, and help repl
   const boardOut = toDingTalkOutboundReply({
     kind: "leaderboard",
     text: "plain",
+    period: "all",
+    sinceAt: Date.UTC(2026, 11, 20),
     totalRequests: 3,
     topTracks: [{ trackUri: "spotify:track:t1", trackName: "稻香", artists: "Jay Chou", count: 2 }],
     topRequesters: [{ requestedByName: "阿哲", count: 2 }],

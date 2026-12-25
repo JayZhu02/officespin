@@ -3,6 +3,7 @@ import type {
   ChatPlatformId,
   ApiErrorResponse,
   DevicesResponse,
+  LeaderboardPeriod,
   LeaderboardResponse,
   LyricsResponse,
   OfficeAutomationSettings,
@@ -143,9 +144,9 @@ export const jukeboxApi = {
     );
   },
 
-  getLeaderboard(limit = 8, signal?: AbortSignal) {
+  getLeaderboard(limit = 8, period: LeaderboardPeriod = "all", signal?: AbortSignal) {
     return request<LeaderboardResponse>(
-      `/api/leaderboard?limit=${encodeURIComponent(String(limit))}`,
+      `/api/leaderboard?limit=${encodeURIComponent(String(limit))}&period=${encodeURIComponent(period)}`,
       { signal },
     );
   },

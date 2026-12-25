@@ -85,8 +85,8 @@ function PlayerPage({ onNavigate }: { onNavigate: (view: AppView) => void }) {
     return response.items;
   }, []);
 
-  const handleLoadLeaderboard = useCallback(async () => {
-    return jukeboxApi.getLeaderboard(10);
+  const handleLoadLeaderboard = useCallback(async (period: "all" | "30d" | "7d" | "today" = "all") => {
+    return jukeboxApi.getLeaderboard(10, period);
   }, []);
 
   const handleRandomPick = useCallback(async (requestedByName?: string) => {

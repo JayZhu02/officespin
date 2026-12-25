@@ -14,6 +14,7 @@ import { type FormEvent, useCallback, useEffect, useRef, useState } from "react"
 import { formatDuration, itemAlbum, itemArtist } from "../format";
 import { remainingEstimateMs } from "../sync-presentation";
 import type {
+  LeaderboardPeriod,
   LeaderboardResponse,
   QueueAddResponse,
   QueueItemView,
@@ -23,6 +24,38 @@ import type {
 } from "../types";
 
 type RailTab = "queue" | "search" | "history" | "leaderboard";
+
+const LEADERBOARD_PERIOD_OPTIONS: ReadonlyArray<{ value: LeaderboardPeriod; label: string }> = [
+  { value: "all", label: "总榜" },
+  { value: "30d", label: "近 30 天" },
+  { value: "7d", label: "近 7 天" },
+  { value: "today", label: "今日" },
+];
+
+function formatLeaderboardSince(isoTimestamp: string | null | undefined): string {
+  if (!isoTimestamp) return "";
+  const parsed = Date.parse(isoTimestamp);
+  if (!Number.isFinite(parsed)) return "";
+  const date = new Date(parsed);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function leaderboardPeriodLabel(period: LeaderboardPeriod): string {
+  switch (period) {
+    case "today":
+      return "今日";
+    case "7d":
+      return "近 7 天";
+    case "30d":
+      return "近 30 天";
+    case "all":
+    default:
+      return "持续累计";
+  }
+}
 
 const MOOD_PRESET_CHIPS = [
   { label: "轻音乐", query: "轻音乐" },
@@ -75,7 +108,7 @@ interface QueueRailProps {
     requestedByName?: string,
   ) => Promise<QueueAddResponse>;
   onLoadHistory?: () => Promise<RequestHistoryItemView[]>;
-  onLoadLeaderboard?: () => Promise<LeaderboardResponse>;
+  onLoadLeaderboard?: (period?: LeaderboardPeriod) => Promise<LeaderboardResponse>;
   onRandomPick?: (requestedByName?: string) => Promise<QueueAddResponse>;
   onQueuePlaylist?: (query: string, requestedByName?: string) => Promise<QueuePlaylistResponse>;
 }
@@ -133,6 +166,7 @@ export function QueueRail({
   const [historyItems, setHistoryItems] = useState<RequestHistoryItemView[] | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  const [leaderboardPeriod, setLeaderboardPeriod] = useState<LeaderboardPeriod>("all");
   const [leaderboard, setLeaderboard] = useState<LeaderboardResponse | null>(null);
   const [leaderboardLoading, setLeaderboardLoading] = useState(false);
   const [leaderboardError, setLeaderboardError] = useState<string | null>(null);
@@ -185,19 +219,24 @@ export function QueueRail({
     }
   }, [onLoadHistory]);
 
-  const loadLeaderboard = useCallback(async () => {
+  const loadLeaderboard = useCallback(async (period: LeaderboardPeriod = leaderboardPeriod) => {
     if (!onLoadLeaderboard) return;
     setLeaderboardLoading(true);
     setLeaderboardError(null);
     try {
-      const next = await onLoadLeaderboard();
+      const next = await onLoadLeaderboard(period);
       setLeaderboard(next);
     } catch (error) {
       setLeaderboardError(formatErrorMessage(error, "点歌榜加载失败，请稍后重试。"));
     } finally {
       setLeaderboardLoading(false);
     }
-  }, [onLoadLeaderboard]);
+  }, [leaderboardPeriod, onLoadLeaderboard]);
+
+  const handleSelectLeaderboardPeriod = (period: LeaderboardPeriod) => {
+    setLeaderboardPeriod(period);
+    void loadLeaderboard(period);
+  };
 
   const handleSelectTab = (tab: RailTab) => {
     setActiveTab(tab);
@@ -320,12 +359,17 @@ export function QueueRail({
         ? "点歌榜"
         : "接下来";
 
+  const leaderboardSince = leaderboardPeriod === "all"
+    ? formatLeaderboardSince(leaderboard?.sinceAt)
+    : "";
+  const leaderboardPeriodText = leaderboardPeriodLabel(leaderboardPeriod);
+
   const headerSubtitle = activeTab === "search"
     ? "支持 Spotify、Apple Music、网易云、QQ、酷狗、酷我、B站、YouTube 链接与搜歌"
     : activeTab === "history"
       ? `最近 24 小时共 ${historyItems?.length ?? 0} 条记录`
       : activeTab === "leaderboard"
-        ? `最近 24 小时共点歌 ${leaderboard?.totalRequests ?? 0} 次`
+        ? `${leaderboardPeriodText}共点歌 ${leaderboard?.totalRequests ?? 0} 次${leaderboardSince ? ` · 自 ${leaderboardSince} 起` : ""}`
         : (
           <>
             共 {displayedTotalItems} 首
@@ -732,6 +776,20 @@ export function QueueRail({
 
       {activeTab === "leaderboard" ? (
         <div className="queue-leaderboard-panel">
+          <div className="queue-period-pills" role="group" aria-label="点歌榜时间范围">
+            {LEADERBOARD_PERIOD_OPTIONS.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={`queue-period-pill${leaderboardPeriod === option.value ? " is-active" : ""}`}
+                aria-pressed={leaderboardPeriod === option.value}
+                disabled={leaderboardLoading && leaderboardPeriod === option.value}
+                onClick={() => handleSelectLeaderboardPeriod(option.value)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
           {leaderboardError ? <p className="queue-search-error" role="alert">{leaderboardError}</p> : null}
 
           {leaderboardLoading && leaderboard === null ? (
@@ -793,8 +851,8 @@ export function QueueRail({
           ) : (
             <div className="queue-empty" role="status">
               <Trophy size={32} strokeWidth={1.35} aria-hidden="true" />
-              <strong>暂无 24 小时点歌榜数据</strong>
-              <p>大家开始点歌后，最受欢迎的歌曲和点歌达人会自动统计在这里。</p>
+              <strong>暂无{leaderboardPeriodText}点歌榜数据</strong>
+              <p>大家开始点歌后，所有点歌记录会持续累计，最受欢迎的歌曲和点歌达人会自动统计在这里。</p>
             </div>
           )}
         </div>

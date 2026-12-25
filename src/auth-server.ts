@@ -575,12 +575,23 @@ export class AuthServer {
       const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 20
         ? parsedLimit
         : 8;
-      const board = this.requestLedger?.getLeaderboard?.(limit, this.now()) ?? {
+      const rawPeriod = url.searchParams.get("period");
+      const period: import("./control-api.js").LeaderboardPeriod =
+        rawPeriod === "today" || rawPeriod === "7d" || rawPeriod === "30d" || rawPeriod === "all"
+          ? rawPeriod
+          : "all";
+      const board = this.requestLedger?.getLeaderboard?.(limit, this.now(), period) ?? {
+        period,
+        sinceAt: null,
         totalRequests: 0,
         topTracks: [],
         topRequesters: [],
       };
       const result: LeaderboardResponse = {
+        period: board.period ?? period,
+        sinceAt: board.sinceAt !== null && board.sinceAt !== undefined
+          ? new Date(board.sinceAt).toISOString()
+          : null,
         totalRequests: board.totalRequests,
         topTracks: board.topTracks.map((entry) => ({
           trackUri: entry.trackUri,

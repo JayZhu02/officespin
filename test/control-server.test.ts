@@ -513,18 +513,20 @@ test("serves /api/leaderboard, /api/queue/random, and /api/queue/playlist with S
     port: 0,
     requestLedger: {
       matchQueueRequests: () => [],
-      getLeaderboard: () => ({
-        totalRequests: 4,
+      getLeaderboard: (_limit, _now, period = "all") => ({
+        period,
+        sinceAt: Date.UTC(2026, 11, 20),
+        totalRequests: period === "today" ? 1 : 4,
         topTracks: [
           {
             trackUri: "spotify:track:jay1",
             trackName: "愛在西元前",
             artists: "Jay Chou",
-            count: 3,
+            count: period === "today" ? 1 : 3,
             lastRequestedAt: Date.now(),
           },
         ],
-        topRequesters: [{ requestedByName: "小林", count: 3 }],
+        topRequesters: [{ requestedByName: "小林", count: period === "today" ? 1 : 3 }],
       }),
     },
     jukebox: {
@@ -578,8 +580,16 @@ test("serves /api/leaderboard, /api/queue/random, and /api/queue/playlist with S
     const boardRes = await fetch(`${address.url}/api/leaderboard`);
     assert.equal(boardRes.status, 200);
     const board = await json(boardRes);
+    assert.equal(board.period, "all");
+    assert.equal(board.sinceAt, new Date(Date.UTC(2026, 11, 20)).toISOString());
     assert.equal(board.totalRequests, 4);
     assert.equal((board.topTracks as Array<{ artists: string }>)[0]?.artists, "周杰伦");
+
+    const todayBoardRes = await fetch(`${address.url}/api/leaderboard?period=today`);
+    assert.equal(todayBoardRes.status, 200);
+    const todayBoard = await json(todayBoardRes);
+    assert.equal(todayBoard.period, "today");
+    assert.equal(todayBoard.totalRequests, 1);
 
     const randomRes = await fetch(`${address.url}/api/queue/random`, {
       method: "POST",

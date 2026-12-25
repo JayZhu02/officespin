@@ -421,3 +421,83 @@ test("aggregates today's daily summary and deduplicated active conversation IDs"
   assert.equal(summary.topTracks[0]?.count, 2);
   assert.deepEqual(summary.conversationIds, ["feishu:oc_office", "wecom:wr_team"]);
 });
+
+test("persists leaderboard continuously across days, supports period filters, rolls >365d events into archive, and seeds legacy ledger files", async (t) => {
+  const directory = await mkdtemp(path.join(tmpdir(), "jukebox-ledger-persistent-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+
+  const now = new Date(2026, 11, 25, 14, 0, 0).getTime();
+  const dayMs = 24 * 60 * 60_000;
+  const ancientTrack = track("track000000000000000091");
+  const monthTrack = track("track000000000000000092");
+  const weekTrack = track("track000000000000000093");
+  const todayTrack = track("track000000000000000094");
+
+  // Seed a legacy request-ledger.json (without leaderboard-history.json) containing >24h old records.
+  await writeFile(
+    path.join(directory, "request-ledger.json"),
+    `${JSON.stringify({
+      version: 1,
+      requests: [
+        {
+          userId: "ou_legacy_1",
+          userName: "小林",
+          trackUri: ancientTrack.uri,
+          trackName: ancientTrack.name,
+          artists: "Artist",
+          requestedAt: now - 400 * dayMs,
+        },
+        {
+          userId: "ou_legacy_2",
+          userName: "阿哲",
+          trackUri: monthTrack.uri,
+          trackName: monthTrack.name,
+          artists: "Artist",
+          requestedAt: now - 15 * dayMs,
+        },
+      ],
+    })}\n`,
+    "utf8",
+  );
+
+  const ledger = new RequestLedger(directory, { duplicateWindowMinutes: 30 });
+  await ledger.initialize();
+
+  // Record a 3-day-ago request and a today request.
+  await ledger.record("ou_u1", "小林", weekTrack, now - 3 * dayMs);
+  await ledger.record("ou_u1", "小林", todayTrack, now - 30 * 60_000);
+  await ledger.record("ou_u2", "阿哲", todayTrack, now - 10 * 60_000);
+
+  // Reload from disk to verify persistence across restarts.
+  const reloaded = new RequestLedger(directory, { duplicateWindowMinutes: 30 });
+  await reloaded.initialize();
+
+  const allBoard = reloaded.getLeaderboard(10, now, "all");
+  assert.equal(allBoard.period, "all");
+  assert.equal(allBoard.totalRequests, 5);
+  assert.equal(allBoard.sinceAt, now - 400 * dayMs);
+  assert.equal(allBoard.topTracks[0]?.trackUri, todayTrack.uri);
+  assert.equal(allBoard.topTracks[0]?.count, 2);
+  assert.deepEqual(allBoard.topRequesters, [
+    { requestedByName: "小林", count: 3 },
+    { requestedByName: "阿哲", count: 2 },
+  ]);
+  assert.ok(allBoard.topTracks.some((entry) => entry.trackUri === ancientTrack.uri));
+
+  const monthBoard = reloaded.getLeaderboard(10, now, "30d");
+  assert.equal(monthBoard.period, "30d");
+  assert.equal(monthBoard.totalRequests, 4);
+
+  const weekBoard = reloaded.getLeaderboard(10, now, "7d");
+  assert.equal(weekBoard.period, "7d");
+  assert.equal(weekBoard.totalRequests, 3);
+
+  const todayBoard = reloaded.getLeaderboard(10, now, "today");
+  assert.equal(todayBoard.period, "today");
+  assert.equal(todayBoard.totalRequests, 2);
+  assert.equal(todayBoard.topTracks[0]?.trackUri, todayTrack.uri);
+
+  // Ensure leaderboard-history.json never leaks raw platform userIds.
+  const historyJson = await readFile(path.join(directory, "leaderboard-history.json"), "utf8");
+  assert.doesNotMatch(historyJson, /ou_legacy_1|ou_legacy_2|ou_u1|ou_u2/);
+});

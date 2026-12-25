@@ -359,13 +359,15 @@ describe("player states", () => {
 
   it("supports leaderboard tab, random pick, and mood playlist chips in QueueRail", async () => {
     window.localStorage.clear();
-    const onLoadLeaderboard = vi.fn().mockResolvedValue({
-      totalRequests: 5,
+    const onLoadLeaderboard = vi.fn().mockImplementation(async (period = "all") => ({
+      period,
+      sinceAt: "2026-12-20T00:00:00.000Z",
+      totalRequests: period === "today" ? 2 : 5,
       topTracks: [
-        { trackUri: "spotify:track:top1", trackName: "爱在西元前", artists: "周杰伦", count: 3 },
+        { trackUri: "spotify:track:top1", trackName: "爱在西元前", artists: "周杰伦", count: period === "today" ? 1 : 3 },
       ],
-      topRequesters: [{ requestedByName: "小林", count: 4 }],
-    });
+      topRequesters: [{ requestedByName: "小林", count: period === "today" ? 2 : 4 }],
+    }));
     const onRandomPick = vi.fn().mockResolvedValue({
       ok: true,
       alreadyQueued: false,
@@ -424,6 +426,12 @@ describe("player states", () => {
     fireEvent.click(screen.getByRole("tab", { name: "点歌榜" }));
     expect(await screen.findByText("爱在西元前")).toBeInTheDocument();
     expect(screen.getByText(/小林/)).toBeInTheDocument();
+    expect(onLoadLeaderboard).toHaveBeenCalledWith("all");
+
+    fireEvent.click(screen.getByRole("button", { name: "今日" }));
+    await waitFor(() => {
+      expect(onLoadLeaderboard).toHaveBeenCalledWith("today");
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "再次点播热歌 爱在西元前" }));
     expect(onAddToQueue).toHaveBeenCalledWith(

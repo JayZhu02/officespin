@@ -5,6 +5,7 @@ export type {
   DeviceView,
   DevicesResponse,
   JukeboxSnapshot,
+  LeaderboardPeriod,
   LeaderboardRequesterView,
   LeaderboardResponse,
   LeaderboardTrackView,

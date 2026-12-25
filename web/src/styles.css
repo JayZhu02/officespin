@@ -1457,6 +1457,37 @@ input:disabled {
   margin: 0 8px 14px 0;
 }
 
+.queue-period-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 8px 12px 0;
+}
+
+.queue-period-pill {
+  min-height: 26px;
+  padding: 0 10px;
+  color: var(--text-soft);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.queue-period-pill:hover:not(:disabled) {
+  color: var(--accent);
+  border-color: rgba(99, 219, 141, 0.45);
+}
+
+.queue-period-pill.is-active {
+  color: var(--background);
+  background: var(--accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+
 .queue-requester-chip {
   display: inline-flex;
   align-items: center;

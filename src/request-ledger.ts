@@ -3,14 +3,18 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 
 import type { AppConfig } from "./config.js";
-import type { StorageHealthView } from "./control-api.js";
+import type { LeaderboardPeriod, StorageHealthView } from "./control-api.js";
 import { UserVisibleError } from "./errors.js";
 import type { SpotifyTrack } from "./spotify-types.js";
+
+export type { LeaderboardPeriod };
 
 type RequestPolicy = Pick<AppConfig["policy"], "duplicateWindowMinutes">;
 
 const MINIMUM_QUEUE_ATTRIBUTION_MINUTES = 60;
 const MINIMUM_HISTORY_RETENTION_MINUTES = 24 * 60;
+const PERSISTENT_EVENT_RETENTION_MS = 365 * 24 * 60 * 60_000;
+const MAX_PERSISTENT_EVENTS = 20_000;
 
 interface RequestRecord {
   userId: string;
@@ -25,6 +29,29 @@ interface RequestRecord {
 interface LedgerFile {
   version: 1;
   requests: RequestRecord[];
+}
+
+interface PersistentLeaderboardEvent {
+  trackUri: string;
+  trackName: string;
+  artists: string;
+  requestedByName: string;
+  requestedAt: number;
+}
+
+interface ArchivedRequesterEntry {
+  requestedByName: string;
+  count: number;
+  lastRequestedAt: number;
+}
+
+interface PersistentLeaderboardFile {
+  version: 1;
+  startedAt: number | null;
+  archivedTotalRequests: number;
+  archivedTracks: Record<string, LeaderboardTrackEntry>;
+  archivedRequesters: Record<string, ArchivedRequesterEntry>;
+  events: PersistentLeaderboardEvent[];
 }
 
 export interface RecentRequest {
@@ -52,12 +79,17 @@ export interface LeaderboardRequesterEntry {
 }
 
 export interface RequestLeaderboard {
+  period: LeaderboardPeriod;
+  sinceAt: number | null;
   totalRequests: number;
   topTracks: LeaderboardTrackEntry[];
   topRequesters: LeaderboardRequesterEntry[];
 }
 
-export interface DailyRequestSummary extends RequestLeaderboard {
+export interface DailyRequestSummary {
+  totalRequests: number;
+  topTracks: LeaderboardTrackEntry[];
+  topRequesters: LeaderboardRequesterEntry[];
   conversationIds: string[];
 }
 
@@ -105,8 +137,10 @@ export interface RequestLedgerOptions {
 
 export class RequestLedger {
   private readonly filePath: string;
+  private readonly historyFilePath: string;
   private readonly logger: RequestLedgerLogger;
   private requests: RequestRecord[] = [];
+  private leaderboardHistory: PersistentLeaderboardFile = createEmptyLeaderboardHistory();
   private storageHealth: StorageHealthView = {
     status: "ok",
     lastSuccessfulAt: null,
@@ -126,24 +160,51 @@ export class RequestLedger {
     options: RequestLedgerOptions = {},
   ) {
     this.filePath = path.join(dataDir, "request-ledger.json");
+    this.historyFilePath = path.join(dataDir, "leaderboard-history.json");
     this.logger = options.logger ?? defaultLedgerLogger;
   }
 
   async initialize(): Promise<void> {
+    let loadedRequests: RequestRecord[] = [];
     try {
       const raw = await readFile(this.filePath, "utf8");
       const value: unknown = JSON.parse(raw);
       if (!isLedgerFile(value)) throw new Error("点歌记录结构不正确");
-      this.requests = value.requests;
-      this.prune(Date.now());
-      this.markStorageSuccess(Date.now());
+      loadedRequests = value.requests;
+    } catch (error) {
+      if (!(isNodeError(error) && error.code === "ENOENT")) {
+        throw new Error(`无法读取点歌记录：${String(error)}`, { cause: error });
+      }
+    }
+
+    let seededHistory = false;
+    try {
+      const rawHistory = await readFile(this.historyFilePath, "utf8");
+      const parsedHistory: unknown = JSON.parse(rawHistory);
+      if (!isPersistentLeaderboardFile(parsedHistory)) {
+        throw new Error("持续点歌榜数据格式不正确");
+      }
+      this.leaderboardHistory = parsedHistory;
     } catch (error) {
       if (isNodeError(error) && error.code === "ENOENT") {
-        this.markStorageSuccess(Date.now());
-        return;
+        this.leaderboardHistory = createEmptyLeaderboardHistory();
+        for (const record of loadedRequests) {
+          this.appendLeaderboardEvent(toPersistentEvent(record));
+        }
+        seededHistory = loadedRequests.length > 0;
+      } else {
+        throw new Error(`无法读取持续点歌榜记录：${String(error)}`, { cause: error });
       }
-      throw new Error(`无法读取点歌记录：${String(error)}`, { cause: error });
     }
+
+    const now = Date.now();
+    this.requests = loadedRequests;
+    this.prune(now);
+    this.rollPersistentEvents(now);
+    if (seededHistory) {
+      await this.saveLeaderboardHistory();
+    }
+    this.markStorageSuccess(now);
   }
 
   getStorageHealth(): StorageHealthView {
@@ -206,53 +267,55 @@ export class RequestLedger {
   }
 
   /**
-   * Aggregates retained requests into top tracks and top requesters without exposing user IDs.
+   * Aggregates persistent requests into top tracks and top requesters without exposing user IDs.
+   * Defaults to `"all"` (continuous all-time cumulative leaderboard).
    */
-  getLeaderboard(limit = 5, now = Date.now()): RequestLeaderboard {
+  getLeaderboard(
+    limit = 5,
+    now = Date.now(),
+    period: LeaderboardPeriod = "all",
+  ): RequestLeaderboard {
     const safeLimit = Number.isFinite(limit)
       ? Math.max(1, Math.min(20, Math.trunc(limit)))
       : 5;
-    const cutoff = this.retentionCutoff(now);
-    const retained = this.requests.filter((record) => record.requestedAt > cutoff);
 
     const trackMap = new Map<string, LeaderboardTrackEntry>();
-    const requesterMap = new Map<string, { requestedByName: string; count: number; lastRequestedAt: number }>();
+    const requesterMap = new Map<string, ArchivedRequesterEntry>();
+    let totalRequests = 0;
+    let sinceAt: number | null = null;
+    let filteredEvents: readonly PersistentLeaderboardEvent[];
 
-    for (const record of retained) {
-      const existingTrack = trackMap.get(record.trackUri);
-      if (existingTrack) {
-        existingTrack.count += 1;
-        if (record.requestedAt >= existingTrack.lastRequestedAt) {
-          existingTrack.lastRequestedAt = record.requestedAt;
-          existingTrack.trackName = record.trackName;
-          existingTrack.artists = record.artists;
-        }
-      } else {
-        trackMap.set(record.trackUri, {
-          trackUri: record.trackUri,
-          trackName: record.trackName,
-          artists: record.artists,
-          count: 1,
-          lastRequestedAt: record.requestedAt,
-        });
+    if (period === "all") {
+      totalRequests = this.leaderboardHistory.archivedTotalRequests;
+      sinceAt = this.leaderboardHistory.startedAt;
+      for (const entry of Object.values(this.leaderboardHistory.archivedTracks)) {
+        trackMap.set(entry.trackUri, { ...entry });
       }
+      for (const entry of Object.values(this.leaderboardHistory.archivedRequesters)) {
+        requesterMap.set(entry.requestedByName, { ...entry });
+      }
+      filteredEvents = this.leaderboardHistory.events;
+    } else if (period === "today") {
+      const midnight = new Date(now);
+      midnight.setHours(0, 0, 0, 0);
+      const startOfDayMs = midnight.getTime();
+      sinceAt = startOfDayMs;
+      filteredEvents = this.leaderboardHistory.events.filter(
+        (event) => event.requestedAt >= startOfDayMs && event.requestedAt <= now,
+      );
+    } else {
+      const days = period === "7d" ? 7 : 30;
+      const cutoff = now - days * 24 * 60 * 60_000;
+      sinceAt = cutoff;
+      filteredEvents = this.leaderboardHistory.events.filter(
+        (event) => event.requestedAt > cutoff && event.requestedAt <= now,
+      );
+    }
 
-      const name = displayNameFor(record);
-      if (name) {
-        const existingRequester = requesterMap.get(name);
-        if (existingRequester) {
-          existingRequester.count += 1;
-          if (record.requestedAt > existingRequester.lastRequestedAt) {
-            existingRequester.lastRequestedAt = record.requestedAt;
-          }
-        } else {
-          requesterMap.set(name, {
-            requestedByName: name,
-            count: 1,
-            lastRequestedAt: record.requestedAt,
-          });
-        }
-      }
+    for (const event of filteredEvents) {
+      totalRequests += 1;
+      accumulateTrack(trackMap, event);
+      accumulateRequester(requesterMap, event);
     }
 
     const topTracks = [...trackMap.values()]
@@ -264,7 +327,9 @@ export class RequestLedger {
       .map(({ requestedByName, count }) => ({ requestedByName, count }));
 
     return {
-      totalRequests: retained.length,
+      period,
+      sinceAt,
+      totalRequests,
       topTracks,
       topRequesters,
     };
@@ -395,7 +460,9 @@ export class RequestLedger {
       entry.conversationId = normalizedConversation;
     }
     this.requests.push(entry);
+    this.appendLeaderboardEvent(toPersistentEvent(entry));
     this.prune(now);
+    this.rollPersistentEvents(now);
     try {
       await this.save();
       this.logPersistenceRecovery(now);
@@ -508,6 +575,77 @@ export class RequestLedger {
     return now - longestWindowMinutes * 60_000;
   }
 
+  private appendLeaderboardEvent(event: PersistentLeaderboardEvent): void {
+    if (
+      this.leaderboardHistory.startedAt === null
+      || event.requestedAt < this.leaderboardHistory.startedAt
+    ) {
+      this.leaderboardHistory.startedAt = event.requestedAt;
+    }
+    this.leaderboardHistory.events.push(event);
+  }
+
+  private rollPersistentEvents(now: number): void {
+    const events = this.leaderboardHistory.events;
+    if (events.length === 0) return;
+    const cutoff = now - PERSISTENT_EVENT_RETENTION_MS;
+    const needsAgeRoll = events.some((event) => event.requestedAt < cutoff);
+    const needsCapRoll = events.length > MAX_PERSISTENT_EVENTS;
+    if (!needsAgeRoll && !needsCapRoll) return;
+
+    const sorted = [...events].sort((a, b) => a.requestedAt - b.requestedAt);
+    const kept: PersistentLeaderboardEvent[] = [];
+    const overflowCount = Math.max(0, sorted.length - MAX_PERSISTENT_EVENTS);
+
+    for (let index = 0; index < sorted.length; index += 1) {
+      const event = sorted[index]!;
+      if (index < overflowCount || event.requestedAt < cutoff) {
+        this.archivePersistentEvent(event);
+      } else {
+        kept.push(event);
+      }
+    }
+    this.leaderboardHistory.events = kept;
+  }
+
+  private archivePersistentEvent(event: PersistentLeaderboardEvent): void {
+    this.leaderboardHistory.archivedTotalRequests += 1;
+    const existingTrack = this.leaderboardHistory.archivedTracks[event.trackUri];
+    if (existingTrack) {
+      existingTrack.count += 1;
+      if (event.requestedAt >= existingTrack.lastRequestedAt) {
+        existingTrack.lastRequestedAt = event.requestedAt;
+        existingTrack.trackName = event.trackName;
+        existingTrack.artists = event.artists;
+      }
+    } else {
+      this.leaderboardHistory.archivedTracks[event.trackUri] = {
+        trackUri: event.trackUri,
+        trackName: event.trackName,
+        artists: event.artists,
+        count: 1,
+        lastRequestedAt: event.requestedAt,
+      };
+    }
+
+    const name = event.requestedByName.trim();
+    if (name) {
+      const existingRequester = this.leaderboardHistory.archivedRequesters[name];
+      if (existingRequester) {
+        existingRequester.count += 1;
+        if (event.requestedAt > existingRequester.lastRequestedAt) {
+          existingRequester.lastRequestedAt = event.requestedAt;
+        }
+      } else {
+        this.leaderboardHistory.archivedRequesters[name] = {
+          requestedByName: name,
+          count: 1,
+          lastRequestedAt: event.requestedAt,
+        };
+      }
+    }
+  }
+
   private async save(): Promise<void> {
     const directory = path.dirname(this.filePath);
     await mkdir(directory, { recursive: true });
@@ -515,6 +653,15 @@ export class RequestLedger {
     const value: LedgerFile = { version: 1, requests: this.requests };
     await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
     await rename(temporaryPath, this.filePath);
+    await this.saveLeaderboardHistory();
+  }
+
+  private async saveLeaderboardHistory(): Promise<void> {
+    const directory = path.dirname(this.historyFilePath);
+    await mkdir(directory, { recursive: true });
+    const temporaryPath = `${this.historyFilePath}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(temporaryPath, `${JSON.stringify(this.leaderboardHistory, null, 2)}\n`, "utf8");
+    await rename(temporaryPath, this.historyFilePath);
   }
 
   private logPersistenceFailure(error: unknown, now: number): void {
@@ -623,6 +770,130 @@ function countByUri(items: readonly { uri?: string }[]): Map<string, number> {
     counts.set(item.uri, (counts.get(item.uri) ?? 0) + 1);
   }
   return counts;
+}
+
+function createEmptyLeaderboardHistory(): PersistentLeaderboardFile {
+  return {
+    version: 1,
+    startedAt: null,
+    archivedTotalRequests: 0,
+    archivedTracks: {},
+    archivedRequesters: {},
+    events: [],
+  };
+}
+
+function toPersistentEvent(record: RequestRecord): PersistentLeaderboardEvent {
+  return {
+    trackUri: record.trackUri,
+    trackName: record.trackName,
+    artists: record.artists,
+    requestedByName: displayNameFor(record) ?? "",
+    requestedAt: record.requestedAt,
+  };
+}
+
+function accumulateTrack(
+  trackMap: Map<string, LeaderboardTrackEntry>,
+  event: PersistentLeaderboardEvent,
+): void {
+  const existing = trackMap.get(event.trackUri);
+  if (existing) {
+    existing.count += 1;
+    if (event.requestedAt >= existing.lastRequestedAt) {
+      existing.lastRequestedAt = event.requestedAt;
+      existing.trackName = event.trackName;
+      existing.artists = event.artists;
+    }
+    return;
+  }
+  trackMap.set(event.trackUri, {
+    trackUri: event.trackUri,
+    trackName: event.trackName,
+    artists: event.artists,
+    count: 1,
+    lastRequestedAt: event.requestedAt,
+  });
+}
+
+function accumulateRequester(
+  requesterMap: Map<string, ArchivedRequesterEntry>,
+  event: PersistentLeaderboardEvent,
+): void {
+  const name = event.requestedByName.trim();
+  if (!name) return;
+  const existing = requesterMap.get(name);
+  if (existing) {
+    existing.count += 1;
+    if (event.requestedAt > existing.lastRequestedAt) {
+      existing.lastRequestedAt = event.requestedAt;
+    }
+    return;
+  }
+  requesterMap.set(name, {
+    requestedByName: name,
+    count: 1,
+    lastRequestedAt: event.requestedAt,
+  });
+}
+
+function isPersistentLeaderboardFile(value: unknown): value is PersistentLeaderboardFile {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  if (
+    record.version !== 1
+    || (record.startedAt !== null && typeof record.startedAt !== "number")
+    || typeof record.archivedTotalRequests !== "number"
+    || !record.archivedTracks
+    || typeof record.archivedTracks !== "object"
+    || Array.isArray(record.archivedTracks)
+    || !record.archivedRequesters
+    || typeof record.archivedRequesters !== "object"
+    || Array.isArray(record.archivedRequesters)
+    || !Array.isArray(record.events)
+  ) {
+    return false;
+  }
+  const tracksValid = Object.values(record.archivedTracks as Record<string, unknown>)
+    .every(isArchivedTrackEntry);
+  const requestersValid = Object.values(record.archivedRequesters as Record<string, unknown>)
+    .every(isArchivedRequesterEntry);
+  const eventsValid = record.events.every(isPersistentLeaderboardEvent);
+  return tracksValid && requestersValid && eventsValid;
+}
+
+function isArchivedTrackEntry(value: unknown): value is LeaderboardTrackEntry {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.trackUri === "string"
+    && typeof record.trackName === "string"
+    && typeof record.artists === "string"
+    && typeof record.count === "number"
+    && typeof record.lastRequestedAt === "number"
+  );
+}
+
+function isArchivedRequesterEntry(value: unknown): value is ArchivedRequesterEntry {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.requestedByName === "string"
+    && typeof record.count === "number"
+    && typeof record.lastRequestedAt === "number"
+  );
+}
+
+function isPersistentLeaderboardEvent(value: unknown): value is PersistentLeaderboardEvent {
+  if (!value || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.trackUri === "string"
+    && typeof record.trackName === "string"
+    && typeof record.artists === "string"
+    && typeof record.requestedByName === "string"
+    && typeof record.requestedAt === "number"
+  );
 }
 
 function isLedgerFile(value: unknown): value is LedgerFile {

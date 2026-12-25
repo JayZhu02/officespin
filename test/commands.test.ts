@@ -20,9 +20,13 @@ test("parses Chinese song requests and playback commands", () => {
   assert.deepEqual(parseCommand("我的点歌"), { kind: "mine" });
   assert.deepEqual(parseCommand("我的"), { kind: "mine" });
   assert.deepEqual(parseCommand("额度"), { kind: "mine" });
-  assert.deepEqual(parseCommand("点歌榜"), { kind: "leaderboard" });
-  assert.deepEqual(parseCommand("热歌"), { kind: "leaderboard" });
-  assert.deepEqual(parseCommand("top"), { kind: "leaderboard" });
+  assert.deepEqual(parseCommand("点歌榜"), { kind: "leaderboard", period: "all" });
+  assert.deepEqual(parseCommand("总榜"), { kind: "leaderboard", period: "all" });
+  assert.deepEqual(parseCommand("热歌"), { kind: "leaderboard", period: "all" });
+  assert.deepEqual(parseCommand("top"), { kind: "leaderboard", period: "all" });
+  assert.deepEqual(parseCommand("今日点歌榜"), { kind: "leaderboard", period: "today" });
+  assert.deepEqual(parseCommand("周榜"), { kind: "leaderboard", period: "7d" });
+  assert.deepEqual(parseCommand("月榜"), { kind: "leaderboard", period: "30d" });
   assert.deepEqual(parseCommand("随便放"), { kind: "random" });
   assert.deepEqual(parseCommand("来首随机"), { kind: "random" });
   assert.deepEqual(parseCommand("来点轻音乐"), { kind: "playlist", query: "轻音乐" });

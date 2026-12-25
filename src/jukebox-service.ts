@@ -186,7 +186,7 @@ export class JukeboxService {
       case "mine":
         return this.mineRich(context);
       case "leaderboard":
-        return this.leaderboardRich();
+        return this.leaderboardRich(command.period ?? "all");
       case "random":
         return this.serializeRequest(() => this.randomPickRich(context));
       case "identity": {
@@ -1055,13 +1055,23 @@ export class JukeboxService {
     };
   }
 
-  private leaderboardRich(): Extract<JukeboxReply, { kind: "leaderboard" }> {
-    const board = this.ledger.getLeaderboard?.(5, this.now()) ?? {
+  private leaderboardRich(
+    period: import("./control-api.js").LeaderboardPeriod = "all",
+  ): Extract<JukeboxReply, { kind: "leaderboard" }> {
+    const board = this.ledger.getLeaderboard?.(5, this.now(), period) ?? {
+      period,
+      sinceAt: null,
       totalRequests: 0,
       topTracks: [],
       topRequesters: [],
     };
-    const lines = ["🏆 办公室点歌榜（最近 24 小时）"];
+    const effectivePeriod = board.period ?? period;
+    const sinceAt = board.sinceAt ?? null;
+    const periodLabel = leaderboardPeriodLabel(effectivePeriod);
+    const sinceSuffix = effectivePeriod === "all" && sinceAt !== null
+      ? ` · 自 ${formatLocalDate(sinceAt)} 起`
+      : "";
+    const lines = [`🏆 办公室点歌榜（${periodLabel}${sinceSuffix}）`];
     if (board.totalRequests === 0) {
       lines.push("", "暂无点歌记录，快 @机器人 点第一首歌吧！");
     } else {
@@ -1079,6 +1089,8 @@ export class JukeboxService {
     return {
       kind: "leaderboard",
       text: lines.join("\n"),
+      period: effectivePeriod,
+      sinceAt,
       totalRequests: board.totalRequests,
       topTracks: board.topTracks.map(({ trackUri, trackName, artists, count }) => ({
         trackUri,
@@ -1744,6 +1756,30 @@ function formatSearchResults(
 
 function recentRequestLabel(record: RecentRequest): string {
   return `${record.trackName} — ${formatChineseArtistsList(record.artists)}`;
+}
+
+function leaderboardPeriodLabel(
+  period: import("./control-api.js").LeaderboardPeriod,
+): string {
+  switch (period) {
+    case "today":
+      return "今日";
+    case "7d":
+      return "近 7 天";
+    case "30d":
+      return "近 30 天";
+    case "all":
+    default:
+      return "持续累计总榜";
+  }
+}
+
+function formatLocalDate(timestamp: number): string {
+  const date = new Date(timestamp);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
 }
 
 function formatRelativeWait(milliseconds: number): string {

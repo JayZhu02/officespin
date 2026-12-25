@@ -1,4 +1,5 @@
 import type {
+  LeaderboardPeriod,
   LyricsLineView,
   OfficeAutomationSettings,
 } from "./control-api.js";
@@ -163,6 +164,8 @@ export type JukeboxReply =
   | {
       kind: "leaderboard";
       text: string;
+      period: LeaderboardPeriod;
+      sinceAt: number | null;
       totalRequests: number;
       topTracks: readonly {
         trackUri: string;
